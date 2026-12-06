@@ -107,6 +107,25 @@ def test_templates_do_not_share_domains():
             owner[domain] = item["id"]
 
 
+def test_steam_remoteplay_template():
+    """Remote Play: домены SDR/авторизации идут напрямую, сессия — не домен."""
+    item = profiles.template("steam-remoteplay")
+    assert item is not None
+    assert item["kind"] == "stream"
+    assert item["path"] == "direct"
+    assert item["process_only"] is False
+    # api.steampowered.com отдаёт карту SDR-релеев — без него клиент выбирает
+    # далёкий релей; community/usercontent — авторизация и аватары.
+    assert {"steampowered.com", "steamcommunity.com",
+            "steamusercontent.com"} <= set(item["domains"])
+    for domain in item["domains"]:
+        assert profiles.DOMAIN_RE.fullmatch(domain), domain
+    # слишком широкий CDN не берём: под akamaihd.net весь чужой трафик
+    assert "akamaihd.net" not in item["domains"]
+    ids = [tpl["id"] for tpl in profiles.templates()]
+    assert ids.count("steam-remoteplay") == 1
+
+
 def test_template_lookup_returns_copy():
     first = profiles.template("twitch")
     assert first["domains"]
@@ -275,14 +294,53 @@ def test_apply_is_idempotent(settings, monkeypatch):
     assert len(fake.calls) == 1  # только чтение route list
 
 
-def test_apply_changes_path_when_override_differs(settings, monkeypatch):
+def test_apply_keeps_foreign_override(settings, monkeypatch):
+    """Чужой оверрайд (аудит/ручной) не перезаписываем: он сильнее профиля."""
     created = profiles.create(settings, "Twitch", "stream", "proxy", ["twitch.tv"])["profile"]
     fake = FakeRun(route_list(override("twitch.tv", "direct", "аудит")))
     monkeypatch.setattr(vpn, "run_omavpn", fake)
 
     result = profiles.apply(settings, created["id"])
 
+    assert result["ok"] is True
+    assert result["applied"] == [] and result["changed"] is False
+    assert result["kept"] == ["twitch.tv"] and result["kept_count"] == 1
+    assert fake.commands("route", "set") == []
+    # ни одного своего правила не поставлено — профиль не «включён»
+    assert config.load_settings().data["profiles"][0]["enabled"] is False
+    assert "чужими оверрайдами" in result["warning"]
+
+
+def test_apply_keeps_domain_of_another_profile(settings, monkeypatch):
+    """Домен занят старым профилем (profile:<id>) — тоже чужое, не трогаем."""
+    created = profiles.create(settings, "Steam Remote Play", "stream", "direct",
+                              ["steampowered.com", "steamcommunity.com"])["profile"]
+    fake = FakeRun(route_list(
+        override("steampowered.com", "direct",
+                 f"{PROFILE_REASON}steam-downloads"),
+    ))
+    monkeypatch.setattr(vpn, "run_omavpn", fake)
+
+    result = profiles.apply(settings, created["id"])
+
+    assert result["ok"] is True
+    assert result["applied"] == ["steamcommunity.com"]
+    assert result["kept"] == ["steampowered.com"]
+    assert len(fake.commands("route", "set")) == 1
+    assert config.load_settings().data["profiles"][0]["enabled"] is True
+
+
+def test_apply_updates_own_override_path(settings, monkeypatch):
+    """Своя запись с другим путём — не чужая: профиль вправе её поправить."""
+    created = profiles.create(settings, "Twitch", "stream", "proxy", ["twitch.tv"])["profile"]
+    reason = f"{PROFILE_REASON}{created['id']}"
+    fake = FakeRun(route_list(override("twitch.tv", "direct", reason)))
+    monkeypatch.setattr(vpn, "run_omavpn", fake)
+
+    result = profiles.apply(settings, created["id"])
+
     assert result["applied"] == ["twitch.tv"]
+    assert result["kept"] == []
     assert len(fake.commands("route", "set")) == 1
 
 

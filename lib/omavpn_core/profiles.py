@@ -147,13 +147,39 @@ BUILTIN_TEMPLATES: tuple[dict[str, Any], ...] = (
         "path": "direct",
         "domains": [
             "steamcontent.com",
-            "steampowered.com",
             "steamstatic.com",
             "steamcdn-a.akamaihd.net",
         ],
         "process_only": False,
         "description": "Загрузки Steam идут напрямую: так быстрее и не тратит "
                        "туннель.",
+    },
+    # Remote Play — это стрим (kind=stream, как у Twitch), а не игра: сам
+    # игровой сеанс идёт UDP на прямые подсети Valve из BUILTIN_DIRECT_CIDRS
+    # и по process_name (steam/steamwebhelper/streaming_client), а профиль
+    # закрывает доменную часть — карту SDR-релеев и авторизацию.
+    # steampowered.com живёт здесь, а не в «Steam-загрузках»: один домен —
+    # один шаблон (см. test_templates_do_not_share_domains), иначе при
+    # выключении одного профиля снимался бы оверрайд, нужный другому.
+    {
+        "id": "steam-remoteplay",
+        "name": "Steam Remote Play",
+        "kind": "stream",
+        "path": "direct",
+        "domains": [
+            "steampowered.com",
+            "steamcommunity.com",
+            "steamusercontent.com",
+        ],
+        "process_only": False,
+        "description": "Карта SDR-релеев приходит с api.steampowered.com "
+                       "(GetSDRConfig), авторизация и аватары — с "
+                       "steamcommunity/steamusercontent. Через туннель "
+                       "конфиг SDR не загружается, клиент выбирает далёкий "
+                       "релей и стрим лагает или теряет звук. Домены идут "
+                       "напрямую; игровой сеанс (UDP) — подсети Valve и "
+                       "process_name. Слишком широкий akamaihd.net сюда не "
+                       "берём: под ним весь чужой CDN.",
     },
     {
         "id": "twitch",
@@ -737,6 +763,13 @@ def apply(
 
     Идемпотентно: домены, у которых уже стоит наша причина и тот же путь,
     пропускаются — повторный вызов не плодит ни процессов, ни записей.
+
+    Чужой оверрайд на домен (ручной ``route set``, аудит маршрутов или другой
+    профиль, например старый ``profile:steam-downloads`` с ``steampowered.com``)
+    не перезаписывается: он сильнее профиля, а перезапись ещё и сделала бы его
+    «своим» — :func:`remove` потом снял бы настройку человека. Такие домены
+    идут в ``kept`` с подсчётом ``kept_count``; профиль включается, только если
+    хотя бы один домен реально его (``applied``/``skipped``).
     ``process_only`` не применяется: процессных правил в этой фазе нет.
     """
     profile = find(settings, profile_id)
@@ -760,10 +793,15 @@ def apply(
 
     applied: list[str] = []
     skipped: list[str] = []
+    kept: list[str] = []
     failed: list[dict[str, str]] = []
     for dom in domains:
         entry = (current or {}).get(dom)
-        if entry and entry.get("path") == target and entry.get("reason") == reason:
+        if entry and entry.get("reason") != reason:
+            # Чужое решение (человек, аудит, другой профиль) не трогаем.
+            kept.append(dom)
+            continue
+        if entry and entry.get("path") == target:
             skipped.append(dom)
             continue
         ok, error = _route_set(dom, target, reason, cli_path=cli_path)
@@ -778,16 +816,21 @@ def apply(
         "path": target,
         "applied": applied,
         "skipped": skipped,
+        "kept": kept,
+        "kept_count": len(kept),
         "failed": failed,
         "changed": bool(applied),
     }
     if read_error:
         result["warning"] = f"route list: {read_error}"
+    elif kept and not applied and not skipped:
+        result["warning"] = ("все домены заняты чужими оверрайдами: "
+                             + ", ".join(kept))
     if failed:
         result["error"] = failed[0]["error"] or "route_set_failed"
         return result
 
-    profile["enabled"] = True
+    profile["enabled"] = bool(applied or skipped)
     _save(settings, root)
     return result
 

@@ -24,6 +24,13 @@
   только наблюдение, для действий нужны права.
 - **Регрессионные тесты** на конкурентные правки, откаты, обновления и
   аварийные сценарии (491 всего).
+- **Steam Remote Play из коробки:** подсети SDR-релеев Valve
+  (`BUILTIN_DIRECT_CIDRS`) и домены SDR/авторизации
+  (`steampowered.com`, `steamcontent.com`, `steamstatic.com`,
+  `steamcommunity.com`, `steamusercontent.com`) идут напрямую у всех, без
+  правки `direct_cidrs.txt`/`direct_domains.txt`. Добавлен профиль
+  «Steam Remote Play»: раньше карта релеев не скачивалась через туннель и
+  клиент выбирал далёкий релей — стрим лагал и терял звук.
 
 ### Исправлено
 - TypeError мастера быстрой настройки.

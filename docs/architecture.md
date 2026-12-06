@@ -44,8 +44,8 @@
    внутренний резолв sing-box для «прямых» доменов идёт в `ru`. Действие
    `resolve` не финальное: маршрут домена решает следующее правило.
 7. `domain_suffix: direct_domains()` → `direct` — MAX, Яндекс, Discord, YouTube
-   (`ALWAYS_DIRECT_DOMAINS` — MAX/Яндекс/DeepSeek/Tailscale — применяется всегда;
-   Discord/YouTube берутся из `DEFAULT_DIRECT_DOMAINS` либо
+   (`ALWAYS_DIRECT_DOMAINS` — MAX/Яндекс/DeepSeek/Tailscale/Steam —
+   применяется всегда; Discord/YouTube берутся из `DEFAULT_DIRECT_DOMAINS` либо
    `~/.config/omavpn/direct_domains.txt`; оверрайды `direct` тоже попадают сюда).
 8. `process_name: tg-ws-proxy, TgWsProxy, Telegram, telegram-desktop` → `direct` —
    локальный MTProto-прокси и Telegram Desktop.
@@ -76,7 +76,7 @@
 | Тег | Сервер | Куда ходит | Для чего |
 |---|---|---|---|
 | `remote` (`final`) | `1.1.1.1` | через туннель (`detour: proxy`) | всё остальное: провайдерский DNS для заблокированных доменов отдаёт недоступные IP, а через туннель приходит «чистый» адрес |
-| `ru` | `77.88.8.8` | напрямую | домены из `ALWAYS_DIRECT_DOMAINS` (`max.ru`, Яндекс, DeepSeek, Tailscale): им нужен **российский** адрес, зарубежный ломает прямой путь |
+| `ru` | `77.88.8.8` | напрямую | домены из `ALWAYS_DIRECT_DOMAINS` (`max.ru`, Яндекс, DeepSeek, Tailscale): им нужен **российский** адрес, зарубежный ломает прямой путь; Steam — чтобы домены SDR/авторизации резолвились мимо туннеля |
 
 - `dns.rules`: `domain_suffix: ALWAYS_DIRECT_DOMAINS` → `action: route`,
   `server: ru`. Всё, что не попало в правило, идёт на `final: remote`.

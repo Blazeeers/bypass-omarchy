@@ -101,6 +101,35 @@ tail -40 ~/.local/state/omavpn/singbox.log
 
 ---
 
+## Steam Remote Play лагает / пропал звук
+
+Симптом: стрим идёт через далёкий релей (например `country AE`, RTT 170+ мс),
+картинка дёргается, звук пропадает — хотя хост в своей сети и прямой канал до
+релея быстрый.
+
+Причина: `api.steampowered.com` (метод `ISteamApps/GetSDRConfig`) уходил в
+туннель, конфиг SDR падал по таймауту, и клиент выбирал релей наугад. Домены
+SDR и подсети релеев Valve встроены как «напрямую», поэтому это не требует
+правки файлов; профиль лишь закрепляет их явно.
+
+```bash
+grep -c "Failed to get SDR network config" ~/.steam/steam/logs/remote_connections.txt
+grep -m5 "Timed out downloading\|GetSDRConfig" ~/.steam/steam/logs/remote_connections.txt
+ss -tin | grep -A1 -m3 "155.133\."      # RTT до текущего релея
+omavpn --json route list | python3 -m json.tool   # steampowered.com → direct
+```
+
+- Включи профиль «Steam Remote Play» (панель → Профили). Он ставит
+  `steampowered.com`, `steamcommunity.com`, `steamusercontent.com` напрямую
+  и не трогает туннель целиком.
+- Если в `route list` домен уже `direct` с источником `always`, профиль не
+  нужен: встроенный `ALWAYS_DIRECT_DOMAINS` его и так держит.
+- RTT в `ss -tin` — до релея Valve; через туннель он выше прямого в разы.
+  Если релей по-прежнему далёкий — переподключи стрим: клиент кэширует
+  выбранный релей до конца сессии.
+
+---
+
 ## Telegram Desktop (tg-ws-proxy)
 
 ```bash

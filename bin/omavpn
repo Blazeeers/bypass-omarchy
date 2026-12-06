@@ -161,6 +161,36 @@ PRIVATE_CIDRS = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
 BUILTIN_DIRECT_PROCESSES = ["steam", "steamwebhelper",
                             "streaming_clien", "streaming_client"]
 
+# Подсети SDR-релеев Valve (Remote Play, CS2, Dota) — встроены, чтобы работало
+# у всех без правки direct_cidrs.txt. Игровой сеанс идёт UDP на эти адреса;
+# через туннель он не проходит, а клиент, не получив SDR-конфиг, выбирает
+# релей наугад — отсюда лаги и потеря звука. Список снят с GetSDRConfig
+# 20.11.2026; файл direct_cidrs.txt остаётся для своих адресов (домашний ПК
+# по статическому IP и т.п.) и дополняет встроенный список, а не заменяет.
+BUILTIN_DIRECT_CIDRS = [
+    "45.121.184.0/24",
+    "89.222.108.0/24",
+    "89.222.117.0/24",
+    "103.10.124.0/23",
+    "103.28.54.0/24",
+    "146.66.152.0/24",
+    "146.66.155.0/24",
+    "152.233.52.0/24",
+    "155.133.224.0/22",
+    "155.133.230.0/24",
+    "155.133.238.0/24",
+    "155.133.244.0/24",
+    "155.133.246.0/24",
+    "155.133.248.0/23",
+    "155.133.252.0/24",
+    "155.133.255.0/24",
+    "162.254.192.0/21",
+    "185.25.180.0/24",
+    "185.25.182.0/23",
+    "205.196.6.0/24",
+    "212.102.63.0/24",
+]
+
 # Сервисы, которые НИКОГДА не туннелируем: им нужен российский IP, а через
 # зарубежный выход VPN они недоступны/режутся. Этот список применяется всегда,
 # поверх direct_domains.txt, и его не перетирает zapret-autotune.
@@ -183,6 +213,18 @@ ALWAYS_DIRECT_DOMAINS = [
     "tailscale.com",
     "tailscale.io",
     "ts.net",
+    # Steam: карту SDR-релеев клиент берёт с api.steampowered.com
+    # (ISteamApps/GetSDRConfig). Через зарубежный выход запрос отваливается по
+    # таймауту, клиент выбирает релей наугад — Remote Play идёт через далёкую
+    # страну и лагает (проверено 06.12.2026: релей AE, RTT 174 мс). Авторизация
+    # и аватары — steamcommunity/steamusercontent. Список always-direct, чтобы
+    # zapret-autotune не вытолкнул их обратно в туннель; оверрайд
+    # `route set <домен> proxy` по-прежнему сильнее.
+    "steampowered.com",
+    "steamcontent.com",
+    "steamstatic.com",
+    "steamcommunity.com",
+    "steamusercontent.com",
 ]
 
 # DNS для «прямых» доменов в TUN-режиме. Все остальные домены резолвятся через
@@ -276,11 +318,11 @@ DEFAULT_DIRECT_DOMAINS = [
     # и youtubei.googleapis.com — в ALWAYS_PROXY_DOMAINS: напрямую недоступны.
 ]
 DIRECT_DOMAINS_FILE = CONF / "direct_domains.txt"
-# Адреса, которые всегда идут напрямую: релеи Valve (Remote Play, CS2, Dota),
-# домашний ПК по статическому IP и т.п. Формат — по одной сети в строке,
-# `#` — комментарий. Читается только при сборке конфига: 20.11.2026 оказалось,
-# что файл существовал, но генератор его не читал, и правки в нём ничего не
-# делали.
+# Адреса, которые всегда идут напрямую: свои сети (домашний ПК по статическому
+# IP и т.п.), дополняющие встроенные релеи Valve (BUILTIN_DIRECT_CIDRS).
+# Формат — по одной сети в строке, `#` — комментарий. Читается только при
+# сборке конфига: 20.11.2026 оказалось, что файл существовал, но генератор его
+# не читал, и правки в нём ничего не делали.
 DIRECT_CIDRS_FILE = CONF / "direct_cidrs.txt"
 # Процессы, которым нужен прямой выход (Steam Remote Play: клиент соединяется
 # с ПК по IP пира, а внешний адрес Steam проверяет через steamwebhelper —
@@ -2650,17 +2692,32 @@ def bootstrap_doh_ip() -> str:
 
 
 def direct_cidrs() -> list:
-    """Сети из ~/.config/omavpn/direct_cidrs.txt — идут мимо туннеля.
+    """Сети мимо туннеля: встроенные релеи Valve + ~/.config/omavpn/direct_cidrs.txt.
 
     Нужны там, где важен не домен, а адрес: релеи Valve для Remote Play/CS2/Dota
-    ходят по UDP и через туннель не проходят. Кривые строки пропускаем молча:
-    конфиг не должен падать из-за опечатки в списке.
+    ходят по UDP и через туннель не проходят. Как и процессы, подсети Valve
+    встроены (BUILTIN_DIRECT_CIDRS): Remote Play должен работать у всех из
+    коробки, без правки файлов. Файл дополняет список своими адресами, а не
+    заменяет встроенные. Кривые строки из файла пропускаем молча: конфиг не
+    должен падать из-за опечатки в списке. Дубли снимаем по нормализованной
+    записи сети (``10.0.0.5/8`` = ``10.0.0.0/8``).
     """
+    result: list[str] = []
+    for cidr in BUILTIN_DIRECT_CIDRS:
+        try:
+            net = ipaddress.ip_network(cidr, strict=False)
+        except ValueError:
+            # Своя опечатка тоже не повод падать: одна битая запись не должна
+            # уносить весь список и ломать сборку конфига.
+            warn(f"BUILTIN_DIRECT_CIDRS: пропускаю «{cidr}» — не адрес и не подсеть")
+            continue
+        text_net = str(net)
+        if text_net not in result:
+            result.append(text_net)
     try:
         text = DIRECT_CIDRS_FILE.read_text(encoding="utf-8")
-    except (FileNotFoundError, OSError):
-        return []
-    result: list[str] = []
+    except (FileNotFoundError, OSError, UnicodeDecodeError):
+        return result
     for line in text.splitlines():
         line = line.split("#", 1)[0].strip()
         if not line:
@@ -2692,7 +2749,7 @@ def direct_processes() -> list:
     result: list[str] = list(BUILTIN_DIRECT_PROCESSES)
     try:
         text = DIRECT_PROCESSES_FILE.read_text(encoding="utf-8")
-    except (FileNotFoundError, OSError):
+    except (FileNotFoundError, OSError, UnicodeDecodeError):
         return list(result)
     for line in text.splitlines():
         line = line.split("#", 1)[0].strip()
@@ -3040,6 +3097,9 @@ def build_singbox(profile_index: int, strict: bool, stack: str | None = None) ->
     # zapret-autotune, доверять ему как источнику истины нельзя.
     forced = proxy_domains()
     forced_rule = [{"domain_suffix": forced, "outbound": "proxy"}] if forced else []
+    # Сети Valve (встроенные и из direct_cidrs.txt) читаем один раз: иначе файл
+    # читается дважды и предупреждение о битой строке дублируется.
+    valve_cidrs = direct_cidrs()
     # Домены для российского резолвера — только те, что действительно идут
     # напрямую. Домен с оверрайдом `route set <домен> proxy` выпадает отсюда так
     # же, как из direct-правила: иначе DNS слал бы его в `ru`, а трафик шёл бы
@@ -3162,13 +3222,18 @@ def build_singbox(profile_index: int, strict: bool, stack: str | None = None) ->
                 # служебные домены Steam обратно в туннель.
                 *([{"process_name": direct_processes(), "outbound": "direct"}]
                   if direct_processes() else []),
-                # Адреса из direct_cidrs.txt: релеи Valve и прочее, что в
-                # туннеле не работает (UDP Remote Play). Стоит до Re:filter,
-                # чтобы список заблокированного не затянул их обратно.
-                *([{"ip_cidr": direct_cidrs(), "outbound": "direct"}]
-                  if direct_cidrs() else []),
                 *forced_rule,
                 *ru_resolve,
+                # Подсети Valve (релеи SDR) из direct_cidrs() — после
+                # forced_rule, чтобы явный `route set <домен> proxy` побеждал и
+                # здесь: оверрайд домена ставит proxy-правило выше, а ip_cidr
+                # ниже, поэтому адрес из подсети Valve, чей домен человек увёл
+                # в туннель, всё равно пойдёт в туннель. Для always-direct
+                # доменов это тоже верно — они в direct-правиле ниже. Стоит до
+                # Re:filter, чтобы список заблокированного не затянул подсети
+                # обратно.
+                *([{"ip_cidr": valve_cidrs, "outbound": "direct"}]
+                  if valve_cidrs else []),
                 {"domain_suffix": direct_domains(), "outbound": "direct"},
                 {"process_name": TELEGRAM_PROCESSES, "outbound": tg_out["outbound"]},
                 *bypass,
