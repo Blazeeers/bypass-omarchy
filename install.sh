@@ -179,20 +179,15 @@ fi
 # --- Плагин панели -----------------------------------------------------------
 if [ -d "$HERE/shell-plugin/bypass-status" ]; then
   say "Устанавливаю плагин панели ($PLUGIN_ID — виджет «Обходы»)…"
-  mkdir -p "$PLUGIN_DIR/icons"
-  cp -f "$HERE/manifest.json" "$PLUGIN_DIR/"
-  cp -f "$HERE/shell-plugin/bypass-status/Panel.qml" "$PLUGIN_DIR/"
+  mkdir -p "$PLUGIN_DIR/icons" "$PLUGIN_DIR/components" "$PLUGIN_DIR/pages"
+  # Полный набор v4: вход PanelV4 -> AppPanel -> components/pages + иконки.
+  cp -f "$HERE/shell-plugin/bypass-status/PanelV4.qml" "$PLUGIN_DIR/"
+  cp -f "$HERE/shell-plugin/bypass-status/Panel.qml" "$PLUGIN_DIR/" 2>/dev/null || true
+  cp -rf "$HERE/shell-plugin/bypass-status/components/." "$PLUGIN_DIR/components/"
+  cp -rf "$HERE/shell-plugin/bypass-status/pages/." "$PLUGIN_DIR/pages/"
   cp -f "$HERE/shell-plugin/bypass-status/icons/"*.png "$PLUGIN_DIR/icons/" 2>/dev/null || true
-  # локальная установка кладёт Panel.qml в корень плагина — правим entryPoint
-  python3 - "$PLUGIN_DIR/manifest.json" <<'PYEOF'
-import json, sys
-path = sys.argv[1]
-data = json.load(open(path, encoding="utf-8"))
-data["entryPoints"]["barWidget"] = "Panel.qml"
-with open(path, "w", encoding="utf-8") as handle:
-    json.dump(data, handle, ensure_ascii=False, indent=2)
-    handle.write("\n")
-PYEOF
+  # Корневой манифест уже указывает entryPoints.barWidget = PanelV4.qml.
+  cp -f "$HERE/manifest.json" "$PLUGIN_DIR/manifest.json"
   if command -v omarchy-shell >/dev/null; then
     omarchy-shell shell rescanPlugins >/dev/null 2>&1 || true
     if command -v omarchy >/dev/null; then
@@ -428,6 +423,37 @@ WantedBy=timers.target
 EOF
   systemctl --user daemon-reload >/dev/null 2>&1 || true
   systemctl --user enable --now omavpn-updates.timer >/dev/null 2>&1 || true
+
+  # --- Автообновление: плагин + компоненты (по таймеру) --------------------
+  # Применяет доступные обновления виджета и компонентов само; оболочку
+  # перезапускает только если плагин реально обновился (--auto-json).
+  write_unit "$HOME_DIR/.config/systemd/user/omavpn-autoupdate.service" <<'EOF'
+[Unit]
+Description=Auto-update omavpn widget and components
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/omavpn-updater --auto-json
+Nice=10
+TimeoutStartSec=1800
+EOF
+  write_unit "$HOME_DIR/.config/systemd/user/omavpn-autoupdate.timer" <<'EOF'
+[Unit]
+Description=Daily omavpn auto-update
+
+[Timer]
+OnBootSec=10min
+OnUnitInactiveSec=24h
+RandomizedDelaySec=900
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+  systemctl --user daemon-reload >/dev/null 2>&1 || true
+  systemctl --user enable --now omavpn-autoupdate.timer >/dev/null 2>&1 || true
 fi
 
 # --- Re:filter: списки заблокированного в РФ -------------------------------

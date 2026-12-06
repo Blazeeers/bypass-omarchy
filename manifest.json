@@ -10,7 +10,7 @@
     "bar-widget"
   ],
   "entryPoints": {
-    "barWidget": "Panel.qml"
+    "barWidget": "PanelV4.qml"
   },
   "barWidget": {
     "displayName": "Обходы",

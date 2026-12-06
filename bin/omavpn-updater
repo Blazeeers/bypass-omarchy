@@ -70,7 +70,7 @@ TERMINALS = ("foot", "xterm", "alacritty", "kitty")
 
 # Мусор, который не должен доезжать до плагина при копировании.
 COPY_SKIP_NAMES = {".DS_Store", "Thumbs.db", "desktop.ini", ".git", "__pycache__",
-                   ".idea", ".vscode", ".directory"}
+                   ".idea", ".vscode", ".directory", "demo", "spike"}
 COPY_SKIP_SUFFIXES = ("~", ".swp", ".swo", ".tmp", ".bak")
 
 
@@ -714,9 +714,16 @@ def update_widget(bundle: RepoBundle) -> dict:
                 "version": installed_version}
 
     plugin_src = os.path.join(bundle.root, "shell-plugin", "bypass-status")
-    panel = os.path.join(plugin_src, "Panel.qml")
-    if not os.path.isfile(panel):
-        return {"ok": False, "error": "в архиве нет shell-plugin/bypass-status/Panel.qml"}
+    entry = ""
+    eps = remote.get("entryPoints")
+    if isinstance(eps, dict):
+        entry = str(eps.get("barWidget") or "")
+    if not entry:
+        entry = ("PanelV4.qml"
+                 if os.path.isfile(os.path.join(plugin_src, "PanelV4.qml"))
+                 else "Panel.qml")
+    if not os.path.isfile(os.path.join(plugin_src, entry)):
+        return {"ok": False, "error": f"в архиве нет shell-plugin/bypass-status/{entry}"}
 
     # Бэкап того, что реально стоит: весь каталог плагина как есть.
     stamp = time.strftime("%Y%m%d-%H%M%S")
@@ -741,12 +748,10 @@ def update_widget(bundle: RepoBundle) -> dict:
             return {"ok": False,
                     "error": f"скопировано не всё: {', '.join(missed[:3])} "
                              f"(бэкап: {backup})"}
-        # Как в install.sh: локальная установка кладёт Panel.qml в корень плагина.
-        entry_points = remote.get("entryPoints")
-        if not isinstance(entry_points, dict):
-            entry_points = {}
-        entry_points["barWidget"] = "Panel.qml"
-        remote["entryPoints"] = entry_points
+        # Манифест репозитория уже несёт правильный вход (PanelV4.qml); не
+        # перетираем его на старый Panel.qml.
+        if not isinstance(remote.get("entryPoints"), dict):
+            remote["entryPoints"] = {"barWidget": entry}
         _write_json(os.path.join(PLUGIN_DIR, "manifest.json"), remote)
         # Сам обновлятор тоже обновляем — иначе новая логика не доедет никогда.
         updater = os.path.join(bundle.root, "bin", "omavpn-updater")
@@ -1007,6 +1012,32 @@ class JsonParser(argparse.ArgumentParser):
         raise SystemExit(2)
 
 
+def cmd_auto() -> dict:
+    """Автообновление: компоненты + виджет. Оболочку перезапускаем только если
+    виджет реально обновился. Для systemd-таймера (без терминала)."""
+    comp = cmd_update("components")
+    wid = cmd_update("widget")
+    restart = bool(wid.get("restart_required"))
+    notes = list(comp.get("messages") or []) + list(wid.get("messages") or [])
+    if restart:
+        shell = shutil.which("omarchy-restart-shell")
+        if shell:
+            run([shell], timeout=30)
+            notes.append("оболочка перезапущена")
+        elif shutil.which("omarchy"):
+            run(["omarchy", "restart", "shell"], timeout=30)
+            notes.append("оболочка перезапущена (omarchy)")
+    wid_ok = bool(wid.get("ok"))
+    # Пропуск из-за защиты от отката — не ошибка, таймер не должен «падать».
+    stale = any("откат" in str(m) for m in (wid.get("messages") or []))
+    ok = bool(comp.get("ok")) and (wid_ok or stale)
+    return {"ok": ok,
+            "updated": bool(comp.get("updated")) or bool(wid.get("updated")),
+            "restart_required": restart,
+            "messages": [m for m in notes if m] or ["обновлять нечего"],
+            "components": comp, "widget": wid}
+
+
 def main(argv: list[str]) -> int:
     parser = JsonParser(
         prog="omavpn-updater",
@@ -1019,6 +1050,9 @@ def main(argv: list[str]) -> int:
                         help="установить обновления (только по явному вызову)")
     parser.add_argument("--only", choices=("widget", "components", "core", "all"),
                         default="all", help="что обновлять (по умолчанию all)")
+    parser.add_argument("--auto-json", action="store_true",
+                        help="автообновление: компоненты + виджет; при обновлении "
+                             "виджета перезапустить оболочку (для таймера)")
     parser.add_argument("--note", metavar='"kind|текст"',
                         help="добавить запись в журнал действий")
     args = parser.parse_args(argv)
@@ -1030,6 +1064,8 @@ def main(argv: list[str]) -> int:
             result = cmd_state(force=args.force)
         elif args.update_json:
             result = cmd_update(args.only)
+        elif args.auto_json:
+            result = cmd_auto()
         else:
             emit({"ok": False, "error": "укажи режим: --state-json | --update-json | --note"})
             return 2
