@@ -235,7 +235,7 @@ Item {
            flow: !root.tgwsBroken
            broken: root.tgwsBroken
            on: root.tgwsOn
-           sub: root.tgwsBroken ? "Telegram недоступен"
+           sub: root.tgwsBroken ? "мост не работает"
                 : (root.tgwsOn ? "локальный мост" : "выключен")
            onChipTapped: root.toggleTgws() }
   }
@@ -399,10 +399,22 @@ Item {
           ctx.lineTo((x1 - a) * s, cy + a * s)
           ctx.closePath(); ctx.fill()
         }
+        // Сломанный мост никуда не ведёт: вместо стрелки к адресатам — крест.
+        function cross(x) {
+          var a = 5 * s
+          ctx.strokeStyle = col; ctx.lineWidth = 1.7 * s; ctx.lineCap = "round"
+          ctx.beginPath(); ctx.moveTo(x - a, cy - a); ctx.lineTo(x + a, cy + a); ctx.stroke()
+          ctx.beginPath(); ctx.moveTo(x + a, cy - a); ctx.lineTo(x - a, cy + a); ctx.stroke()
+          ctx.lineCap = "butt"
+        }
         dash(root.srcRight, root.chipLeft)
         if (lane.idx > 0 && !lane.on) return
         arrow(root.chipRight, root.nodeLeft)
-        arrow(root.nodeRight, root.destLeft)
+        if (lane.broken) {
+          cross((root.nodeRight + root.destLeft) / 2 * s)
+        } else {
+          arrow(root.nodeRight, root.destLeft)
+        }
       }
     }
     Connections { target: lane; function onHeightChanged() { edges.requestPaint() } }
@@ -474,6 +486,8 @@ Item {
     // адресаты + профили ветки
     Rectangle {
       x: root.destLeft * root.s; y: 0
+      // Сломанный мост никуда не ведёт — пустой блок адресатов не показываем.
+      visible: !lane.broken
       width: (root.baseW - root.destLeft - 8) * root.s; height: lane.height
       radius: Style.cornerRadius > 0 ? Style.space(9) : 0
       color: root.boxFill
