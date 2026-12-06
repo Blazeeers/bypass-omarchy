@@ -21,6 +21,8 @@ from typing import Any, Mapping
 __all__ = ["build_map", "entry_path"]
 
 _PATHS = ("direct", "dpi", "vpn")
+#: В режиме «весь трафик через VPN» эти адресаты идут в туннель, если он поднят.
+_ALL_MODE_TARGETS = ("youtube", "discord", "blocked", "telegram")
 
 
 def _dict(value: Any) -> dict:
@@ -90,6 +92,7 @@ def build_map(
     zapret_active = _bool(zapret.get("active"), False)
     tgws_on = _bool(_dict(snapshot.get("tgwsproxy")).get("running"), False)
     tun_iface = _text(vpn.get("tun_iface")) or "omavpn0"
+    routing_all = _text(source.get("routing_mode")).lower() == "all"
 
     nodes = [
         {
@@ -148,7 +151,12 @@ def build_map(
         if target_id == "telegram":
             if path == "vpn":
                 # Telegram явно настроен через VPN — уважаем.
-                return "vpn" if vpn_on else ("dpi" if zapret_active else "direct")
+                if vpn_on:
+                    return "vpn"
+                # Туннель недоступен: свой мост (tg-ws) приоритетнее обхода DPI.
+                if tgws_on:
+                    return "direct"
+                return "dpi" if zapret_active else "direct"
             if tgws_on:
                 return "direct"  # локальный мост: путь «напрямую» через tg-ws
             if zapret_active:
@@ -174,8 +182,11 @@ def build_map(
         return "direct"
 
     def add(target_id: str, label: str, path: str, reason: str, domain: str = "") -> None:
-        intended = path if path in _PATHS else "direct"
-        actual = _effective(intended, target_id)
+        # Режим «весь трафик через VPN» сильнее обычного резерва: при поднятом
+        # туннеле эти адресаты идут только в VPN.
+        forced = routing_all and vpn_on and target_id in _ALL_MODE_TARGETS
+        intended = "vpn" if forced else (path if path in _PATHS else "direct")
+        actual = "vpn" if forced else _effective(intended, target_id)
         if actual != intended:
             reason = f"{reason} (резерв: {actual})"
         item = {

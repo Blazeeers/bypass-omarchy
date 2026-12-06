@@ -213,7 +213,7 @@ def route_set(
         clean = _domain_arg(domain)
     except ValueError as exc:
         return _bad(str(exc))
-    args = ["--json", "route", "set", clean, route_path]
+    args = ["--json", "route", "set", clean, route_path, "--no-restart"]
     text_reason = _text(reason)[:200]
     if text_reason:
         args.extend(["--reason", text_reason])
@@ -231,7 +231,11 @@ def route_unset(
         clean = _domain_arg(domain)
     except ValueError as exc:
         return _bad(str(exc))
-    return vpn._action(["--json", "route", "unset", clean], path=path, timeout=timeout)
+    return vpn._action(
+        ["--json", "route", "unset", clean, "--no-restart"],
+        path=path,
+        timeout=timeout,
+    )
 
 
 def _audit_command(scripts: Any = None) -> list[str]:
@@ -286,7 +290,7 @@ def telegram_mode(
     """Путь процессов Telegram: ``omavpn --json telegram <auto|direct|proxy>``."""
     if mode not in TELEGRAM_PATHS:
         return _bad(f"режим Telegram должен быть один из {TELEGRAM_PATHS}")
-    args = ["--json", "telegram", mode]
+    args = ["--json", "telegram", mode, "--no-restart"]
     text_reason = _text(reason)[:200]
     if text_reason:
         args.extend(["--reason", text_reason])

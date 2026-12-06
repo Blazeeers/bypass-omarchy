@@ -126,6 +126,7 @@ def test_route_set_builds_command_with_reason(monkeypatch):
             "set",
             "example.com",
             "proxy",
+            "--no-restart",
             "--reason",
             "аудит: прямой путь мёртв",
         ]
@@ -147,7 +148,9 @@ def test_route_unset_builds_command(monkeypatch):
     monkeypatch.setattr(vpn, "run_omavpn", fake)
 
     assert actions.route_unset("example.com")["ok"] is True
-    assert fake.calls == [["--json", "route", "unset", "example.com"]]
+    assert fake.calls == [
+        ["--json", "route", "unset", "example.com", "--no-restart"]
+    ]
 
 
 def test_route_audit_command_and_apply_summary(monkeypatch):
@@ -192,7 +195,7 @@ def test_telegram_mode_builds_command(monkeypatch):
     assert result["ok"] is True
     assert result["path"] == "proxy"
     assert fake.calls == [
-        ["--json", "telegram", "proxy", "--reason", "сеть режет DC"]
+        ["--json", "telegram", "proxy", "--no-restart", "--reason", "сеть режет DC"]
     ]
     assert actions.telegram_mode("через-луну")["ok"] is False
 

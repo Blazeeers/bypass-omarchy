@@ -242,3 +242,48 @@ def test_telegram_stays_direct_when_tgws_on():
     state["routes"]["telegram_path"] = {"now": "direct", "reason": "tg-ws"}
     tg = _target(build_map(state, {}), "telegram")
     assert tg["path"] == "direct"
+
+
+def test_telegram_falls_back_to_tgws_not_dpi_when_vpn_off():
+    """VPN выключен, но жив tg-ws: мост важнее обхода DPI."""
+    state = _state_vpn_off()
+    state["routes"]["telegram_path"] = {"now": "proxy", "setting": "proxy"}
+
+    tg = _target(build_map(state, {}), "telegram")
+
+    assert tg["intended"] == "vpn"
+    assert tg["path"] == "direct"
+
+
+def test_telegram_uses_dpi_when_vpn_and_tgws_off():
+    state = _state_vpn_off()
+    state["tgwsproxy"] = {"running": False}
+    state["routes"]["telegram_path"] = {"now": "proxy", "setting": "proxy"}
+
+    tg = _target(build_map(state, {}), "telegram")
+
+    assert tg["path"] == "dpi"
+
+
+def test_routing_mode_all_forces_vpn_targets():
+    state = _state(zapret={"active": False, "strategy": ""})
+    settings = {
+        "routing_mode": "all",
+        "youtube_via_vpn": False,
+        "discord_via": "zapret",
+    }
+    result = build_map(state, settings)
+
+    for target_id in ("youtube", "discord", "blocked", "telegram"):
+        item = _target(result, target_id)
+        assert item["intended"] == "vpn", target_id
+        assert item["path"] == "vpn", target_id
+
+
+def test_routing_mode_all_with_vpn_off_keeps_reserve():
+    state = _state_vpn_off(zapret={"active": False, "strategy": ""})
+    settings = {"routing_mode": "all", "youtube_via_vpn": False}
+
+    result = build_map(state, settings)
+
+    assert _target(result, "youtube")["path"] == "direct"

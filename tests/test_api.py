@@ -127,7 +127,7 @@ def test_service_methods_dispatch_and_validate(agent, monkeypatch):
     monkeypatch.setattr(vpn, "run_omavpn", fake_omavpn)
     telegram = rpc(agent.socket_path, "telegram.mode", {"mode": "proxy"})["result"]
     assert telegram["ok"] is True
-    assert omavpn_calls == [["--json", "telegram", "proxy"]]
+    assert omavpn_calls == [["--json", "telegram", "proxy", "--no-restart"]]
 
     systemctl_calls: list[list[str]] = []
 
