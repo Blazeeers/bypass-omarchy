@@ -36,7 +36,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from . import activity, config, diagnose, fsm, history, netmap, netmem, secrets, state, status, traffic
+from . import activity, config, diagnose, fsm, history, netmap, netmem, paths, secrets, state, status, traffic
 from .events import EventBus, state_event
 
 __all__ = [
@@ -243,7 +243,10 @@ class Supervisor:
         self._collector: Collector = collector or status.collect_state
         self._sampler = sampler
         if self._sampler is None and self.traffic_enabled:
-            self._sampler = traffic.TrafficSampler()
+            # База «за сутки» живёт в state, чтобы перезапуск агента её не терял.
+            self._sampler = traffic.TrafficSampler(
+                day_file=paths.state_dir(root) / "traffic_day.json"
+            )
         self._journal = journal if journal is not None else activity.ActivityJournal(root)
 
         # --- FSM надзора (Ф4b) ------------------------------------------

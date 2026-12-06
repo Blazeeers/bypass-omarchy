@@ -23,7 +23,9 @@ MTProto маскируется) и ``app.uninstall_plan`` (только спис
 удаления). Ф8 закрывает последние методы (:data:`STUB_METHODS` пуст):
 ``health.get``, ``refilter.*``, ``route.*``, ``telegram.mode``, ``tgws.*``,
 ``zapret.*`` и ``wizard.test`` — тонкими обёртками :mod:`actions`; в тестах
-подменяются ``run_omavpn``/systemctl, живые службы не трогаются.
+подменяются ``run_omavpn``/systemctl, живые службы не трогаются. ``app.uninstall``
+снимает только артефакты v4 под root (по маркеру в содержимом); боевой
+v3-плагин и его настройки из панели v4 не удаляются.
 """
 
 from __future__ import annotations
@@ -31,6 +33,7 @@ from __future__ import annotations
 import json
 import os
 import queue
+import shutil
 import socket
 import threading
 from pathlib import Path
@@ -890,6 +893,107 @@ class Api:
             "remove_settings": remove_settings,
         }
 
+    # --- удаление артефактов v4 (Ф7b, G6) ---------------------------------
+    #: Файлы, которые ставит v4. Боевого v3-плагина здесь нет и быть не должно:
+    #: ``omavpn``/``omavpn-guard``/``bypass-status`` и ``~/.config/omavpn``
+    #: снимает ``uninstall.sh`` вручную, из панели они не удаляются.
+    _UNINSTALL_V4_FILES = (
+        ".local/bin/omavpn-agent",
+        ".local/bin/omavpnctl",
+    )
+    _UNINSTALL_V4_UNITS = ("omavpn-agent.service",)
+    #: Маркеры «это наш скрипт v4». Файл с тем же именем без маркера — чужой.
+    _V4_MARKERS = ("omavpn_core", "omavpn-agent")
+
+    def _is_v4_artifact(self, path: Path) -> bool:
+        """v4 ли это: скрипт/юнит содержит маркер, а не просто совпал по имени."""
+        try:
+            text = path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            return False
+        return any(marker in text for marker in self._V4_MARKERS)
+
+    def _inside(self, path: Path, home: Path) -> bool:
+        """Путь обязан лежать под root: выйти за песочницу нельзя даже симлинком."""
+        try:
+            path.resolve().relative_to(home.resolve())
+        except (OSError, ValueError):
+            return False
+        return True
+
+    def _app_uninstall(self, params: dict[str, Any]) -> Any:
+        """Снять артефакты v4 под root. Чужой файл с тем же именем не трогаем."""
+        with_settings = params.get("with_settings", params.get("remove_settings", False))
+        if not isinstance(with_settings, bool):
+            raise RpcError(
+                ERROR_CODES["invalid_params"], "with_settings должно быть true/false"
+            )
+        home = paths.root(self.root)
+        removed: list[str] = []
+        skipped: list[dict[str, str]] = []
+        errors: list[dict[str, str]] = []
+
+        targets: list[Path] = [home / rel for rel in self._UNINSTALL_V4_FILES]
+        units_dir = home / ".config" / "systemd" / "user"
+        targets += [units_dir / unit for unit in self._UNINSTALL_V4_UNITS]
+
+        for path in targets:
+            shown = str(path)
+            if not self._inside(path, home):
+                skipped.append({"path": shown, "reason": "вне корня omavpn"})
+                continue
+            if not path.exists() and not path.is_symlink():
+                skipped.append({"path": shown, "reason": "нет файла"})
+                continue
+            if path.is_dir():
+                skipped.append({"path": shown, "reason": "это каталог, а не файл v4"})
+                continue
+            if not self._is_v4_artifact(path):
+                # Боевой ``omavpn``/чужой файл: имя совпало, маркера v4 нет.
+                skipped.append({"path": shown, "reason": "нет маркера v4"})
+                continue
+            try:
+                path.unlink()
+            except OSError as exc:
+                errors.append({"path": shown, "error": f"{type(exc).__name__}: {exc}"})
+                continue
+            removed.append(shown)
+
+        # Настройки — только вместе с реально снятыми артефактами v4: иначе на
+        # боевой машине ``with_settings`` стёр бы живые данные v3.
+        if with_settings:
+            if not removed:
+                for directory in (paths.config_dir(self.root), paths.state_dir(self.root)):
+                    skipped.append({
+                        "path": str(directory),
+                        "reason": "v4 не найден — настройки не трогаем",
+                    })
+            else:
+                for directory in (paths.config_dir(self.root), paths.state_dir(self.root)):
+                    shown = str(directory)
+                    if not directory.exists():
+                        skipped.append({"path": shown, "reason": "нет каталога"})
+                        continue
+                    if not self._inside(directory, home):
+                        skipped.append({"path": shown, "reason": "вне корня omavpn"})
+                        continue
+                    try:
+                        shutil.rmtree(directory)
+                    except OSError as exc:
+                        errors.append({"path": shown, "error": f"{type(exc).__name__}: {exc}"})
+                        continue
+                    removed.append(shown)
+        else:
+            for directory in (paths.config_dir(self.root), paths.state_dir(self.root)):
+                skipped.append({"path": str(directory), "reason": "настройки сохранены"})
+
+        return {
+            "ok": not errors,
+            "removed": removed,
+            "skipped": skipped,
+            "errors": errors,
+        }
+
     # --- вызовы -----------------------------------------------------------
     def call(self, method: Any, params: Any = None) -> Any:
         """Выполнить метод. Ошибки — :class:`RpcError`."""
@@ -953,6 +1057,8 @@ class Api:
             return self._service_call(method, params)
         if method == "app.uninstall_plan":
             return self._uninstall_call(method, params)
+        if method == "app.uninstall":
+            return self._app_uninstall(params)
         if method in STUB_METHODS:
             return not_implemented()
         raise RpcError(ERROR_CODES["method_not_found"], f"метод не найден: {method}")

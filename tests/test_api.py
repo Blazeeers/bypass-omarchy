@@ -614,3 +614,97 @@ def test_uninstall_plan_only_reads(agent):
 
     bad = rpc(agent.socket_path, "app.uninstall_plan", {"with_settings": "yes"})
     assert bad["error"]["code"] == -32602
+
+
+def test_uninstall_removes_only_v4_artifacts(agent):
+    """app.uninstall снимает v4 по маркеру; боевой v3 и его данные не трогает."""
+    home = paths.root()
+    bin_dir = home / ".local" / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    agent_script = bin_dir / "omavpn-agent"
+    agent_script.write_text(
+        "#!/usr/bin/env python3\nfrom omavpn_core.server import AgentServer\n",
+        encoding="utf-8",
+    )
+    ctl_script = bin_dir / "omavpnctl"
+    ctl_script.write_text("#!/usr/bin/env python3\nimport omavpn_core.api\n", encoding="utf-8")
+    # Боевой CLI v3: то же имя семейства, но без маркера v4 — удалять нельзя.
+    legacy = bin_dir / "omavpn"
+    legacy.write_text("#!/usr/bin/env python3\nprint('omavpn v3')\n", encoding="utf-8")
+    units_dir = home / ".config" / "systemd" / "user"
+    units_dir.mkdir(parents=True, exist_ok=True)
+    unit = units_dir / "omavpn-agent.service"
+    unit.write_text("[Service]\nExecStart=%h/.local/bin/omavpn-agent\n", encoding="utf-8")
+    config.save_settings({})
+    state_mod.save_state(state_mod.initial_state())
+
+    result = rpc(agent.socket_path, "app.uninstall")["result"]
+
+    assert result["ok"] is True
+    assert result["errors"] == []
+    for path in (agent_script, ctl_script, unit):
+        assert str(path) in result["removed"]
+        assert not path.exists()
+    assert legacy.exists()
+    assert str(legacy) not in result["removed"]
+    # Без with_settings каталоги настроек на месте и честно в skipped.
+    assert paths.config_dir().exists() and paths.state_path().exists()
+    assert any(
+        item["path"] == str(paths.config_dir()) for item in result["skipped"]
+    )
+
+
+def test_uninstall_keeps_file_without_v4_marker(agent):
+    """Файл с нашим именем, но без маркера v4, — чужой: не удаляем."""
+    home = paths.root()
+    ctl = home / ".local" / "bin" / "omavpnctl"
+    ctl.parent.mkdir(parents=True, exist_ok=True)
+    ctl.write_text("#!/bin/sh\necho 'какой-то другой omavpnctl'\n", encoding="utf-8")
+
+    result = rpc(agent.socket_path, "app.uninstall")["result"]
+
+    assert result["ok"] is True
+    assert ctl.exists()
+    assert str(ctl) not in result["removed"]
+    assert any(
+        item["path"] == str(ctl) and item["reason"] == "нет маркера v4"
+        for item in result["skipped"]
+    )
+
+
+def test_uninstall_with_settings_purges_v4_data(agent):
+    home = paths.root()
+    ctl = home / ".local" / "bin" / "omavpnctl"
+    ctl.parent.mkdir(parents=True, exist_ok=True)
+    ctl.write_text("#!/usr/bin/env python3\nimport omavpn_core.api\n", encoding="utf-8")
+    config.save_settings({})
+    state_mod.save_state(state_mod.initial_state())
+
+    result = rpc(agent.socket_path, "app.uninstall", {"with_settings": True})["result"]
+
+    assert result["ok"] is True
+    assert not paths.config_dir().exists()
+    assert not paths.state_dir().exists()
+    assert str(paths.config_dir()) in result["removed"]
+    assert str(paths.state_dir()) in result["removed"]
+
+
+def test_uninstall_with_settings_keeps_data_when_v4_absent(agent):
+    """Нет артефактов v4 — with_settings не стирает живые данные v3."""
+    config.save_settings({})
+    state_mod.save_state(state_mod.initial_state())
+
+    result = rpc(agent.socket_path, "app.uninstall", {"with_settings": True})["result"]
+
+    assert result["ok"] is True
+    assert result["removed"] == []
+    assert paths.config_dir().exists() and paths.state_path().exists()
+    assert any(
+        item["path"] == str(paths.config_dir()) and "v4 не найден" in item["reason"]
+        for item in result["skipped"]
+    )
+
+
+def test_uninstall_validates_with_settings(agent):
+    bad = rpc(agent.socket_path, "app.uninstall", {"with_settings": "yes"})
+    assert bad["error"]["code"] == -32602

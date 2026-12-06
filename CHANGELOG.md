@@ -25,6 +25,10 @@ JSON-RPC 2.0), единый `state.json` как источник правды, �
 - `presets/secrets/transfer/wizard` — 4 сценария, маскирование, перенос, мастер.
 - `history/checks/diagnose` — история, свои проверки, диагностика списком.
 - `updater/panic` — обновления (SHA256+откат, G5), «Отключить всё».
+- `traffic`: расход за сутки (`traffic_day.json`, база переживает перезапуск)
+  и за сеанс; поля `day_rx/day_tx/session_rx/session_tx/day_date`.
+- `app.uninstall`: удаление только артефактов v4 под root (`omavpn-agent`,
+  `omavpnctl`, unit), по маркеру в содержимом; боевой v3-плагин не трогается.
 - QML v4: `NetworkMap`, `TrafficGraph`, `VpnCard`/`ServerList`,
   `ProfileCard`/`ProfilesPage`, `HistoryPage`, `DiagnoseCard`, `ChecksEditor`,
   `SettingsPage`, `Wizard`, `TelegramCard`, `PanicButton`, `UpdatesCard`.

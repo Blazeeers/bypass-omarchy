@@ -21,6 +21,11 @@ refilter, traffic, profiles, activity, history_summary, diagnose, wizard,
 updates, jobs, net, fsm, netmap, degraded`. Секреты (ссылки `vless://`, UUID,
 `publicKey`, MTProto secret) на границе API маскируются.
 
+Секция `traffic`: `rx`/`tx` — сглаженная скорость (Б/с), `series` — ring buffer
+на 120 точек, `day_rx`/`day_tx` — расход с начала суток (база в
+`<state>/traffic_day.json`, переживает перезапуск агента), `session_rx`/`session_tx`
+— с запуска сэмплера, `day_date` — дата, к которой относится база.
+
 ## Методы
 
 ### Чтение состояния
@@ -70,6 +75,7 @@ updates, jobs, net, fsm, netmap, degraded`. Секреты (ссылки `vless:
 | `updates.check {force}`, `updates.update_all`, `updates.update_component {name}` | обновления (SHA256, откат, G5) |
 | `panic.disable_all` | «Отключить всё» с отчётом по шагам |
 | `app.uninstall_plan {with_settings}` | план удаления (только чтение) |
+| `app.uninstall {with_settings}` | снять артефакты v4 под root (`omavpn-agent`, `omavpnctl`, unit `omavpn-agent.service`); чужой файл без маркера v4 остаётся, боевой v3-плагин не трогается. Ответ `{ok, removed, skipped, errors}` |
 | `guard.tick` | ручной тик надзора |
 | `theme.set {value}`, `autoconnect.set`, `autoheal.set`, `quiet.set` | настройки поведения |
 

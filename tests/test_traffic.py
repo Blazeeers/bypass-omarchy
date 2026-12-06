@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 from omavpn_core.traffic import CAPACITY, TrafficSampler, read_netdev_counters
 
 
@@ -75,3 +77,99 @@ def test_sample_without_reader_reports_zero_when_iface_absent(tmp_path):
     assert point["rx"] == 0 and point["tx"] == 0
     assert point["rx_total"] == 0
     assert point["series"] == [[10, 0, 0]]
+
+
+# --- расход за сутки и за сеанс ---------------------------------------------
+
+def test_day_counter_starts_from_first_sample_and_survives_restart(tmp_path):
+    day_file = tmp_path / "traffic_day.json"
+    day_of = lambda _moment: "2026-12-06"  # noqa: E731
+    sampler = TrafficSampler("omavpn0", day_file=day_file, day_of=day_of)
+
+    first = sampler.sample((10_000, 5_000), now=100.0)
+    assert first["day_date"] == "2026-12-06"
+    assert first["day_rx"] == 0 and first["day_tx"] == 0
+    assert first["session_rx"] == 0 and first["session_tx"] == 0
+
+    second = sampler.sample((12_000, 5_500), now=101.0)
+    assert second["day_rx"] == 2_000 and second["day_tx"] == 500
+    assert second["session_rx"] == 2_000 and second["session_tx"] == 500
+
+    stored = json.loads(day_file.read_text(encoding="utf-8"))
+    assert stored == {"date": "2026-12-06", "base_rx": 10_000, "base_tx": 5_000}
+
+    # Перезапуск агента: база дня читается с диска, сеанс начинается заново.
+    restarted = TrafficSampler("omavpn0", day_file=day_file, day_of=day_of)
+    point = restarted.sample((12_000, 5_500), now=200.0)
+    assert point["day_rx"] == 2_000 and point["day_tx"] == 500
+    assert point["session_rx"] == 0 and point["session_tx"] == 0
+
+
+def test_day_base_resets_on_new_date(tmp_path):
+    day_file = tmp_path / "traffic_day.json"
+    today = {"value": "2026-12-06"}
+    sampler = TrafficSampler(day_file=day_file, day_of=lambda _m: today["value"])
+
+    sampler.sample((1_000, 100), now=1.0)
+    sampler.sample((2_000, 200), now=2.0)
+    assert sampler.snapshot()["day_rx"] == 1_000
+
+    today["value"] = "2026-12-07"
+    switched = sampler.sample((2_500, 250), now=3.0)
+    assert switched["day_date"] == "2026-12-07"
+    assert switched["day_rx"] == 0 and switched["day_tx"] == 0
+    assert json.loads(day_file.read_text(encoding="utf-8"))["base_rx"] == 2_500
+    # Сеанс — накопление с запуска, смена суток его не сбрасывает.
+    assert switched["session_rx"] == 1_500 and switched["session_tx"] == 150
+
+
+def test_day_counter_reset_does_not_go_negative(tmp_path):
+    sampler = TrafficSampler(
+        day_file=tmp_path / "traffic_day.json", day_of=lambda _m: "2026-12-06"
+    )
+    sampler.sample((5_000, 5_000), now=1.0)
+
+    after_down = sampler.sample((0, 10), now=2.0)      # TUN пересоздали
+    assert after_down["day_rx"] == 0 and after_down["day_tx"] == 0
+    assert after_down["session_rx"] == 0
+
+    grown = sampler.sample((300, 40), now=3.0)
+    assert grown["day_rx"] == 300 and grown["day_tx"] == 30
+    assert grown["session_rx"] == 300 and grown["session_tx"] == 30
+
+
+def test_session_accumulates_across_reset_of_rates():
+    sampler = TrafficSampler(day_of=lambda _m: "2026-12-06")
+    sampler.sample((1_000, 1_000), now=1.0)
+    sampler.reset()                                    # смена интерфейса
+    point = sampler.sample((1_500, 1_200), now=2.0)
+    assert point["session_rx"] == 500 and point["session_tx"] == 200
+
+
+def test_day_counter_uses_patched_proc_reader(tmp_path, monkeypatch):
+    """Счётчики приходят из подменённого чтения /proc/net/dev, не с диска."""
+    counters = {"rx": 500, "tx": 50}
+    monkeypatch.setattr(
+        "omavpn_core.traffic.read_netdev_counters",
+        lambda iface, proc_path="/proc/net/dev": (counters["rx"], counters["tx"]),
+    )
+    sampler = TrafficSampler(
+        day_file=tmp_path / "traffic_day.json", day_of=lambda _m: "2026-12-06"
+    )
+    assert sampler.sample(now=100.0)["day_rx"] == 0
+
+    counters["rx"], counters["tx"] = 1_500, 250
+    point = sampler.sample(now=101.0)
+    assert point["day_rx"] == 1_000 and point["day_tx"] == 200
+    assert point["session_rx"] == 1_000 and point["session_tx"] == 200
+
+
+def test_broken_day_file_is_ignored(tmp_path):
+    day_file = tmp_path / "traffic_day.json"
+    day_file.write_text("{не json", encoding="utf-8")
+    sampler = TrafficSampler(day_file=day_file, day_of=lambda _m: "2026-12-06")
+
+    point = sampler.sample((700, 70), now=1.0)
+    assert point["day_date"] == "2026-12-06"
+    assert point["day_rx"] == 0
+    assert json.loads(day_file.read_text(encoding="utf-8"))["base_rx"] == 700
