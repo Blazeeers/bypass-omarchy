@@ -111,6 +111,8 @@ def _telegram_path(state: dict) -> tuple[str, str]:
         _dict(state.get("direct")).get("telegram")
     )
     if entry_path(current.get("now")) == "vpn":
+        if _text(current.get("source")).lower() == "socks5":
+            return "vpn", "Telegram идёт через SOCKS5 (Xray/VPN)"
         return "vpn", "Telegram идёт через VPN"
     if current.get("now"):
         return "direct", "Telegram идёт напрямую (tg-ws)"

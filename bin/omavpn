@@ -2717,40 +2717,82 @@ def telegram_probe(force: bool = False,
 TGWS_CONFIG_FILE = os.path.join(os.path.expanduser("~"), ".config", "TgWsProxy", "config.json")
 
 
-def tgws_bridge_up() -> bool:
-    """Локальный tg-ws-proxy слушает: Telegram идёт через него, а не через VPN."""
+def _tgws_port() -> int:
+    """Порт локального tg-ws-моста из его конфига (по умолчанию 1443)."""
     port = 1443
+    cfg = load_json(Path(TGWS_CONFIG_FILE), {})
+    if isinstance(cfg, dict):
+        try:
+            if cfg.get("port"):
+                port = int(cfg.get("port"))
+        except (ValueError, TypeError):
+            pass
+    return port
+
+
+def telegram_proxy_usage() -> str:
+    """Фактический путь Telegram по его активным соединениям (`ss -tnp`).
+
+    Сам по себе слушающий tg-ws-мост ничего не значит: клиент может быть
+    настроен на локальный SOCKS5 (Xray→VPN), и тогда трафик идёт не через мост.
+    Смотрим, к какому локальному порту реально подключён процесс Telegram:
+    peer 127.0.0.1:<порт моста> — "tgws", другой локальный порт — "socks5".
+    Пусто — соединений не видно или `ss` недоступен.
+    """
     try:
-        cfg = load_json(Path(TGWS_CONFIG_FILE), {})
-        if isinstance(cfg, dict) and cfg.get("port"):
-            port = int(cfg.get("port"))
-    except (OSError, ValueError, TypeError):
-        pass
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.settimeout(0.3)
-    try:
-        return sock.connect_ex(("127.0.0.1", port)) == 0
-    finally:
-        sock.close()
+        proc = subprocess.run(["ss", "-tnp"], capture_output=True, text=True,
+                              timeout=2)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if proc.returncode != 0:
+        return ""
+    tgws_port = _tgws_port()
+    found: set[str] = set()
+    for line in proc.stdout.splitlines():
+        parts = line.split()
+        # State Recv-Q Send-Q Local:Port Peer:Port users:(...)
+        if len(parts) < 5 or parts[0] != "ESTAB":
+            continue
+        names = re.findall(r'"([^"]+)"', " ".join(parts[5:]))
+        if not any("telegram" in name.lower() for name in names):
+            continue
+        host, sep, port = parts[4].rpartition(":")
+        if not sep or host != "127.0.0.1":
+            continue
+        try:
+            port_num = int(port)
+        except ValueError:
+            continue
+        found.add("tgws" if port_num == tgws_port else "socks5")
+    if "tgws" in found:  # приоритет мосту: он и есть «лёгкий» путь
+        return "tgws"
+    if "socks5" in found:
+        return "socks5"
+    return ""
 
 
 def telegram_outbound(force: bool = False) -> dict:
     """Куда направить процессы Telegram: {"outbound", "source", "reason", "probe"}.
 
-    Приоритет — ручной оверрайд, иначе живая проба. Если пробу сделать нельзя,
-    остаётся прежнее поведение (direct): молча уводить весь Telegram в туннель
-    по догадке нельзя — домашний сценарий с tg-ws-proxy так и задуман.
+    Приоритет — ручной оверрайд, затем фактический путь по соединениям
+    Telegram (`ss`), иначе живая проба. Если пробу сделать нельзя, остаётся
+    прежнее поведение (direct): молча уводить весь Telegram в туннель по
+    догадке нельзя — домашний сценарий с tg-ws-proxy так и задуман.
     """
     setting = telegram_setting()
     if setting in ("direct", "proxy"):
         entry = process_overrides().get("telegram") or {}
         return {"outbound": setting, "source": "override",
                 "reason": entry.get("reason", ""), "probe": None}
-    # tg-ws локальный мост: если слушает, Telegram идёт через него, а не в VPN.
-    # Это приоритет «лёгкого инструмента» над туннелем.
-    if tgws_bridge_up():
+    # Куда реально подключён процесс Telegram, а не «что слушает мост»:
+    # клиент на SOCKS5 ходит через Xray/VPN, хотя tg-ws тоже запущен.
+    usage = telegram_proxy_usage()
+    if usage == "tgws":
         return {"outbound": "direct", "source": "tgws",
-                "reason": "Telegram через tg-ws-proxy", "probe": None}
+                "reason": "Telegram идёт через мост tg-ws", "probe": None}
+    if usage == "socks5":
+        return {"outbound": "proxy", "source": "socks5",
+                "reason": "Telegram идёт через SOCKS5 (Xray/VPN)", "probe": None}
     probe = telegram_probe(force=force)
     if not probe.get("probed"):
         return {"outbound": "direct", "source": "unknown",
@@ -2811,12 +2853,23 @@ def telegram_path_field() -> dict:
     probe = load_json(TELEGRAM_PROBE_FILE, {})
     if not isinstance(probe, dict):
         probe = {}
-    return {"setting": telegram_setting(),
-            "now": current_telegram_outbound(),
+    setting = telegram_setting()
+    if setting in ("direct", "proxy"):
+        now, source = setting, "override"
+    else:
+        usage = telegram_proxy_usage()
+        if usage == "socks5":
+            now, source = "proxy", "socks5"
+        elif usage == "tgws":
+            now, source = "direct", "tgws"
+        else:
+            now, source = current_telegram_outbound(), "probe"
+    return {"setting": setting,
+            "now": now,
             "direct_ok": bool(probe.get("direct_ok")),
             "probed": bool(probe.get("probed")),
             "ts": _num(probe.get("ts"), 0),
-            "source": "override" if telegram_setting() != "auto" else "probe"}
+            "source": source}
 
 
 def telegram_path_field_safe() -> dict:
