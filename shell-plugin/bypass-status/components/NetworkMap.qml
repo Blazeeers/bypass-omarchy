@@ -233,8 +233,9 @@ Item {
            tone: root.tgwsBroken ? root.urgent : root.tgwsColor
            pulse: root.tgwsBroken; pulseColor: root.urgent
            flow: !root.tgwsBroken
+           broken: root.tgwsBroken
            on: root.tgwsOn
-           sub: root.tgwsBroken ? "мост есть, Telegram недоступен"
+           sub: root.tgwsBroken ? "Telegram недоступен"
                 : (root.tgwsOn ? "локальный мост" : "выключен")
            onChipTapped: root.toggleTgws() }
   }
@@ -313,9 +314,12 @@ Item {
     property color pulseColor: root.foreground
     // Бегущая точка вдоль дорожки: у сломанной ветки движения нет — только пульс.
     property bool flow: true
+    // Сломанная ветка: подпись в узле переносится на две строки — ветке нужен
+    // чуть больший отступ по высоте, иначе текст вылезает за блок.
+    property bool broken: false
     signal chipTapped()
     x: 0; width: root.width
-    height: Math.max(root.minLaneH,
+    height: Math.max(root.minLaneH + (lane.broken ? root.itemH * 2 : 0),
                      root.lanePad * 2 + destItems.length * root.itemH
                      + Math.max(0, destItems.length - 1) * root.itemGap) * root.s
 
@@ -461,7 +465,9 @@ Item {
         }
         Text { width: parent.width; text: lane.sub; visible: text !== ""
                color: root.dim; font.family: root.fontFamily
-               font.pixelSize: root.fCaption; elide: Text.ElideRight }
+               font.pixelSize: root.fCaption
+               wrapMode: Text.WordWrap; maximumLineCount: 2
+               elide: Text.ElideRight }
       }
     }
 
