@@ -106,3 +106,70 @@ def test_install_gates_timers_and_autostart():
     assert text.count("if vpn_timers_ready; then") >= 4
     assert "if autostart_ready; then" in text
     assert "if ! install_result_code; then" in text
+
+
+def _failure_block() -> str:
+    """Итоговый блок install.sh: от `if ! install_result_code` до закрывающего `fi`."""
+    text = (REPO_ROOT / "install.sh").read_text(encoding="utf-8")
+    start = text.find("if ! install_result_code; then")
+    success = text.find("\ncat <<EOF\n\nГотово.", start)
+    assert start != -1 and success != -1, "не найден итоговый блок install.sh"
+    end = text.rfind("fi", start, success)
+    assert end != -1, "не найден конец итогового блока"
+    return text[start:end + 2]
+
+
+@pytest.mark.parametrize(
+    ("root_fail", "rc", "autostart"),
+    [("1", 1, 1), ("", 0, 0)],
+)
+def test_root_denied_blocks_autostart_and_success(tmp_path, root_fail, rc, autostart):
+    """Отказ root — провал установки: rc≠0, без «Готово», autostart не включается.
+
+    root не вызывается: берём готовые функции установщика и итоговый блок,
+    подставляем состояние (как будто агент и панель готовы). Таймеры обязаны
+    остаться доступными и при отказе root — они не требуют caps.
+    """
+    script = (
+        "RUNTIME_OK=1\n"
+        + _readiness_functions()
+        + '\nreadiness "" ""\n'
+        + f'ROOT_FAIL="{root_fail}"\n'
+        + "TIMERS_OK=1\nAUTOSTART_ENABLED=0\n"
+        + 'HERE="/repo"\n'
+        + 'AGENT_UNIT_NAME="omavpn-agent.service"\n'
+        + 'PLUGIN_ID="io.github.blazeeers.omavpn"\n'
+        + "vpn_timers_ready; echo timers:$?\n"
+        + "autostart_ready; echo autostart:$?\n"
+        + "install_result_code; echo rc:$?\n"
+        + _failure_block()
+        + "\n"
+    )
+    proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+    lines = dict(
+        line.split(":", 1)
+        for line in proc.stdout.strip().splitlines()
+        if ":" in line
+    )
+
+    assert lines["timers"] == "0", "VPN-таймеры не должны зависеть от root"
+    assert lines["autostart"] == str(autostart), "autostart без root включать нельзя"
+    assert lines["rc"] == str(rc), "код установки должен отражать отказ root"
+    assert proc.returncode == rc, "итоговый блок должен завершаться тем же кодом"
+
+    if rc != 0:
+        assert "Готово" not in proc.stdout + proc.stderr, "нельзя писать «Готово»"
+        assert "root-owned" in proc.stderr and "caps" in proc.stderr
+        assert "sudo ./install.sh" in proc.stderr, "нужна точная команда повтора"
+        assert "VPN работать не будет" in proc.stderr
+    else:
+        assert "Готово" not in proc.stdout + proc.stderr
+        assert proc.stderr.strip() == ""
+
+
+def test_install_sets_root_fail_on_root_denial():
+    """Регрессия: отказ root-части должен выставлять ROOT_FAIL, а не только warn."""
+    text = (REPO_ROOT / "install.sh").read_text(encoding="utf-8")
+    assert 'ROOT_FAIL=""' in text, "ROOT_FAIL должен быть объявлен"
+    assert "ROOT_FAIL=1" in text, "отказ root должен выставлять ROOT_FAIL"
+

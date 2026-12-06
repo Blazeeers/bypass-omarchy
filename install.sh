@@ -74,6 +74,9 @@ wait_agent_ready() { # $1 — общий дедлайн в секундах (п�
 # и установщик говорил «Готово» даже когда виджет не встал. Теперь причина
 # складывается в PANEL_FAIL (глобальная: по ней итог и блокировка таймеров).
 PANEL_FAIL=""
+# Root-часть (root-owned бинарники, caps, хуки, polkit) не выполнена. Без caps
+# TUN не поднимется, поэтому это провал установки, а не «просто предупреждение».
+ROOT_FAIL=""
 # Файлы плагина легли на диск (ещё не значит «включён»): по этому флагу
 # --plugin-only отличает «не скопировал» от «скопировал, но оболочка не приняла».
 PLUGIN_COPIED=0
@@ -597,8 +600,9 @@ fi
 # срабатывает только при входе в сессию. После сна NetworkManager поднимает
 # Wi-Fi позже, чем стартует VPN, и sing-box мог собраться без default route —
 # TUN есть, трафика нет. Хук ловит up/dhcp4-change у NetworkManager и фазу post
-# у system-sleep. Оба пути системные, поэтому нужен root; недоступный root не
-# рвёт установку: без хука работает таймер guard, просто медленнее.
+# у system-sleep. Оба пути системные, поэтому нужен root. Без root-owned
+# бинарников и caps TUN не поднимется — установка завершится ошибкой; таймеры
+# guard при этом всё равно ставятся, чтобы надзор был даже без TUN.
 say "Ставлю системные хуки и polkit-правило (root): NetworkManager, сон, DNS…"
 HOOK_NM=/etc/NetworkManager/dispatcher.d/95-omavpn-net
 HOOK_SLEEP=/usr/lib/systemd/system-sleep/omavpn-net
@@ -643,6 +647,7 @@ if [ "$HOOK_OK" = 1 ]; then
     fi
   fi
 else
+  ROOT_FAIL=1
   warn "Не удалось выполнить root-часть (нет root)."
   warn "Без неё не будет root-owned бинарников, caps, хуков и polkit-правила."
   warn "Туннель будет восстанавливаться по таймеру guard, а не сразу после сна."
@@ -672,8 +677,10 @@ readiness() {    # $1 — AGENT_FAIL, $2 — PANEL_FAIL
 }
 readiness "$AGENT_FAIL" "$PANEL_FAIL"
 vpn_timers_ready() { [ "$TIMERS_OK" = 1 ]; }
-autostart_ready() { [ "$AGENT_OK" = 1 ] && [ "$PANEL_OK" = 1 ]; }
-install_result_code() { [ "$AGENT_OK" = 1 ] && [ "$PANEL_OK" = 1 ]; }
+# Автозапуск поднимает VPN при входе: без root-owned бинарников и caps он
+# запускал бы заведомо нерабочий туннель. Панель может быть включена и без root.
+autostart_ready() { [ "$AGENT_OK" = 1 ] && [ "$PANEL_OK" = 1 ] && [ -z "$ROOT_FAIL" ]; }
+install_result_code() { [ "$AGENT_OK" = 1 ] && [ "$PANEL_OK" = 1 ] && [ -z "$ROOT_FAIL" ]; }
 
 # --- CLI виджета «Обходы» --------------------------------------------------
 if [ -f "$HERE/bin/bypass-status" ]; then
@@ -1079,28 +1086,43 @@ fi
 
 # --- Итог -------------------------------------------------------------------
 # «Готово» без работающего агента — ровно та ошибка, из-за которой панель на
-# чистой установке оставалась без данных. Если агент не поднялся или статус не
-# отвечает, возвращаем причину и ненулевой код.
+# чистой установке оставалась без данных. Отсутствие root-части тоже провал:
+# без root-owned sing-box и caps TUN не поднимется, VPN работать не будет.
 if ! install_result_code; then
+  echo >&2
+  echo "Установка НЕ завершена полностью." >&2
+
+  if [ -n "$ROOT_FAIL" ]; then
+    cat >&2 <<EOF
+
+Root-часть НЕ выполнена: нет root-owned бинарников в /usr/local/libexec/omavpn,
+нет caps на системном sing-box, нет хуков NetworkManager/sleep и polkit-правила.
+Без caps TUN-туннель не поднимется — VPN работать не будет.
+
+Повторить установку с root (одна команда):
+  cd $HERE && sudo ./install.sh
+Если sudo недоступен, тот же ./install.sh из терминала сам попробует pkexec.
+EOF
+  fi
+
   cat >&2 <<EOF
 
-Установка НЕ завершена полностью.
-  Агент:  ${AGENT_FAIL:-готов}
-  Панель: ${PANEL_FAIL:-готова}
+Агент:  ${AGENT_FAIL:-готов}
+Панель: ${PANEL_FAIL:-готова}
 
-Файлы и хуки на месте; VPN-таймеры (guard, route-audit, refilter, updates) включены:
-  $TIMERS_OK (1 — включены).
+VPN-таймеры (guard, route-audit, refilter, updates) включены: $TIMERS_OK (1 — да).
 Автозапуск агента: $AUTOSTART_ENABLED (1 — включён).
 
-Панель не получит состояние VPN или виджет не включён.
 Проверить: systemctl --user status $AGENT_UNIT_NAME
            journalctl --user -u $AGENT_UNIT_NAME -n 50
 
 Затем:     systemctl --user start $AGENT_UNIT_NAME
            omarchy plugin enable $PLUGIN_ID
            omarchy bar move $PLUGIN_ID --section right
-           systemctl --user enable omavpn-autostart.service
 EOF
+  if [ "$AUTOSTART_ENABLED" != 1 ] && autostart_ready; then
+    echo "           systemctl --user enable omavpn-autostart.service" >&2
+  fi
   exit 1
 fi
 
