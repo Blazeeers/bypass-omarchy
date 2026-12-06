@@ -425,18 +425,23 @@ class Supervisor:
         snapshot = state.load_state(self.root)
         state.merge_intent(snapshot, settings)
 
-        degraded = [
-            item
-            for item in (snapshot.get("degraded") or [])
-            if item not in ("settings_error", "status")
-        ]
+        # degraded — производная от текущего сбора, а не накопительный журнал.
+        # Раньше одна разовая ошибка bypass-status оставалась в state.json
+        # навсегда: список переносили из прошлого снапшота и чистили только
+        # settings_error/status. При удачном сборе список должен исчезнуть.
+        status_due = self.status_enabled and (
+            self._last_status <= 0 or moment - self._last_status >= self.status_interval
+        )
+        degraded = (
+            [] if status_due else
+            [item for item in (snapshot.get("degraded") or [])
+             if item not in ("settings_error", "status")]
+        )
         if not loaded.ok:
             degraded.append("settings_error")
 
         # --- статус (только чтение) --------------------------------------
-        if self.status_enabled and (
-            self._last_status <= 0 or moment - self._last_status >= self.status_interval
-        ):
+        if status_due:
             fresh = self._safe_collect(settings, health=False)
             # Попытка и успех — разные вещи. ``_last_status`` двигается всегда,
             # чтобы неудача не вызывала retry-storm каждые 5 с. А возраст

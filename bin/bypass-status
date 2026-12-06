@@ -784,6 +784,21 @@ def _tgws_churn(pids: list[int], log_path: str) -> dict:
     return churn
 
 
+def _omavpn_settings() -> dict:
+    data = _read_json(os.path.join(HOME, ".config", "omavpn", "settings.json"))
+    return data if isinstance(data, dict) else {}
+
+
+def _telegram_path_setting() -> str:
+    data = _read_json(os.path.join(HOME, ".config", "omavpn",
+                                   "process_overrides.json"))
+    if isinstance(data, dict):
+        entry = data.get("telegram")
+        if isinstance(entry, dict):
+            return str(entry.get("path") or "auto")
+    return "auto"
+
+
 def tgwsproxy_status() -> dict:
     pids = _tgws_pids()
     conf = os.path.join(HOME, ".config", "TgWsProxy", "config.json")
@@ -809,8 +824,15 @@ def tgwsproxy_status() -> dict:
     elif reachable is True:
         working, reason = True, "ok"
     elif reachable is False:
-        working = False
-        reason = "Telegram недоступен напрямую (режет провайдер)"
+        # Прямой канал закрыт, но если Telegram принудительно переведён в VPN,
+        # мост работает через туннель. Иначе панель красила tg-ws красным,
+        # хотя процесс и его трафик живы.
+        if _telegram_path_setting() == "proxy":
+            working = True
+            reason = "работает через VPN (Telegram path=proxy)"
+        else:
+            working = False
+            reason = "Telegram недоступен напрямую (режет провайдер)"
     else:
         working, reason = None, "неизвестно: физический WAN не найден"
     return {
@@ -1226,8 +1248,16 @@ def health_items(app: str, cli: str) -> tuple[list, dict]:
         items.append({"id": "zapret", "name": "zapret", "state": "idle",
                       "detail": "в этой сети выбран режим VPN, обход не используется"})
     elif z.get("service") != "active":
-        items.append({"id": "zapret", "name": "zapret", "state": "bad",
-                      "detail": "служба zapret не работает"})
+        # Если человек выбрал VPN для YouTube/Discord, выключенный системный
+        # zapret — намеренный режим, а не поломка. Иначе health красит бар
+        # красным и FSM зря лечит.
+        settings = _omavpn_settings()
+        if settings.get("youtube_via_vpn") or str(settings.get("discord_via") or "") == "vpn":
+            items.append({"id": "zapret", "name": "zapret", "state": "idle",
+                          "detail": "не используется: YouTube/Discord идут через VPN"})
+        else:
+            items.append({"id": "zapret", "name": "zapret", "state": "bad",
+                          "detail": "служба zapret не работает"})
     else:
         mode = z.get("mode") or "?"
         items.append({"id": "zapret", "name": "zapret", "state": "ok",
@@ -1387,7 +1417,16 @@ def run_health(heal_vpn: bool = True) -> dict:
     if os.path.exists(HEALTH_LOCK):
         try:
             if time.time() - os.path.getmtime(HEALTH_LOCK) < 180:
-                return {"ok": False, "reason": "already_running"}
+                # Занятый лок — это не «health сломан». Отдаём последний
+                # снимок с busy=true; иначе один параллельный вызов навсегда
+                # оставлял degraded=["bypass_status"] и красный бар.
+                cached = cached_health("omavpn")
+                if cached:
+                    return {**cached, "busy": True}
+                return {"ok": True, "busy": True, "verdict": "unknown",
+                        "checked": time.time(),
+                        "summary": "проверка уже идёт", "items": [],
+                        "reason": "already_running"}
         except OSError:
             pass
     os.makedirs(os.path.dirname(HEALTH_LOCK), exist_ok=True)
@@ -2948,6 +2987,14 @@ def update_zapret() -> dict:
     pkg = "zapret-git" if run(["pacman", "-Q", "zapret-git"]) else "zapret"
     term_cmd = f"yay -S --noconfirm --needed {pkg}; echo; read -rp 'Готово, нажми Enter…'"
     if run(["pacman", "-Si", pkg]):
+        # Сначала passwordless sudo: у пользователя может быть NOPASSWD ALL,
+        # а pkexec идёт через polkit и всё равно спрашивает пароль.
+        sudo = shutil.which("sudo")
+        if sudo:
+            rc, _ = run_rc([sudo, "-n", "pacman", "-S", "--noconfirm", "--needed", pkg],
+                           timeout=1800)
+            if rc == 0:
+                return {"ok": True, "package": pkg}
         pkexec = shutil.which("pkexec")
         if pkexec:
             rc, _ = run_rc([pkexec, "pacman", "-S", "--noconfirm", "--needed", pkg], timeout=1800)

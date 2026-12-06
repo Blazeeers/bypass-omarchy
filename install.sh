@@ -393,16 +393,21 @@ if [ -f "$HERE/bin/omavpn-agent" ] && [ -d "$HERE/lib/omavpn_core" ] \
       warn "Агент стал активен во время установки — не перезапускаю его."
       warn "Новые файлы на диске; перезапустите вручную в окно обслуживания:"
       warn "  systemctl --user restart $AGENT_UNIT_NAME"
+      # Active != RPC ready. Не говорим «Готово», пока сокет не ответил.
+      if ! timeout 10 "$LOCAL_BIN/omavpnctl" status >/dev/null 2>&1; then
+        AGENT_FAIL="агент уже был active, но omavpnctl status не ответил"
+      fi
     elif [ "$UNIT_ACTION" = "skip" ] || [ ! -f "$AGENT_UNIT" ]; then
       AGENT_FAIL="юнит $AGENT_UNIT не установлен — агенту неоткуда стартовать"
     elif ! systemctl --user enable --now "$AGENT_UNIT_NAME" >/dev/null 2>&1; then
       AGENT_FAIL="systemctl --user enable --now $AGENT_UNIT_NAME завершился ошибкой"
     else
       # Агент после старта открывает сокет не мгновенно, но «Подключено» до
-      # первого ответа было бы ложью. Ждём ограниченно; статус спрашиваем
-      # только чтением (status.get), VPN не поднимаем.
+      # первого ответа было бы ложью. Type=simple становится active раньше
+      # готовности RPC, поэтому ждём именно ответ status.get (только чтение),
+      # а не только active. Одна проверка давала ложный exit 1 на rc.2.
       agent_ready=0
-      for _ in $(seq 1 15); do
+      for _ in $(seq 1 20); do
         if systemctl --user is-active --quiet "$AGENT_UNIT_NAME"; then
           agent_ready=1
           break
@@ -410,11 +415,21 @@ if [ -f "$HERE/bin/omavpn-agent" ] && [ -d "$HERE/lib/omavpn_core" ] \
         sleep 1
       done
       if [ "$agent_ready" != 1 ]; then
-        AGENT_FAIL="агент не стал active за 15 с после запуска"
+        AGENT_FAIL="агент не стал active за 20 с после запуска"
       elif [ ! -x "$LOCAL_BIN/omavpnctl" ]; then
         AGENT_FAIL="не найден $LOCAL_BIN/omavpnctl — проверить готовность нельзя"
-      elif ! timeout 20 "$LOCAL_BIN/omavpnctl" status >/dev/null 2>&1; then
-        AGENT_FAIL="агент active, но omavpnctl status не ответил (status.get — только чтение)"
+      else
+        agent_rpc=0
+        for _ in $(seq 1 30); do
+          if timeout 5 "$LOCAL_BIN/omavpnctl" status >/dev/null 2>&1; then
+            agent_rpc=1
+            break
+          fi
+          sleep 1
+        done
+        if [ "$agent_rpc" != 1 ]; then
+          AGENT_FAIL="агент active, но omavpnctl status не ответил за 30 с (status.get)"
+        fi
       fi
     fi
   else
@@ -441,15 +456,23 @@ fi
 # TUN есть, трафика нет. Хук ловит up/dhcp4-change у NetworkManager и фазу post
 # у system-sleep. Оба пути системные, поэтому нужен root; недоступный root не
 # рвёт установку: без хука работает таймер guard, просто медленнее.
-say "Ставлю системные хуки (root): NetworkManager и выход из сна — пересборка TUN…"
+say "Ставлю системные хуки и polkit-правило (root): NetworkManager, сон, DNS…"
 HOOK_NM=/etc/NetworkManager/dispatcher.d/95-omavpn-net
 HOOK_SLEEP=/usr/lib/systemd/system-sleep/omavpn-net
 HOOK_RENDERED="$(mktemp)"
 sed -e "s|@HOME_DIR@|$HOME_DIR|g" -e "s|@USER@|$(id -un)|g" -e "s|@UID@|$(id -u)|g" \
   "$HERE/system/95-omavpn-net" >"$HOOK_RENDERED"
+# Те же четыре запроса аутентификации, что при каждом перезапуске VPN:
+# systemd-resolved вызывает resolve1.* на omavpn0. Правило снимает их,
+# не давая пользователю прав на другие интерфейсы.
+POLKIT_DEST=/etc/polkit-1/rules.d/49-omavpn.rules
+POLKIT_RENDERED="$(mktemp)"
+sed -e "s|{{USER}}|$(id -un)|g" "$HERE/system/49-omavpn.rules" >"$POLKIT_RENDERED"
 HOOK_OK=0
 HOOK_CMD=(sh -c "install -o root -g root -m 0755 '$HOOK_RENDERED' '$HOOK_NM' \
-  && install -o root -g root -m 0755 '$HERE/system/omavpn-net-sleep' '$HOOK_SLEEP'")
+  && install -o root -g root -m 0755 '$HERE/system/omavpn-net-sleep' '$HOOK_SLEEP' \
+  && install -D -o root -g root -m 0644 '$POLKIT_RENDERED' '$POLKIT_DEST' \
+  && (systemctl try-restart polkit >/dev/null 2>&1 || true)")
 if sudo -n "${HOOK_CMD[@]}" 2>/dev/null; then
   HOOK_OK=1
 elif [ -t 0 ] && [ -t 1 ] && sudo "${HOOK_CMD[@]}"; then
@@ -458,14 +481,15 @@ elif command -v pkexec >/dev/null 2>&1 &&
      timeout 120 pkexec "${HOOK_CMD[@]}"; then
   HOOK_OK=1
 fi
-rm -f "$HOOK_RENDERED"
+rm -f "$HOOK_RENDERED" "$POLKIT_RENDERED"
 if [ "$HOOK_OK" = 1 ]; then
-  say "хук стоит: $HOOK_NM и $HOOK_SLEEP"
+  say "хук и polkit-правило стоят: $HOOK_NM, $HOOK_SLEEP, $POLKIT_DEST"
 else
   warn "Не удалось поставить хук на смену сети и выход из сна (нет root)."
   warn "Туннель будет восстанавливаться по таймеру guard, а не сразу после сна."
   warn "Поставить вручную: sudo install -o root -g root -m 0755 system/95-omavpn-net $HOOK_NM"
   warn "                   sudo install -o root -g root -m 0755 system/omavpn-net-sleep $HOOK_SLEEP"
+  warn "Polkit от 4 запросов: sudo install -D -m 0644 system/49-omavpn.rules $POLKIT_DEST"
 fi
 
 # --- Плагин панели -----------------------------------------------------------
@@ -544,6 +568,9 @@ Description=Периодическая проверка обходов
 
 [Timer]
 OnBootSec=120s
+# OnActiveSec не даёт таймеру выстрелить сразу при установке: OnBootSec
+# отсчитывается от загрузки, а она могла быть много часов назад.
+OnActiveSec=120s
 OnUnitInactiveSec=10min
 AccuracySec=30s
 # Разброс, чтобы guard и аудит маршрутов не стартовали в одну секунду и не
@@ -707,6 +734,7 @@ Description=Daily component update check
 
 [Timer]
 OnBootSec=5min
+OnActiveSec=5min
 OnUnitActiveSec=24h
 Persistent=true
 
@@ -739,6 +767,7 @@ Description=Daily omavpn update check
 
 [Timer]
 OnBootSec=10min
+OnActiveSec=10min
 OnUnitInactiveSec=24h
 RandomizedDelaySec=900
 Persistent=true
@@ -779,6 +808,7 @@ Description=Daily Re:filter list update
 
 [Timer]
 OnBootSec=10min
+OnActiveSec=10min
 OnUnitActiveSec=24h
 RandomizedDelaySec=2min
 Persistent=true
@@ -823,23 +853,39 @@ if command -v systemctl >/dev/null 2>&1 \
    && systemctl --user cat tg-ws-proxy.service >/dev/null 2>&1; then
   TG_UNIT_DIR="$HOME_DIR/.config/systemd/user/tg-ws-proxy.service.d"
   TG_OVERRIDE="$TG_UNIT_DIR/override.conf"
-  mkdir -p "$TG_UNIT_DIR"
-  if [ -f "$TG_OVERRIDE" ]; then
-    # Сохраняем аргументы (--secret и пр.), меняем только путь.
-    sed -i 's|^ExecStart=/usr/bin/tg-ws-proxy|ExecStart=%h/.local/bin/tg-ws-proxy|' "$TG_OVERRIDE"
-    grep -q '^ExecStart=' "$TG_OVERRIDE" \
-      || printf '[Service]\nExecStart=%%h/.local/bin/tg-ws-proxy\n' >>"$TG_OVERRIDE"
+  TG_BIN="$HOME_DIR/.local/bin/tg-ws-proxy"
+  if [ ! -x "$TG_BIN" ]; then
+    # Установщик не ставит бинарь tg-ws-proxy. Безусловный drop-in на
+    # несуществующий путь ломает следующий запуск старого /usr/bin/tg-ws-proxy.
+    # Если такой drop-in уже есть — убираем его и оставляем рабочий юнит.
+    if [ -f "$TG_OVERRIDE" ] && grep -q 'tg-ws-proxy' "$TG_OVERRIDE"; then
+      cp -a "$TG_OVERRIDE" "$TG_OVERRIDE.bak" 2>/dev/null || true
+      rm -f "$TG_OVERRIDE"
+      rmdir "$TG_UNIT_DIR" 2>/dev/null || true
+      systemctl --user daemon-reload >/dev/null 2>&1 || true
+      warn "tg-ws-proxy: нет $TG_BIN — drop-in удалён, оставлен существующий ExecStart"
+    else
+      warn "tg-ws-proxy: нет $TG_BIN — оставляю существующий ExecStart без drop-in"
+    fi
   else
-    printf '[Service]\nExecStart=%%h/.local/bin/tg-ws-proxy\n' >"$TG_OVERRIDE"
-  fi
-  systemctl --user daemon-reload >/dev/null 2>&1 || true
-  systemctl --user enable tg-ws-proxy.service >/dev/null 2>&1 || true
-  # Прокси мог остаться запущенным вне systemd после обновления компонента:
-  # переводим его под юнит, чтобы автозапуск и проверки работали.
-  if pgrep -x tg-ws-proxy >/dev/null 2>&1 \
-     && ! systemctl --user is-active --quiet tg-ws-proxy.service; then
-    say "Перевожу tg-ws-proxy под systemd (иначе не будет автозапуска)…"
-    systemctl --user restart tg-ws-proxy.service >/dev/null 2>&1 || true
+    mkdir -p "$TG_UNIT_DIR"
+    if [ -f "$TG_OVERRIDE" ]; then
+      # Сохраняем аргументы (--secret и пр.), меняем только путь.
+      sed -i 's|^ExecStart=/usr/bin/tg-ws-proxy|ExecStart=%h/.local/bin/tg-ws-proxy|' "$TG_OVERRIDE"
+      grep -q '^ExecStart=' "$TG_OVERRIDE" \
+        || printf '[Service]\nExecStart=%%h/.local/bin/tg-ws-proxy\n' >>"$TG_OVERRIDE"
+    else
+      printf '[Service]\nExecStart=%%h/.local/bin/tg-ws-proxy\n' >"$TG_OVERRIDE"
+    fi
+    systemctl --user daemon-reload >/dev/null 2>&1 || true
+    systemctl --user enable tg-ws-proxy.service >/dev/null 2>&1 || true
+    # Прокси мог остаться запущенным вне systemd после обновления компонента:
+    # переводим его под юнит, чтобы автозапуск и проверки работали.
+    if pgrep -x tg-ws-proxy >/dev/null 2>&1 \
+       && ! systemctl --user is-active --quiet tg-ws-proxy.service; then
+      say "Перевожу tg-ws-proxy под systemd (иначе не будет автозапуска)…"
+      systemctl --user restart tg-ws-proxy.service >/dev/null 2>&1 || true
+    fi
   fi
 fi
 
