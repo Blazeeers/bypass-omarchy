@@ -27,12 +27,21 @@ class AgentServer:
         *,
         socket_path: str | os.PathLike[str] | None = None,
         refresh: float = DEFAULT_REFRESH,
+        status_enabled: bool = True,
+        health_enabled: bool = True,
+        traffic_enabled: bool = True,
     ) -> None:
         self.root = root
         self.bus = EventBus()
         self.jobs = JobManager(self.bus)
         self.supervisor = Supervisor(
-            root, bus=self.bus, jobs=self.jobs, refresh=refresh
+            root,
+            bus=self.bus,
+            jobs=self.jobs,
+            refresh=refresh,
+            status_enabled=status_enabled,
+            health_enabled=health_enabled,
+            traffic_enabled=traffic_enabled,
         )
         self.api = Api(root, bus=self.bus, jobs=self.jobs)
         self.socket_path = (

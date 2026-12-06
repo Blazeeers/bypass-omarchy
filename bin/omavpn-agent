@@ -54,6 +54,21 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"период цикла supervisor, секунды (по умолчанию {DEFAULT_REFRESH:g})",
     )
     parser.add_argument("--verbose", action="store_true", help="логировать в stderr")
+    parser.add_argument(
+        "--no-status",
+        action="store_true",
+        help="не собирать статус (смоук-прогон без вызова bin/omavpn)",
+    )
+    parser.add_argument(
+        "--no-health",
+        action="store_true",
+        help="не запускать health-пробы (сеть)",
+    )
+    parser.add_argument(
+        "--no-traffic",
+        action="store_true",
+        help="не запускать сэмплер трафика",
+    )
     return parser
 
 
@@ -96,7 +111,12 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     if args.once:
-        supervisor = Supervisor(refresh=args.refresh)
+        supervisor = Supervisor(
+            refresh=args.refresh,
+            status_enabled=not args.no_status,
+            health_enabled=not args.no_health,
+            traffic_enabled=not args.no_traffic,
+        )
         try:
             changed = supervisor.tick()
         except Exception:
@@ -114,7 +134,13 @@ def main(argv: list[str] | None = None) -> int:
     signal.signal(signal.SIGTERM, handle_signal)
     signal.signal(signal.SIGINT, handle_signal)
 
-    server = AgentServer(socket_path=args.socket, refresh=args.refresh)
+    server = AgentServer(
+        socket_path=args.socket,
+        refresh=args.refresh,
+        status_enabled=not args.no_status,
+        health_enabled=not args.no_health,
+        traffic_enabled=not args.no_traffic,
+    )
     try:
         server.start()
     except OSError as exc:

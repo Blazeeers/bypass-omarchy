@@ -21,7 +21,14 @@ AGENT = REPO_ROOT / "bin" / "omavpn-agent"
 
 @pytest.fixture
 def running_agent(sandbox):
-    server = AgentServer(refresh=0.5)
+    # В тестах не ходим в реальные bin/omavpn и bin/bypass-status: только
+    # сокет и запись состояния в песочницу.
+    server = AgentServer(
+        refresh=0.5,
+        status_enabled=False,
+        health_enabled=False,
+        traffic_enabled=False,
+    )
     server.start()
     try:
         yield server
