@@ -78,7 +78,7 @@ ShellRoot {
         { id: "youtube", label: "YouTube", path: "vpn", reason: "youtube_via_vpn" },
         { id: "discord", label: "Discord", path: "dpi", reason: "discord_via=zapret" },
         { id: "telegram", label: "Telegram", path: "direct", reason: "локальный прокси" },
-        { id: "blocked", label: "Заблокированные", path: "vpn", reason: "Re:filter" },
+        { id: "blocked", label: "Заблокированные", path: "vpn", reason: "Re:filter", count: 1284 },
         { id: "route:max.ru", label: "max.ru", path: "direct", reason: "российский сервис" }
       ],
       paths: {}
@@ -302,7 +302,6 @@ ShellRoot {
   readonly property Component dashboardPage: Component {
     DashboardPage {
       snapshot: root.shown
-      vpnPreview: root.vpnPreviewModel
       panicPreview: root.panicPreview
       presetsPreview: ({ presets: root.settingsPreview.presets,
                         active: root.settingsPreview.active })
@@ -319,7 +318,7 @@ ShellRoot {
     HistoryPage { previewModel: root.historyPreview }
   }
   readonly property Component settingsPage: Component {
-    SettingsPage { snapshot: root.shown; previewModel: root.settingsPreview }
+    SettingsPage { snapshot: root.shown; previewModel: root.settingsPreview; vpnPreview: root.vpnPreviewModel }
   }
 
   PanelWindow {

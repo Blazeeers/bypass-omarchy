@@ -1,22 +1,23 @@
 // «Путь трафика» — основной экран управления на Главной (план 10.2, G1).
 //
-// Схема: Интернет → TUN → {Напрямую, Обход DPI, VPN} → адресаты. Каждый
-// адресат нарисован боксом со своей подписью и второй строкой «где идёт»;
-// цвет рамки и подписи — путь. Схема крупная, с собственным заголовком и
-// легендой, поэтому это не содержимое Card, а самостоятельная карточка.
+// Схема отражает реальную логику: обычный трафик идёт НАПРЯМУЮ, а обход DPI
+// и VPN — исключения только для проблемных ресурсов:
 //
-// Интерактив:
-//   * клик по адресату листает его путь (YouTube/Discord: DPI↔VPN,
-//     Telegram: direct↔DPI↔VPN, заблокированные и свои домены: direct↔VPN);
-//   * клик по узлу TUN включает/выключает VPN (`vpn.on`/`vpn.off`).
+//   [Ноутбук] ══► [Напрямую] ══► [Интернет]      основной путь
+//        │
+//        └─(если не работает)─► [Обход DPI] ──► YouTube, Discord
+//                             └► [VPN]       ──► Заблокированные, Telegram
+//
+// TUN — не хоп: он перехватывает трафик, но пропускает его напрямую, поэтому
+// показан тонкой пометкой под устройством. Адресат — чип в ветке своего
+// пути; клик по чипу листает путь, клик по VPN включает/выключает туннель.
+// «Заблокированные» — путь VPN (Re:filter), рядом число доменов, если оно
+// есть в снапшоте.
+//
 // В preview клики только меняют локальную подсветку и пишут строку — ни
 // агент, ни сеть не трогаются. Остальные действия — Backend.invoke:
 // `youtube.via_vpn`, `discord.via`, `telegram.mode`, `refilter.on/off`,
 // `route.set`/`route.unset`.
-//
-// Линии рисует Canvas, узлы — Rectangle/Text: текст чёткий, тема перекрашивает
-// всё через foreground/accent/warning. «Бегущие» точки — единственная
-// анимация, при Style.reduceMotion она выключена.
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -37,7 +38,7 @@ Rectangle {
   property color urgent: Commons.Color.urgent
   property color muted: Commons.Color.muted
 
-  // Локальные подмены поверх снапшота: id адресата → путь; TUN вкл/выкл.
+  // Локальные подмены поверх снапшота: id адресата → путь; VPN вкл/выкл.
   property var overrides: ({})
   property var vpnOverride: null
   property string busyId: ""
@@ -58,32 +59,16 @@ Rectangle {
     : (root.vpnOverride === false ? false : root.snapshotVpnOn)
   readonly property bool zapretOn: root.netmap ? root.netmap.zapret_active === true : false
 
+  // Основной путь — всегда напрямую; это и есть умолчание схемы.
+  readonly property bool directDefault: true
+
   // --- геометрия --------------------------------------------------------
   readonly property real pad: Style.space(12)
-  readonly property real wanW: Style.space(68)
-  readonly property real tunW: Style.space(68)
-  readonly property real branchW: Style.space(84)
-  readonly property real gapA: Style.space(14)
-  readonly property real gapB: Style.space(16)
-  readonly property real gapC: Style.space(20)
-  readonly property real nodeH: Math.max(Style.space(36),
-    Style.font.bodySmall + Style.font.caption + Style.space(14))
-  readonly property real rowH: Math.max(Style.space(36),
-    Style.font.bodySmall + Style.font.caption + Style.space(14))
-  readonly property real rowGap: Style.space(8)
-
-  readonly property real tunX: root.wanW + root.gapA
-  readonly property real branchX: root.tunX + root.tunW + root.gapB
-  readonly property real targetW: Math.max(Style.space(90),
-    map.width - (root.branchX + root.branchW + root.gapC))
-  readonly property real targetX: Math.max(root.branchX + root.branchW + root.gapC,
-    map.width - root.targetW)
-
-  readonly property int targetCount: root.targets.length
-  readonly property real targetAreaH: Math.max(Style.space(100),
-    root.targetCount * root.rowH + Math.max(0, root.targetCount - 1) * root.rowGap)
-  readonly property real branchesH: root.nodeH * 3 + Style.space(10) * 2
-  readonly property real mapH: Math.max(root.targetAreaH, root.branchesH, Style.space(150))
+  readonly property real boxH: Math.max(Style.space(40),
+    Style.font.bodySmall + Style.font.caption + Style.space(16))
+  readonly property real deviceW: Math.max(Style.space(104), Style.font.bodySmall * 9)
+  readonly property real arrowW: Style.space(30)
+  readonly property real laneMinW: Style.space(96)
 
   implicitWidth: Style.space(320)
   implicitHeight: body.implicitHeight + root.pad * 2
@@ -112,12 +97,6 @@ Rectangle {
     return "напрямую"
   }
 
-  function pathShort(path) {
-    if (path === "dpi") return "DPI"
-    if (path === "vpn") return "VPN"
-    return "direct"
-  }
-
   function pathActive(path) {
     if (path === "dpi") return root.zapretOn
     if (path === "vpn") return root.vpnOn
@@ -139,32 +118,58 @@ Rectangle {
     return label !== "" ? label : fallback
   }
 
-  function nodeDetail(kind, id, fallback) {
-    var node = root.nodeFor(kind, id)
-    var detail = node ? String(node.detail || "") : ""
-    return detail !== "" ? detail : fallback
-  }
-
-  function targetCenterY(index) {
-    var total = root.targetCount * root.rowH
-      + Math.max(0, root.targetCount - 1) * root.rowGap
-    var top = Math.max(0, (root.mapH - total) / 2)
-    return top + index * (root.rowH + root.rowGap) + root.rowH / 2
-  }
-
-  function branchCenterY(index) {
-    var total = root.nodeH * 3 + Style.space(10) * 2
-    var top = Math.max(0, (root.mapH - total) / 2)
-    return top + index * (root.nodeH + Style.space(10)) + root.nodeH / 2
-  }
-
   function overridePath(id) {
     var value = root.overrides ? root.overrides[String(id)] : undefined
     return value === undefined ? "" : String(value)
   }
 
+  // Число доменов у адресата: агент может прислать count/domains, иначе 0.
+  function domainCount(item) {
+    var count = Number(item.count)
+    if (isFinite(count) && count > 0) return Math.floor(count)
+    var list = item.domains
+    if (list && list.length !== undefined) return list.length
+    return 0
+  }
+
+  function pluralDomains(count) {
+    var tail = count % 100
+    if (tail >= 11 && tail <= 14) return "доменов"
+    tail = count % 10
+    if (tail === 1) return "домен"
+    if (tail >= 2 && tail <= 4) return "домена"
+    return "доменов"
+  }
+
+  function chipLabel(item) {
+    var text = String(item.label || item.domain || "адресат")
+    if (String(item.id || "") === "blocked") {
+      var count = root.domainCount(item)
+      if (count > 0) text += " · " + count + " " + root.pluralDomains(count)
+    }
+    return text
+  }
+
+  function tunNote() {
+    var node = root.nodeFor("tun", "tun")
+    var name = node ? String(node.label || "") : ""
+    var head = "TUN"
+    if (name !== "" && name !== head) head += " " + name
+    return head + " перехватывает, но пропускает напрямую"
+  }
+
   readonly property var targetsModel: root.buildTargets()
-  readonly property var branchesModel: root.buildBranches()
+  readonly property var directList: root.filterPath("direct")
+  readonly property var dpiList: root.filterPath("dpi")
+  readonly property var vpnList: root.filterPath("vpn")
+
+  readonly property int blockedCount: {
+    for (var i = 0; i < root.targetsModel.length; i++) {
+      if (String(root.targetsModel[i].id || "") === "blocked")
+        return root.domainCount(root.targetsModel[i])
+    }
+    return 0
+  }
 
   function buildTargets() {
     var out = []
@@ -178,84 +183,19 @@ Rectangle {
         label: String(item.label || item.domain || "маршрут"),
         domain: String(item.domain || ""),
         path: path,
-        active: root.pathActive(path),
-        color: root.pathColor(path),
-        pathText: root.pathLabel(path),
-        y: root.targetCenterY(i)
+        count: root.domainCount(item),
+        raw: item
       })
     }
     return out
   }
 
-  function buildBranches() {
-    var order = ["direct", "dpi", "vpn"]
-    var kinds = ["direct", "zapret", "vpn"]
-    var fallback = ["Напрямую", "Обход DPI", "VPN"]
+  function filterPath(path) {
     var out = []
-    for (var oi = 0; oi < order.length; oi++) {
-      var path = order[oi]
-      var count = 0
-      for (var i = 0; i < root.targetsModel.length; i++) {
-        if (root.targetsModel[i].path === path) count += 1
-      }
-      out.push({
-        path: path,
-        y: root.branchCenterY(oi),
-        label: root.nodeLabel(kinds[oi], path, fallback[oi]),
-        count: count,
-        countText: count > 0 ? (count + " " + (count === 1 ? "адресат" : "адресата")) : "не используется",
-        active: root.pathActive(path),
-        color: root.pathColor(path)
-      })
+    for (var i = 0; i < root.targetsModel.length; i++) {
+      if (root.targetsModel[i].path === path) out.push(root.targetsModel[i])
     }
     return out
-  }
-
-  function branchYFor(path) {
-    for (var i = 0; i < root.branchesModel.length; i++) {
-      if (root.branchesModel[i].path === path) return root.branchesModel[i].y
-    }
-    return root.mapH / 2
-  }
-
-  function edgeList() {
-    var edges = []
-    var cy = root.mapH / 2
-    edges.push({ x1: root.wanW, y1: cy, x2: root.tunX, y2: cy,
-                 active: true, color: root.foreground, width: 1.4 })
-    for (var i = 0; i < root.branchesModel.length; i++) {
-      var branch = root.branchesModel[i]
-      edges.push({ x1: root.tunX + root.tunW, y1: cy,
-                   x2: root.branchX, y2: branch.y,
-                   active: branch.active && branch.count > 0,
-                   color: branch.color, width: branch.count > 0 ? 1.6 : 1.0 })
-    }
-    for (var t = 0; t < root.targetsModel.length; t++) {
-      var target = root.targetsModel[t]
-      edges.push({ x1: root.branchX + root.branchW, y1: root.branchYFor(target.path),
-                   x2: root.targetX, y2: target.y,
-                   active: target.active, color: target.color,
-                   width: target.active ? 1.4 : 1.0 })
-    }
-    return edges
-  }
-
-  function cssColor(value, alpha) {
-    var a = alpha === undefined ? value.a : alpha
-    return "rgba(" + Math.round(value.r * 255) + "," + Math.round(value.g * 255) + ","
-      + Math.round(value.b * 255) + "," + a + ")"
-  }
-
-  // Точка на кубической кривой: P0 → (midX,y1) → (midX,y2) → P3.
-  function edgePoint(edge, t) {
-    var mt = 1 - t
-    var midX = (edge.x1 + edge.x2) / 2
-    return {
-      x: mt * mt * mt * edge.x1 + 3 * mt * mt * t * midX
-        + 3 * mt * t * t * midX + t * t * t * edge.x2,
-      y: mt * mt * mt * edge.y1 + 3 * mt * mt * t * edge.y1
-        + 3 * mt * t * t * edge.y2 + t * t * t * edge.y2
-    }
   }
 
   // --- интерактив -------------------------------------------------------
@@ -390,23 +330,105 @@ Rectangle {
     root.vpnOverride = null
   }
 
-  // --- анимация «бегущих» точек ----------------------------------------
-  property real phase: 0
-
-  NumberAnimation on phase {
-    from: 0
-    to: 1
-    duration: Math.max(1, Style.duration(3200))
-    loops: Animation.Infinite
-    running: root.visible && !Style.reduceMotion
+  Component.onCompleted: {
+    if (root.preview) {
+      console.log("NetworkMap preview: directDefault=" + root.directDefault
+        + ", blockedCount=" + root.blockedCount)
+    }
   }
 
-  onPhaseChanged: mapCanvas.requestPaint()
-  onWidthChanged: mapCanvas.requestPaint()
-  onHeightChanged: mapCanvas.requestPaint()
-  onTargetsModelChanged: mapCanvas.requestPaint()
-  onBranchesModelChanged: mapCanvas.requestPaint()
-  onVisibleChanged: if (root.visible) mapCanvas.requestPaint()
+  // --- элементы схемы ---------------------------------------------------
+  // Стрелка: линия с наконечником в зазоре. Canvas, чтобы толщина читалась.
+  component Arrow: Item {
+    id: arrow
+    property color tint: Commons.Color.foreground
+    property bool live: true
+
+    implicitWidth: Style.space(30)
+    implicitHeight: root.boxH
+
+    onTintChanged: paint.requestPaint()
+    onLiveChanged: paint.requestPaint()
+    onWidthChanged: paint.requestPaint()
+    onHeightChanged: paint.requestPaint()
+
+    Canvas {
+      id: paint
+      anchors.fill: parent
+
+      onPaint: {
+        var ctx = getContext("2d")
+        ctx.reset()
+        if (width <= 0 || height <= 0) return
+        var cy = height / 2
+        var endX = width - 4
+        var alpha = arrow.live ? 0.8 : 0.25
+        var style = "rgba(" + Math.round(arrow.tint.r * 255) + ","
+          + Math.round(arrow.tint.g * 255) + "," + Math.round(arrow.tint.b * 255)
+          + "," + alpha + ")"
+        ctx.strokeStyle = style
+        ctx.fillStyle = style
+        ctx.lineWidth = arrow.live ? 2 : 1
+        ctx.lineCap = "round"
+
+        ctx.beginPath()
+        ctx.moveTo(1, cy)
+        ctx.lineTo(endX - 1, cy)
+        ctx.stroke()
+
+        ctx.beginPath()
+        ctx.moveTo(endX + 3, cy)
+        ctx.lineTo(endX - 4, cy - 4)
+        ctx.lineTo(endX - 4, cy + 4)
+        ctx.closePath()
+        ctx.fill()
+      }
+    }
+  }
+
+  // Чип адресата: цвет и активность — по его пути, клик листает путь.
+  component Chip: Rectangle {
+    id: chip
+    property var map: null
+    property var target: ({})
+    property bool hovered: false
+
+    readonly property string chipPath: chip.map ? String(chip.map.normalizePath(chip.target.path)) : "direct"
+    readonly property color tint: chip.map ? chip.map.pathColor(chip.chipPath) : Commons.Color.foreground
+    readonly property bool live: chip.map ? chip.map.pathActive(chip.chipPath) : true
+
+    implicitWidth: chipText.implicitWidth + Style.space(18)
+    implicitHeight: Math.max(Style.space(24), Style.font.bodySmall + Style.space(9))
+    radius: height / 2
+    color: chip.hovered
+      ? Qt.rgba(chip.tint.r, chip.tint.g, chip.tint.b, 0.24)
+      : (chip.live ? Qt.rgba(chip.tint.r, chip.tint.g, chip.tint.b, 0.12) : "transparent")
+    border.width: 1
+    border.color: Qt.rgba(chip.tint.r, chip.tint.g, chip.tint.b, chip.live ? 0.6 : 0.28)
+    opacity: chip.live ? 1 : 0.55
+
+    Behavior on color { ColorAnimation { duration: Style.duration(120) } }
+
+    Text {
+      id: chipText
+      anchors.centerIn: parent
+      text: chip.map ? chip.map.chipLabel(chip.target) : ""
+      textFormat: Text.PlainText
+      color: chip.tint
+      font.family: Style.font.family
+      font.pixelSize: Style.font.bodySmall
+      font.bold: chip.live
+    }
+
+    MouseArea {
+      anchors.fill: parent
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onEntered: chip.hovered = true
+      onExited: chip.hovered = false
+      onClicked: if (chip.map) chip.map.cycleTarget(chip.target)
+    }
+  }
 
   // --- разметка ---------------------------------------------------------
   Column {
@@ -457,122 +479,314 @@ Rectangle {
       }
     }
 
-    Item {
-      id: map
+    Text {
+      id: caption
       width: parent.width
-      height: root.mapH
+      text: "Обычный трафик — напрямую. Обход и VPN — только для проблемных."
+      textFormat: Text.PlainText
+      color: root.dim
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.caption
+      wrapMode: Text.WordWrap
+    }
 
-      Canvas {
-        id: mapCanvas
-        anchors.fill: parent
-        onPaint: {
-          var ctx = getContext("2d")
-          ctx.reset()
-          if (width <= 0 || height <= 0) return
+    // Основной путь: устройство → напрямую → интернет.
+    Row {
+      id: mainRow
+      width: parent.width
+      height: root.boxH
+      spacing: 0
 
-          var edges = root.edgeList()
-          ctx.lineCap = "round"
-          for (var i = 0; i < edges.length; i++) {
-            var edge = edges[i]
-            var midX = (edge.x1 + edge.x2) / 2
-            ctx.beginPath()
-            ctx.moveTo(edge.x1, edge.y1)
-            ctx.bezierCurveTo(midX, edge.y1, midX, edge.y2, edge.x2, edge.y2)
-            ctx.strokeStyle = root.cssColor(edge.color, edge.active ? 0.75 : 0.2)
-            ctx.lineWidth = edge.width
-            ctx.stroke()
-          }
-
-          if (!root.visible || Style.reduceMotion) return
-          for (var e = 0; e < edges.length; e++) {
-            if (!edges[e].active) continue
-            for (var k = 0; k < 2; k++) {
-              var t = (root.phase + k * 0.5) % 1
-              var point = root.edgePoint(edges[e], t)
-              ctx.beginPath()
-              ctx.arc(point.x, point.y, 1.8, 0, Math.PI * 2)
-              ctx.fillStyle = root.cssColor(edges[e].color, 0.95)
-              ctx.fill()
-            }
-          }
-        }
-      }
-
-      // Интернет.
       Rectangle {
-        id: wanNode
-        x: 0
-        y: (root.mapH - height) / 2
-        width: root.wanW
-        height: root.nodeH
-        radius: Style.cornerRadius > 0 ? Style.space(8) : 0
-        color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.05)
+        id: deviceBox
+        width: root.deviceW
+        height: root.boxH
+        radius: Style.cornerRadius > 0 ? Style.space(9) : 0
+        color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.07)
         border.width: 1
-        border.color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.25)
+        border.color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.35)
 
         Text {
           anchors.centerIn: parent
-          width: parent.width - Style.space(8)
-          text: root.nodeLabel("wan", "wan", "Интернет")
+          width: parent.width - Style.space(10)
+          text: "Ноутбук"
           textFormat: Text.PlainText
           color: root.foreground
           font.family: root.fontFamily
           font.pixelSize: Style.font.bodySmall
+          font.bold: true
           horizontalAlignment: Text.AlignHCenter
           elide: Text.ElideRight
         }
       }
 
-      // TUN — кнопка вкл/выкл VPN.
+      Arrow {
+        tint: root.foreground
+        live: true
+      }
+
       Rectangle {
-        id: tunNode
-        x: root.tunX
-        y: (root.mapH - height) / 2
-        width: root.tunW
-        height: root.nodeH
-        radius: Style.cornerRadius > 0 ? Style.space(8) : 0
-        color: tunHover.containsMouse
-          ? Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.2)
-          : Qt.rgba(root.accent.r, root.accent.g, root.accent.b, root.vpnOn ? 0.12 : 0.04)
+        id: directBox
+        width: Math.max(Style.space(104), directLabel.implicitWidth + Style.space(20))
+        height: root.boxH
+        radius: Style.cornerRadius > 0 ? Style.space(9) : 0
+        color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.1)
+        border.width: 1
+        border.color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.55)
+
+        Column {
+          anchors.centerIn: parent
+          spacing: Style.space(1)
+
+          Text {
+            id: directLabel
+            text: "Напрямую"
+            textFormat: Text.PlainText
+            color: root.foreground
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.bodySmall
+            font.bold: true
+          }
+
+          Text {
+            text: "по умолчанию"
+            textFormat: Text.PlainText
+            color: root.dim
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.caption
+          }
+        }
+      }
+
+      Arrow {
+        tint: root.foreground
+        live: true
+      }
+
+      Rectangle {
+        id: wanBox
+        width: Math.max(Style.space(104), wanLabel.implicitWidth + Style.space(20))
+        height: root.boxH
+        radius: Style.cornerRadius > 0 ? Style.space(9) : 0
+        color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.07)
+        border.width: 1
+        border.color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.35)
+
+        Column {
+          anchors.centerIn: parent
+          spacing: Style.space(1)
+
+          Text {
+            id: wanLabel
+            text: root.nodeLabel("wan", "wan", "Интернет")
+            textFormat: Text.PlainText
+            color: root.foreground
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.bodySmall
+            font.bold: true
+          }
+
+          Text {
+            text: "весь обычный трафик"
+            textFormat: Text.PlainText
+            color: root.dim
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.caption
+          }
+        }
+      }
+    }
+
+    // TUN — не хоп, а пометка: перехватывает, но пропускает напрямую.
+    Text {
+      width: parent.width
+      text: root.tunNote()
+      textFormat: Text.PlainText
+      color: root.muted
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.caption
+      wrapMode: Text.WordWrap
+    }
+
+    // Ветка-исключение: от устройства вниз, только для проблемных ресурсов.
+    Item {
+      id: stem
+      width: parent.width
+      height: Style.space(22)
+
+      Canvas {
+        id: stemPaint
+        anchors.fill: parent
+
+        onWidthChanged: requestPaint()
+        onHeightChanged: requestPaint()
+        Component.onCompleted: requestPaint()
+
+        onPaint: {
+          var ctx = getContext("2d")
+          ctx.reset()
+          if (width <= 0 || height <= 0) return
+          var cx = Math.min(root.deviceW / 2, width / 2)
+          var style = "rgba(" + Math.round(root.muted.r * 255) + ","
+            + Math.round(root.muted.g * 255) + "," + Math.round(root.muted.b * 255)
+            + ",0.5)"
+          ctx.strokeStyle = style
+          ctx.fillStyle = style
+          ctx.lineWidth = 1
+          ctx.beginPath()
+          ctx.moveTo(cx, 0)
+          ctx.lineTo(cx, height - 3)
+          ctx.stroke()
+          ctx.beginPath()
+          ctx.moveTo(cx, height)
+          ctx.lineTo(cx - 3, height - 6)
+          ctx.lineTo(cx + 3, height - 6)
+          ctx.closePath()
+          ctx.fill()
+        }
+      }
+
+      Text {
+        x: Math.min(root.deviceW / 2, stem.width / 2) + Style.space(12)
+        anchors.verticalCenter: parent.verticalCenter
+        text: "(если не работает в РФ)"
+        textFormat: Text.PlainText
+        color: root.muted
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+      }
+    }
+
+    // Ветка «Обход DPI».
+    Row {
+      id: dpiRow
+      width: parent.width
+      spacing: Style.space(6)
+
+      Rectangle {
+        id: dpiBox
+        width: Math.max(root.laneMinW, dpiTitle.implicitWidth + Style.space(20))
+        height: root.boxH
+        radius: Style.cornerRadius > 0 ? Style.space(9) : 0
+        color: Qt.rgba(root.warning.r, root.warning.g, root.warning.b,
+                       root.zapretOn && root.dpiList.length > 0 ? 0.14 : 0.05)
+        border.width: 1
+        border.color: Qt.rgba(root.warning.r, root.warning.g, root.warning.b,
+                              root.zapretOn && root.dpiList.length > 0 ? 0.75 : 0.3)
+        opacity: root.zapretOn ? 1 : 0.6
+
+        Column {
+          anchors.centerIn: parent
+          spacing: Style.space(1)
+
+          Text {
+            id: dpiTitle
+            text: root.nodeLabel("zapret", "dpi", "Обход DPI")
+            textFormat: Text.PlainText
+            color: root.zapretOn ? root.warning : root.muted
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.bodySmall
+            font.bold: true
+          }
+
+          Text {
+            text: root.zapretOn ? "включён" : "выключен"
+            textFormat: Text.PlainText
+            color: root.dim
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.caption
+          }
+        }
+      }
+
+      Arrow {
+        width: Style.space(22)
+        height: root.boxH
+        tint: root.warning
+        live: root.zapretOn && root.dpiList.length > 0
+      }
+
+      Item {
+        height: Math.max(root.boxH, dpiChips.implicitHeight)
+        width: Math.max(0, dpiRow.width - dpiBox.width - Style.space(22)
+                        - dpiRow.spacing * 2)
+
+        Flow {
+          id: dpiChips
+          anchors.left: parent.left
+          anchors.right: parent.right
+          anchors.verticalCenter: parent.verticalCenter
+          spacing: Style.space(6)
+
+          Repeater {
+            model: root.dpiList
+
+            delegate: Chip {
+              required property var modelData
+              map: root
+              target: modelData
+            }
+          }
+        }
+
+        Text {
+          visible: root.dpiList.length === 0
+          anchors.verticalCenter: parent.verticalCenter
+          text: "не используется"
+          textFormat: Text.PlainText
+          color: root.muted
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+        }
+      }
+    }
+
+    // Ветка «VPN»: клик по боксу включает/выключает туннель.
+    Row {
+      id: vpnRow
+      width: parent.width
+      spacing: Style.space(6)
+
+      Rectangle {
+        id: vpnBox
+        width: Math.max(root.laneMinW, vpnTitle.implicitWidth + Style.space(20))
+        height: root.boxH
+        radius: Style.cornerRadius > 0 ? Style.space(9) : 0
+        color: vpnHover.containsMouse
+          ? Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.24)
+          : Qt.rgba(root.accent.r, root.accent.g, root.accent.b, root.vpnOn ? 0.14 : 0.05)
         border.width: root.vpnOn ? 2 : 1
-        border.color: root.vpnOn
-          ? Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.8)
-          : Qt.rgba(root.muted.r, root.muted.g, root.muted.b, 0.45)
+        border.color: Qt.rgba(root.accent.r, root.accent.g, root.accent.b,
+                              root.vpnOn ? 0.8 : 0.3)
         opacity: root.busyId === "vpn" ? 0.6 : 1
 
         Behavior on color { ColorAnimation { duration: Style.duration(120) } }
 
         Column {
           anchors.centerIn: parent
-          width: parent.width - Style.space(8)
           spacing: Style.space(1)
 
           Text {
-            width: parent.width
-            text: root.nodeLabel("tun", "tun", "TUN")
+            id: vpnTitle
+            text: root.nodeLabel("vpn", "vpn", "VPN")
             textFormat: Text.PlainText
             color: root.vpnOn ? root.foreground : root.muted
             font.family: root.fontFamily
             font.pixelSize: Style.font.bodySmall
             font.bold: true
-            horizontalAlignment: Text.AlignHCenter
-            elide: Text.ElideRight
           }
 
           Text {
-            width: parent.width
             text: root.vpnOn ? "вкл · выключить" : "выкл · включить"
             textFormat: Text.PlainText
             color: root.dim
             font.family: root.fontFamily
             font.pixelSize: Style.font.caption
-            horizontalAlignment: Text.AlignHCenter
-            elide: Text.ElideRight
           }
         }
 
         MouseArea {
-          id: tunHover
+          id: vpnHover
           anchors.fill: parent
           enabled: root.busyId === ""
           hoverEnabled: true
@@ -581,118 +795,74 @@ Rectangle {
         }
       }
 
-      // Ветки маршрутов.
-      Repeater {
-        model: root.branchesModel
+      Arrow {
+        width: Style.space(22)
+        height: root.boxH
+        tint: root.accent
+        live: root.vpnOn && root.vpnList.length > 0
+      }
 
-        delegate: Rectangle {
-          id: branchNode
-          required property var modelData
-          x: root.branchX
-          y: modelData.y - height / 2
-          width: root.branchW
-          height: root.nodeH
-          radius: Style.cornerRadius > 0 ? Style.space(8) : 0
-          color: modelData.count > 0
-            ? Qt.rgba(modelData.color.r, modelData.color.g, modelData.color.b, 0.12)
-            : "transparent"
-          border.width: 1
-          border.color: Qt.rgba(modelData.color.r, modelData.color.g, modelData.color.b,
-                                modelData.count > 0 ? 0.7 : 0.25)
+      Item {
+        height: Math.max(root.boxH, vpnChips.implicitHeight)
+        width: Math.max(0, vpnRow.width - vpnBox.width - Style.space(22)
+                        - vpnRow.spacing * 2)
 
-          Column {
-            anchors.centerIn: parent
-            width: parent.width - Style.space(10)
-            spacing: Style.space(1)
+        Flow {
+          id: vpnChips
+          anchors.left: parent.left
+          anchors.right: parent.right
+          anchors.verticalCenter: parent.verticalCenter
+          spacing: Style.space(6)
 
-            Text {
-              width: parent.width
-              text: branchNode.modelData.label
-              textFormat: Text.PlainText
-              color: branchNode.modelData.count > 0 ? root.foreground : root.muted
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.bodySmall
-              font.bold: branchNode.modelData.count > 0
-              horizontalAlignment: Text.AlignHCenter
-              elide: Text.ElideRight
-            }
+          Repeater {
+            model: root.vpnList
 
-            Text {
-              width: parent.width
-              text: branchNode.modelData.countText
-              textFormat: Text.PlainText
-              color: root.dim
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.caption
-              horizontalAlignment: Text.AlignHCenter
-              elide: Text.ElideRight
+            delegate: Chip {
+              required property var modelData
+              map: root
+              target: modelData
             }
           }
         }
+
+        Text {
+          visible: root.vpnList.length === 0
+          anchors.verticalCenter: parent.verticalCenter
+          text: "не используется"
+          textFormat: Text.PlainText
+          color: root.muted
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+        }
+      }
+    }
+
+    // Что конкретно идёт напрямую: локальные сервисы и свои маршруты.
+    Column {
+      id: directRow
+      width: parent.width
+      spacing: Style.space(3)
+      visible: root.directList.length > 0
+
+      Text {
+        text: "напрямую:"
+        textFormat: Text.PlainText
+        color: root.muted
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
       }
 
-      // Адресаты — клик листает путь.
-      Repeater {
-        model: root.targetsModel
+      Flow {
+        width: parent.width
+        spacing: Style.space(6)
 
-        delegate: Rectangle {
-          id: targetNode
-          required property var modelData
-          x: root.targetX
-          y: modelData.y - height / 2
-          width: root.targetW
-          height: root.rowH
-          radius: Style.cornerRadius > 0 ? Style.space(8) : 0
-          color: targetHover.containsMouse
-            ? Qt.rgba(modelData.color.r, modelData.color.g, modelData.color.b, 0.18)
-            : Qt.rgba(modelData.color.r, modelData.color.g, modelData.color.b,
-                      modelData.active ? 0.08 : 0.03)
-          border.width: 1
-          border.color: Qt.rgba(modelData.color.r, modelData.color.g, modelData.color.b,
-                                modelData.active ? 0.6 : 0.3)
-          opacity: root.busyId === modelData.id ? 0.6 : 1
+        Repeater {
+          model: root.directList
 
-          Behavior on color { ColorAnimation { duration: Style.duration(120) } }
-
-          Column {
-            anchors.left: parent.left
-            anchors.right: parent.right
-            anchors.verticalCenter: parent.verticalCenter
-            anchors.leftMargin: Style.space(8)
-            anchors.rightMargin: Style.space(8)
-            spacing: 0
-
-            Text {
-              width: parent.width
-              text: targetNode.modelData.label
-              textFormat: Text.PlainText
-              color: targetNode.modelData.active ? root.foreground : root.muted
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.bodySmall
-              font.bold: true
-              elide: Text.ElideRight
-            }
-
-            Text {
-              width: parent.width
-              text: targetNode.modelData.pathText
-                + (targetNode.modelData.active ? "" : " · выкл")
-              textFormat: Text.PlainText
-              color: targetNode.modelData.active
-                ? targetNode.modelData.color : root.muted
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.caption
-              elide: Text.ElideRight
-            }
-          }
-
-          MouseArea {
-            id: targetHover
-            anchors.fill: parent
-            enabled: root.busyId === ""
-            hoverEnabled: true
-            cursorShape: Qt.PointingHandCursor
-            onClicked: root.cycleTarget(targetNode.modelData)
+          delegate: Chip {
+            required property var modelData
+            map: root
+            target: modelData
           }
         }
       }
@@ -738,7 +908,7 @@ Rectangle {
 
     Text {
       width: parent.width
-      text: "Клик по адресату листает его путь · клик по TUN включает или выключает VPN"
+      text: "Клик по адресату листает его путь · клик по VPN включает или выключает"
       textFormat: Text.PlainText
       color: root.muted
       font.family: root.fontFamily

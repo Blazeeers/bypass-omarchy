@@ -23,7 +23,7 @@ def test_defaults_match_schema_v2(sandbox):
     data = loaded.data
     assert data["schema"] == 2
     assert data["desired_mode"] == "on"
-    assert data["youtube_via_vpn"] is True
+    assert data["youtube_via_vpn"] is False
     assert data["discord_via"] == "zapret"
     assert data["blocked_list_enabled"] is True
     assert data["mtu"] is None
@@ -59,7 +59,7 @@ def test_load_merges_v1_into_v2(sandbox):
     assert "refilter_enabled" not in data
     # Недостающие ключи взяты из умолчаний.
     assert data["update_check_hours"] == 24
-    assert data["youtube_via_vpn"] is True
+    assert data["youtube_via_vpn"] is False
 
 
 def test_refilter_enabled_has_priority_over_legacy_refilter(sandbox):

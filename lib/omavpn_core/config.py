@@ -50,9 +50,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "autoheal": True,
     "quiet": True,
     "theme": "auto",
-    # Windows 2.0.2: блокировка YouTube идёт по DNS, поэтому по умолчанию
-    # YouTube идёт через VPN, а не через обход DPI.
-    "youtube_via_vpn": True,
+    # Обычный трафик идёт напрямую: YouTube по умолчанию лечится обходом DPI,
+    # а VPN — запасной путь, если DPI не справляется (routes.youtube_path).
+    "youtube_via_vpn": False,
     "discord_via": "zapret",
     "health_checks": [],
     "profiles": [],

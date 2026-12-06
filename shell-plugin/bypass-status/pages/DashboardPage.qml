@@ -5,11 +5,11 @@
 //   2) диагностика — только когда реально есть проблемы (items>0 и level≠ok);
 //   3) сценарии компактными чипами над графом;
 //   4) «Путь трафика» — крупный интерактивный граф;
-//   5) мини-контроль VPN: сервер, вкл/выкл;
-//   6) красная кнопка «Отключить всё».
+//   5) красная кнопка «Отключить всё».
 //
-// «Сервисы» и журнал отсюда убраны: они дублировали граф и «Историю».
-// Telegram и обновления переехали в «Настройки».
+// VPN здесь больше нет: сервер, подключение и список серверов — в
+// «Настройках» (VpnCard). «Сервисы» и журнал убраны: они дублировали граф и
+// «Историю». Telegram и обновления переехали в «Настройки».
 //
 // Только чтение снапшота и отрисовка; действия — в самих карточках через
 // Backend.invoke. Никаких таймеров лечения и опросов.
@@ -22,8 +22,6 @@ Item {
   id: root
 
   property var snapshot: ({})
-  // Демо: правдоподобный VPN вместо запросов к агенту.
-  property var vpnPreview: null
   // Демо: готовый отчёт panic.disable_all.
   property var panicPreview: null
   // Демо: сценарии { presets, active } вместо preset.state.
@@ -188,19 +186,7 @@ Item {
       muted: Commons.Color.muted
     }
 
-    // --- 5. Мини-контроль VPN --------------------------------------------
-    VpnMini {
-      width: parent.width
-      visible: root.hasAgent || root.preview
-      vpn: root.vpn
-      preview: root.preview
-      foreground: root.fg
-      accent: root.accent
-      warning: Commons.Color.warning
-      muted: Commons.Color.muted
-    }
-
-    // --- 6. Аварийно: одна красная кнопка --------------------------------
+    // --- 5. Аварийно: одна красная кнопка --------------------------------
     PanicButton {
       width: parent.width
       visible: root.hasAgent || root.preview

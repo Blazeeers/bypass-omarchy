@@ -24,6 +24,8 @@ Item {
   id: root
 
   property var snapshot: ({})
+  // Демо-данные VPN для секции «VPN» в настройках.
+  property var vpnPreview: null
   // { presets: [...], active: {...}, settings: {...} } — демо вместо агента.
   property var previewModel: null
 
@@ -59,7 +61,7 @@ Item {
   property var uninstallPlan: null
   property string uninstallError: ""
 
-  readonly property int sectionCount: 7
+  readonly property int sectionCount: 8
 
   readonly property string fontFamily: Style.font.family
   readonly property color fg: Commons.Color.foreground
@@ -151,7 +153,7 @@ Item {
     if (key === "autoheal") return true
     if (key === "quiet") return true
     if (key === "theme") return "auto"
-    if (key === "youtube_via_vpn") return true
+    if (key === "youtube_via_vpn") return false
     if (key === "discord_via") return "zapret"
     if (key === "routing_mode") return "normal"
     if (key === "blocked_list_enabled") return true
@@ -565,6 +567,14 @@ Item {
     id: column
     width: parent.width
     spacing: Style.space(10)
+
+    // --- VPN -----------------------------------------------------------
+    // Управление подключением и серверами перенесено с Главной сюда.
+    VpnCard {
+      width: parent.width
+      vpn: root.snap.vpn || ({})
+      previewModel: root.preview ? root.vpnPreview : null
+    }
 
     // --- поведение -----------------------------------------------------
     Card {

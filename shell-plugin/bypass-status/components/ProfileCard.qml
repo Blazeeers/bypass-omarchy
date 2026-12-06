@@ -42,8 +42,18 @@ Item {
   readonly property bool processOnly: root.profile.process_only === true
   readonly property bool builtin: root.profile.builtin === true
   readonly property bool profileEnabled: root.profile.enabled === true
-  readonly property var domains: Array.isArray(root.profile.domains)
-    ? root.profile.domains : []
+  readonly property var domains: {
+    var d = root.profile ? root.profile.domains : null
+    if (!d) return []
+    if (Array.isArray(d)) return d
+    // QVariantList из модели приходит объектом с length, а не JS-массивом.
+    if (typeof d.length === "number") {
+      var out = []
+      for (var i = 0; i < d.length; i++) out.push(d[i])
+      return out
+    }
+    return []
+  }
   readonly property bool locked: root.busy
   readonly property string fontFamily: Style.font.family
   readonly property color dim: Qt.darker(root.foreground, 1.55)
