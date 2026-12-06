@@ -28,11 +28,15 @@ Item {
   property var presetsPreview: null
   // Демо: явный список активных профилей для графа (в проде — из netmap).
   property var profilesOverride: null
+  // Демо: переопределить netmap целиком (например, флаги VPN/DPI/tg-ws).
+  property var netmapOverride: null
   // Демо-режим: карточки не зовут действия у агента.
   property bool preview: false
 
   // Наружу: открыть вкладку «Настройки» (иконка обновлений).
   signal settingsRequested()
+  // Демо: граф просит переключить ветку (vpn/zapret/tgws) в превью.
+  signal previewToggle(string kind)
 
   readonly property var snap: (root.snapshot && typeof root.snapshot === "object")
     ? root.snapshot : ({})
@@ -43,8 +47,9 @@ Item {
     ? root.snap.vpn : ({})
   readonly property var traffic: (root.snap.traffic && typeof root.snap.traffic === "object")
     ? root.snap.traffic : ({})
-  readonly property var netmap: (root.snap.netmap && typeof root.snap.netmap === "object")
-    ? root.snap.netmap : ({})
+  readonly property var netmap: (root.netmapOverride !== null && root.netmapOverride !== undefined)
+    ? root.netmapOverride
+    : ((root.snap.netmap && typeof root.snap.netmap === "object") ? root.snap.netmap : ({}))
   readonly property var updates: (root.snap.updates && typeof root.snap.updates === "object")
     ? root.snap.updates : ({})
   readonly property var diagnose: (root.snap.diagnose && typeof root.snap.diagnose === "object")
@@ -185,6 +190,7 @@ Item {
       traffic: root.traffic
       profilesOverride: root.profilesOverride
       preview: root.preview
+      onPreviewToggle: root.previewToggle(kind)
       foreground: root.fg
       accent: root.accent
       warning: Commons.Color.warning

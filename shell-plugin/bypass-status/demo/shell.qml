@@ -199,6 +199,25 @@ ShellRoot {
     root.demoProfiles = next
   }
 
+  // Переключаемые в превью ветки графа (VPN / DPI / tg-ws).
+  property bool demoVpn: true
+  property bool demoZapret: true
+  property bool demoTgws: true
+  readonly property var netmapOverride: {
+    var base = root.sample.netmap
+    var out = ({})
+    for (var k in base) out[k] = base[k]
+    out.vpn_on = root.demoVpn
+    out.zapret_active = root.demoZapret
+    out.tgws_on = root.demoTgws
+    return out
+  }
+  function onDemoToggle(kind) {
+    if (kind === "vpn") root.demoVpn = !root.demoVpn
+    else if (kind === "zapret") root.demoZapret = !root.demoZapret
+    else if (kind === "tgws") root.demoTgws = !root.demoTgws
+  }
+
   readonly property int previewProcessOnly: {
     var count = 0
     var list = root.profilesPreview.profiles
@@ -335,6 +354,8 @@ ShellRoot {
       presetsPreview: ({ presets: root.settingsPreview.presets,
                         active: root.settingsPreview.active })
       profilesOverride: root.netmapProfiles
+      netmapOverride: root.netmapOverride
+      onPreviewToggle: root.onDemoToggle(kind)
       preview: !root.agentLive
     }
   }

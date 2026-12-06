@@ -42,6 +42,8 @@ Item {
   readonly property color boxFill: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.05)
   readonly property color tgwsColor: Qt.rgba(0.36, 0.67, 0.92, 1)
   readonly property color directColor: Qt.rgba(0.45, 0.78, 0.5, 1)
+  // DPI — отдельный цвет (фиолетовый), чтобы не путать с VPN (акцент/янтарь).
+  readonly property color dpiColor: Qt.rgba(0.66, 0.50, 0.92, 1)
 
   readonly property var targets: (root.netmap && root.netmap.targets) ? root.netmap.targets : []
   readonly property bool vpnOn: root.netmap ? root.netmap.vpn_on === true : false
@@ -82,7 +84,7 @@ Item {
 
   function pathColor(p, active) {
     if (!active) return root.dim
-    if (p === "dpi") return root.warning
+    if (p === "dpi") return root.dpiColor
     if (p === "vpn") return root.accent
     if (p === "tgws") return root.tgwsColor
     return root.directColor
@@ -93,6 +95,8 @@ Item {
 
   // --- действия --------------------------------------------------------
   property string note: ""
+  // В превью действия не идут к агенту: просим хозяина переключить состояние.
+  signal previewToggle(string kind)
   function invoke(method, args) {
     if (root.preview) { root.note = "preview: " + method; return }
     Backend.invoke(method, args || {}, function (r, e) { root.note = e ? e : "" });
@@ -105,9 +109,18 @@ Item {
     else root.invoke("route.set", { domain: t.domain || t.label, path: next })
     root.note = "клик: " + t.label + " → " + next
   }
-  function toggleZapret() { root.invoke(root.zapretOn ? "zapret.stop" : "zapret.start") }
-  function toggleVpn() { root.invoke(root.vpnOn ? "vpn.off" : "vpn.on") }
-  function toggleTgws() { root.invoke(root.tgwsOn ? "tgws.stop" : "tgws.start") }
+  function toggleZapret() {
+    if (root.preview) { root.previewToggle("zapret"); return }
+    root.invoke(root.zapretOn ? "zapret.stop" : "zapret.start")
+  }
+  function toggleVpn() {
+    if (root.preview) { root.previewToggle("vpn"); return }
+    root.invoke(root.vpnOn ? "vpn.off" : "vpn.on")
+  }
+  function toggleTgws() {
+    if (root.preview) { root.previewToggle("tgws"); return }
+    root.invoke(root.tgwsOn ? "tgws.stop" : "tgws.start")
+  }
 
   // --- геометрия -------------------------------------------------------
   readonly property real srcRight: 140
@@ -133,7 +146,7 @@ Item {
            sub: "↓ " + root.fmtRate(root.traffic.rx) + "  ↑ " + root.fmtRate(root.traffic.tx) }
     Lane { idx: 1; pathName: "dpi"; title: "Через обход DPI"
            chipLabel: root.zapretOn ? "Выключить обход" : "Включить обход"
-           tone: root.warning; on: root.zapretOn
+           tone: root.dpiColor; on: root.zapretOn
            sub: root.zapretOn ? "обход DPI включён" : "выключен"
            onChipTapped: root.toggleZapret() }
     Lane { idx: 2; pathName: "vpn"; title: "Через VPN"
