@@ -94,10 +94,20 @@ fi
 
 echo '== hooks =='
 HOOK=/etc/NetworkManager/dispatcher.d/95-omavpn-net
-if grep -q '^OMAVPN=/usr/local/libexec/omavpn/omavpn$' "$HOOK" 2>/dev/null; then
-  ok "$HOOK использует root-owned CLI"
+if grep -q 'omavpn-net-rebuild.service' "$HOOK" 2>/dev/null; then
+  ok "$HOOK только запускает user-юнит"
 else
-  bad "$HOOK не указывает на root-owned CLI"
+  bad "$HOOK не ссылается на omavpn-net-rebuild.service"
+fi
+if systemctl --user cat omavpn-net-rebuild.service >/dev/null 2>&1; then
+  ok "user-юнит omavpn-net-rebuild.service установлен"
+else
+  bad "нет user-юнита omavpn-net-rebuild.service"
+fi
+if [ -x "$HOME_DIR/.local/bin/omavpn-net-rebuild" ]; then
+  ok "worker omavpn-net-rebuild установлен"
+else
+  bad "нет $HOME_DIR/.local/bin/omavpn-net-rebuild"
 fi
 if sudo -n test -f /etc/polkit-1/rules.d/49-omavpn.rules 2>/dev/null; then
   ok "polkit-правило 49-omavpn.rules на месте"

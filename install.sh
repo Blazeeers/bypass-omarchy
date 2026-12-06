@@ -150,6 +150,19 @@ warn "Без root установка продолжится: CLI и виджет
 say "Ставлю CLI в $LOCAL_BIN/omavpn"
 install -m 0755 "$HERE/bin/omavpn" "$LOCAL_BIN/omavpn"
 
+# --- Пересборка TUN после сети/сна: user-юнит ------------------------------
+# Root-хук только стартует этот юнит; вся логика (пробы, restart) выполняется
+# от пользователя, без root-процесса и без исполнения пользовательских файлов
+# от root.
+say "Ставлю user-юнит пересборки TUN (omavpn-net-rebuild)…"
+install -m 0755 "$HERE/bin/omavpn-net-rebuild" "$LOCAL_BIN/omavpn-net-rebuild"
+install -d -m 0755 "$HOME_DIR/.config/systemd/user"
+write_unit "$HOME_DIR/.config/systemd/user/omavpn-net-rebuild.service" \
+  <"$HERE/system/omavpn-net-rebuild.service"
+if command -v systemctl >/dev/null 2>&1; then
+  systemctl --user daemon-reload >/dev/null 2>&1 || true
+fi
+
 # --- Runtime v4: агент, клиент и пакет omavpn_core ---------------------------
 # Панель v4 (manifest entryPoints.barWidget = PanelV4.qml) говорит с агентом по
 # unix-сокету. Без этих файлов виджет остаётся без данных, а fallback-клиент
@@ -438,10 +451,8 @@ say "Ставлю системные хуки и polkit-правило (root): N
 HOOK_NM=/etc/NetworkManager/dispatcher.d/95-omavpn-net
 HOOK_SLEEP=/usr/lib/systemd/system-sleep/omavpn-net
 SYS_BIN=/usr/local/libexec/omavpn
-OMAVPN_RUN="$SYS_BIN/omavpn"
 HOOK_RENDERED="$(mktemp)"
-sed -e "s|@HOME_DIR@|$HOME_DIR|g" -e "s|@USER@|$(id -un)|g" \
-  -e "s|@UID@|$(id -u)|g" -e "s|@OMAVPN@|$OMAVPN_RUN|g" \
+sed -e "s|@USER@|$(id -un)|g" -e "s|@UID@|$(id -u)|g" \
   "$HERE/system/95-omavpn-net" >"$HOOK_RENDERED"
 # Те же четыре запроса аутентификации, что при каждом перезапуске VPN:
 # systemd-resolved вызывает resolve1.* на omavpn0. Правило снимает их,

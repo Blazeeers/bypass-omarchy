@@ -8,7 +8,7 @@
 - IP серверов из `route_exclude_address` не уходят в `omavpn0`;
 - `zapret.service` замаскирован, `zapret.start` при TUN возвращает
   `disabled_by_vpn`;
-- root-хук использует root-owned CLI, polkit-правило на месте;
+- root-хук только запускает user-юнит `omavpn-net-rebuild`, polkit-правило на месте;
 - YouTube/Discord/Google отдают 2xx.
 
 Запуск:
