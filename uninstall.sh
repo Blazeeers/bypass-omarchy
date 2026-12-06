@@ -5,65 +5,93 @@ set -euo pipefail
 HOME_DIR="${HOME:?}"
 PURGE="${1:-}"
 
-# --- 1. Сначала гасим всё, что может ПОДНЯТЬ VPN --------------------------
-# Порядок важен. Раньше `omavpn off` и pkill шли первыми, а таймеры гасились
-# потом: идущий в этот момент прогон guard спокойно поднимал VPN заново — уже
-# после pkill, пока CLI ещё на месте. Дальше CLI удалялся, процессы оставались,
-# и гасить их было некому. Поэтому: сперва таймеры и стоп юнитов (с ожиданием
-# завершения), только потом `omavpn off` и pkill.
-systemctl --user disable --now \
-  omavpn-guard.timer omavpn-autostart.service \
-  omavpn-route-audit.timer omavpn-route-recheck.timer \
-  omavpn-updates.timer omavpn-refilter.timer \
-  omavpn-autoupdate.timer omavpn-agent.service >/dev/null 2>&1 || true
-# Именно stop: уже запущенный прогон guard (Type=oneshot) может идти до
-# 20 минут перебора и всё это время вправе поднять VPN.
-systemctl --user stop omavpn-guard.service >/dev/null 2>&1 || true
-for _ in $(seq 1 30); do
-  systemctl --user is-active --quiet omavpn-guard.service 2>/dev/null || break
-  sleep 1
-done
-# Автообновление — отдельный oneshot: таймера мало, уже идущий прогон после
-# удаления бинаря оставил бы половину обновления. Агент держит сокет и пишет
-# state.json, поэтому его тоже останавливаем ДО удаления файлов, а не после.
-systemctl --user stop omavpn-autoupdate.service omavpn-agent.service \
-  >/dev/null 2>&1 || true
-for _ in $(seq 1 15); do
-  systemctl --user is-active --quiet omavpn-agent.service 2>/dev/null || break
-  sleep 1
-done
-
-"$HOME_DIR/.local/bin/omavpn" off >/dev/null 2>&1 || true
-pkill -f "$HOME_DIR/.local/share/omavpn/bin/sing-box" 2>/dev/null || true
-pkill -f "$HOME_DIR/.local/share/omavpn/bin/xray" 2>/dev/null || true
-
-# Если агент или автообновление не остановились, удалять их файлы нельзя:
-# работающий процесс останется без библиотеки и юнита, а «удалено» будет
-# ложью. В таком случае выходим с ошибкой, не трогая остальное, — человек
-# повторит удаление после ручной остановки. VPN к этому моменту уже погашен.
-STOP_FAIL=""
-if systemctl --user is-active --quiet omavpn-agent.service 2>/dev/null; then
-  STOP_FAIL="omavpn-agent.service всё ещё активен"
-fi
-if systemctl --user is-active --quiet omavpn-autoupdate.service 2>/dev/null; then
-  STOP_FAIL="${STOP_FAIL:+$STOP_FAIL; }omavpn-autoupdate.service всё ещё выполняется"
-fi
-if [ -n "$STOP_FAIL" ]; then
-  printf '\033[1;31m[!]\033[0m Не удалось остановить: %s\n' "$STOP_FAIL" >&2
-  printf 'Файлы не удалены. Останови вручную и повтори:\n' >&2
-  printf '  systemctl --user stop omavpn-agent.service omavpn-autoupdate.service\n' >&2
-  printf '  %s\n' "$0" >&2
+abort_cleanup() {
+  printf '%s\nПользовательские файлы не удалены.\n' "$1" >&2
   exit 1
+}
+
+stop_unit() {
+  local unit="$1"
+  if ! systemctl --user stop "$unit" >/dev/null; then
+    case "$(systemctl --user show -p ActiveState --value "$unit" 2>/dev/null || true)" in
+      inactive|failed) ;;
+      *) abort_cleanup "Не удалось остановить $unit." ;;
+    esac
+  fi
+}
+
+# --- 1. Сначала гасим всё, что может ПОДНЯТЬ VPN --------------------------
+# Остановить таймер недостаточно: его oneshot уже мог запуститься.
+for unit in omavpn-guard.timer omavpn-autostart.service \
+            omavpn-route-audit.timer omavpn-route-recheck.timer \
+            omavpn-updates.timer omavpn-refilter.timer \
+            omavpn-autoupdate.timer omavpn-agent.service; do
+  if ! systemctl --user disable --now "$unit" >/dev/null 2>&1; then
+    # Юниты опциональны и после предыдущего uninstall могут отсутствовать.
+    if [ "$(systemctl --user show -p LoadState --value "$unit" 2>/dev/null || true)" != not-found ]; then
+      abort_cleanup "Не удалось отключить $unit."
+    fi
+    stop_unit "$unit"
+  fi
+done
+for unit in omavpn-guard.service omavpn-autoupdate.service omavpn-refilter.service \
+            omavpn-route-audit.service omavpn-route-recheck.service; do
+  stop_unit "$unit"
+done
+
+# Сначала убираем root-триггеры, чтобы они не запустили worker заново.
+# Пути соответствуют install.sh; не удаляем каталог libexec целиком.
+SYS_BIN=/usr/local/libexec/omavpn
+ROOT_HOOKS=(
+  /etc/NetworkManager/dispatcher.d/95-omavpn-net
+  /usr/lib/systemd/system-sleep/omavpn-net
+)
+remove_root_files() {
+  if ! rm -f -- "$@" 2>/dev/null; then
+    if ! command -v pkexec >/dev/null 2>&1 || ! timeout 60 pkexec rm -f -- "$@"; then
+      printf 'Не удалось очистить системные файлы (нужен root). Проверь:\n' >&2
+      printf '  %s\n' "$@" >&2
+      abort_cleanup "Повтори uninstall после очистки."
+    fi
+  fi
+}
+
+remove_root_files "${ROOT_HOOKS[@]}"
+stop_unit omavpn-net-rebuild.service
+
+cli="$HOME_DIR/.local/bin/omavpn"
+if [ ! -e "$cli" ] && [ ! -L "$cli" ]; then
+  cli="$SYS_BIN/omavpn"
 fi
+if [ -e "$cli" ] || [ -L "$cli" ]; then
+  "$cli" off >/dev/null || abort_cleanup "Не удалось выполнить $cli off."
+fi
+
+# off может вернуть успех, даже если PID-файл потерян и процесс остался жив.
+# Сверяем argv с точными путями установки, не трогая чужие Xray/sing-box.
+user_bin="$HOME_DIR/.local/share/omavpn/bin"
+processes="$(ps -ww -u "$EUID" -o args=)" || abort_cleanup "Не удалось проверить остановку VPN."
+while IFS= read -r args; do
+  case "$args " in
+    "$SYS_BIN/xray "*|"$SYS_BIN/sing-box "*|"$user_bin/xray "*|"$user_bin/sing-box "*)
+      abort_cleanup "VPN всё ещё запущен. Останови процессы omavpn и повтори uninstall."
+      ;;
+  esac
+done <<< "$processes"
+
+# Пока остановка не подтверждена, оставляем системную копию CLI и бинарники.
+remove_root_files "$SYS_BIN/omavpn" "$SYS_BIN/xray" "$SYS_BIN/sing-box" \
+                  /etc/polkit-1/rules.d/49-omavpn.rules
 
 # --- 2. Файлы юнитов -------------------------------------------------------
 # Надзиратель за обходами: таймеры уже погашены выше, иначе после удаления CLI
 # они продолжали бы поднимать VPN и слать уведомления каждые 10 минут.
 rm -f "$HOME_DIR/.config/systemd/user/omavpn-guard.service" \
       "$HOME_DIR/.config/systemd/user/omavpn-guard.timer" \
-      "$HOME_DIR/.config/systemd/user/omavpn-autostart.service"
+      "$HOME_DIR/.config/systemd/user/omavpn-autostart.service" \
+      "$HOME_DIR/.config/systemd/user/omavpn-net-rebuild.service"
 systemctl --user daemon-reload >/dev/null 2>&1 || true
-rm -f "$HOME_DIR/.local/bin/omavpn-guard"
+rm -f "$HOME_DIR/.local/bin/omavpn-guard" "$HOME_DIR/.local/bin/omavpn-net-rebuild"
 
 # v4: агент, его клиент и библиотека, плюс автообновление. Это программа, а не
 # данные, поэтому убираем в любом режиме. Раньше здесь оставались живой
@@ -99,19 +127,6 @@ rm -f "$HOME_DIR/.config/systemd/user/omavpn-route-audit.service" \
       "$HOME_DIR/.config/systemd/user/omavpn-route-recheck.service" \
       "$HOME_DIR/.config/systemd/user/omavpn-route-recheck.timer"
 systemctl --user daemon-reload >/dev/null 2>&1 || true
-
-# Хук на смену сети и выход из сна: пути системные (root). Без хука таймер guard
-# продолжит работать, но после сна туннель восстановится не сразу — поэтому
-# убираем, чтобы не осталось скриптов, дёргающих удалённый CLI.
-HOOK_NM=/etc/NetworkManager/dispatcher.d/95-omavpn-net
-HOOK_SLEEP=/usr/lib/systemd/system-sleep/omavpn-net
-if sudo -n rm -f "$HOOK_NM" "$HOOK_SLEEP" 2>/dev/null; then
-  :
-elif command -v pkexec >/dev/null 2>&1 && timeout 60 pkexec rm -f "$HOOK_NM" "$HOOK_SLEEP" 2>/dev/null; then
-  :
-else
-  printf '\033[1;33m[!]\033[0m Хуки остались (нужен root): %s %s\n' "$HOOK_NM" "$HOOK_SLEEP"
-fi
 
 # Оверрайды маршрутов — это решение человека, а не мусор установки: в обычном
 # режиме сохраняем их и убираем только записи аудита (reason начинается с
@@ -161,6 +176,7 @@ if [ "$PURGE" = "--purge" ]; then
   for unit in omavpn-agent.service \
               omavpn-guard.service omavpn-guard.timer \
               omavpn-autostart.service \
+              omavpn-net-rebuild.service \
               omavpn-updates.service omavpn-updates.timer \
               omavpn-autoupdate.service omavpn-autoupdate.timer \
               omavpn-refilter.service omavpn-refilter.timer \

@@ -1,0 +1,77 @@
+#!/bin/bash
+# omavpn-net-rebuild — пользовательский worker после смены сети/выхода из сна.
+#
+# Запускается НЕ от root: systemd --user юнитом omavpn-net-rebuild.service.
+# Root-хук NetworkManager/sleep только просит systemd пользователя запустить
+# этот юнит, поэтому root не исполняет пользовательский код.
+#
+# Проверяет SOCKS и TUN, при необходимости делает `omavpn restart`. Пишет в
+# journal с меткой omavpn-net; rate-limit — 60 секунд.
+set -uo pipefail
+
+HOME_DIR="${HOME:?}"
+RUNTIME="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+MARK="$RUNTIME/omavpn-net.last"
+SBLOG="$HOME_DIR/.local/state/omavpn/singbox.log"
+OMAVPN=/usr/local/libexec/omavpn/omavpn
+[ -x "$OMAVPN" ] || OMAVPN="$HOME_DIR/.local/bin/omavpn"
+PROBE="https://www.cloudflare.com/cdn-cgi/trace"
+
+log() { logger -t omavpn-net -- "$*" 2>/dev/null || true; }
+
+now=$(date +%s)
+log "старт: пересборка TUN после события сети/сна"
+
+# Сеть после сна появляется не сразу: ждём default route максимум 30 с.
+i=0
+while [ "$i" -lt 15 ]; do
+  ip route show default 2>/dev/null | grep -q . && break
+  sleep 2
+  i=$((i + 1))
+done
+if ! ip route show default 2>/dev/null | grep -q .; then
+  log "нет default route через 30 с — не трогаю"
+  exit 0
+fi
+
+# Анти-флап: не чаще одного восстановления в 60 с.
+last=$(cat "$MARK" 2>/dev/null)
+case "${last:-}" in ''|*[!0-9]*) last=0 ;; esac
+if [ $(( now - last )) -lt 60 ]; then
+  log "пропуск: восстановление было $(( now - last )) с назад"
+  exit 0
+fi
+
+# Свежий признак «sing-box не нашёл default interface» = туннель собран мимо
+# сети. Старые записи (лог не менялся 2 минуты) не считаем.
+route_lost=0
+if [ -f "$SBLOG" ]; then
+  mt=$(stat -c %Y "$SBLOG" 2>/dev/null || echo 0)
+  if [ $(( now - mt )) -le 120 ] \
+      && tail -n 40 "$SBLOG" 2>/dev/null | grep -q 'missing default interface'; then
+    route_lost=1
+  fi
+fi
+
+# Две пробы: SOCKS (xray+нода) и обычный запрос (путь через TUN).
+socks=$(curl -4 -s -o /dev/null -w '%{http_code}' --max-time 8 \
+  --socks5-hostname 127.0.0.1:10808 "$PROBE" 2>/dev/null)
+tun=$(curl -4 --noproxy '*' -s -o /dev/null -w '%{http_code}' --max-time 8 \
+  "$PROBE" 2>/dev/null)
+case "${socks:-000}" in 2??|3??) socks_ok=1 ;; *) socks_ok=0 ;; esac
+case "${tun:-000}" in 2??|3??) tun_ok=1 ;; *) tun_ok=0 ;; esac
+
+if [ "$socks_ok" = 1 ] && [ "$tun_ok" = 1 ] && [ "$route_lost" = 0 ]; then
+  log "в порядке: socks=$socks tun=$tun — ничего не перезапускаю"
+  exit 0
+fi
+
+printf '%s\n' "$now" >"$MARK" 2>/dev/null || true
+log "восстановление: socks=$socks tun=$tun route_lost=$route_lost"
+out=$("$OMAVPN" restart 2>&1)
+rc=$?
+log "omavpn restart: код $rc${out:+ — $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-200)}"
+sleep 3
+st=$("$OMAVPN" status 2>&1 | head -1)
+log "после: ${st:-статус не получен}"
+exit 0

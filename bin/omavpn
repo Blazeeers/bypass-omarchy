@@ -41,12 +41,37 @@ HTTP_TIMEOUT = 40
 HOME = Path(os.path.expanduser("~"))
 SHARE = HOME / ".local/share/omavpn"
 BIN = SHARE / "bin"
+# Root-owned binaries (install.sh кладёт их сюда) — приоритетный путь. Они
+# недоступны на запись пользователю, поэтому setcap на них не даёт захватить
+# CAP_NET_ADMIN подменой файла. Пользовательский BIN остаётся fallback'ом для
+# установки без root.
+SYSTEM_BIN = Path(os.environ.get("OMAVPN_SYSTEM_BIN", "/usr/local/libexec/omavpn"))
 CONF = HOME / ".config/omavpn"
 STATE = HOME / ".local/state/omavpn"
 CACHE = HOME / ".cache/omavpn"
 
-XRAY_BIN = BIN / "xray"
-SB_BIN = BIN / "sing-box"
+
+def _has_file_caps(path: Path) -> bool:
+    """Есть ли на файле security.capability (Linux xattr)."""
+    try:
+        return bool(os.getxattr(path, "security.capability"))
+    except (OSError, AttributeError):
+        return False
+
+
+def _preferred_bin(name: str) -> Path:
+    system = SYSTEM_BIN / name
+    if system.is_file() and os.access(system, os.X_OK):
+        # sing-box без caps не поднимет TUN. Если root-шаг не смог выдать
+        # caps, лучше откатиться на пользовательский бинарник (там caps мог
+        # выставить старый установщик), чем запускать заведомо нерабочий.
+        if name != "sing-box" or _has_file_caps(system):
+            return system
+    return BIN / name
+
+
+XRAY_BIN = _preferred_bin("xray")
+SB_BIN = _preferred_bin("sing-box")
 SETTINGS = CONF / "settings.json"
 SUBFILE = CACHE / "sub.json"
 XRAY_CFG = STATE / "xray.json"
@@ -229,15 +254,11 @@ BUILTIN_DIRECT_DOMAINS = [
     "ytstatic.com",
 ]
 
-# Дополнительно выводим напрямую Discord — блокировку снимает zapret.
-# Список можно переопределить файлом ~/.config/omavpn/direct_domains.txt
-# (по одному домену на строку, '#' — комментарий). Этим пользуется
-# zapret-autotune: если обход в сети не работает, он убирает Discord из этого
-# файла, и он идёт через VPN. ALWAYS_DIRECT_DOMAINS при этом остаются, а видео
-# YouTube держится отдельным встроенным списком (BUILTIN_DIRECT_DOMAINS).
-DEFAULT_DIRECT_DOMAINS = [
-    *ALWAYS_DIRECT_DOMAINS,
-    # Discord
+# Домены клиента Discord: API (discord.com), шлюз WebSocket (gateway.discord.gg),
+# CDN и медиа. Оверрайд только на discord.com не спасает: клиент открывает
+# шлюз и CDN на других именах, и если они уходят мимо туннеля, приложение
+# висит на «подключение» при живом API.
+DISCORD_DOMAINS = [
     "discord.com",
     "discord.gg",
     "discordapp.com",
@@ -253,6 +274,22 @@ DEFAULT_DIRECT_DOMAINS = [
     "discordpartygames.com",
     "discordapp.io",
     "discordcdn.com",
+]
+# Пути Discord: `zapret` — напрямую, блокировку снимает обход DPI; `vpn` — через
+# туннель. Значение пишет виджет (метод discord.via агента).
+DISCORD_PATHS = ("zapret", "vpn")
+
+# Дополнительно выводим напрямую Discord — блокировку снимает zapret.
+# Список можно переопределить файлом ~/.config/omavpn/direct_domains.txt
+# (по одному домену на строку, '#' — комментарий). Этим пользуется
+# zapret-autotune: если обход в сети не работает, он убирает Discord из этого
+# файла, и он идёт через VPN. ALWAYS_DIRECT_DOMAINS при этом остаются, а видео
+# YouTube держится отдельным встроенным списком (BUILTIN_DIRECT_DOMAINS).
+# При discord_via=vpn домены из DISCORD_DOMAINS вычищаются отсюда так же, как
+# оверрайды: их ловит proxy-правило и ставит ПЕРЕД direct (см. proxy_domains).
+DEFAULT_DIRECT_DOMAINS = [
+    *ALWAYS_DIRECT_DOMAINS,
+    *DISCORD_DOMAINS,
     # Видео YouTube здесь НЕТ: оно в BUILTIN_DIRECT_DOMAINS — встроено и не
     # зависит от этого списка/файла (см. комментарий выше). youtube.googleapis.com
     # и youtubei.googleapis.com — в ALWAYS_PROXY_DOMAINS: напрямую недоступны.
@@ -474,11 +511,29 @@ def save_route_overrides(data: dict) -> None:
     save_json(ROUTE_OVERRIDES_FILE, data)
 
 
+def discord_via_vpn() -> bool:
+    """Идёт ли Discord через туннель (настройка discord_via).
+
+    Значение пишет виджет (метод агента ``discord.via``) и пресеты: ``vpn`` —
+    провайдер не пробивается обходом, весь клиент уходит в туннель; ``zapret``
+    (умолчание) — Discord напрямую, блокировку снимает обход DPI. Мусор в файле
+    настроек трактуем как умолчание, а не как повод падать.
+    """
+    return str(settings().get("discord_via") or "zapret").strip().lower() == "vpn"
+
+
 def proxy_domains(overrides: dict | None = None) -> list:
     """Домены, которые обязаны идти через VPN (правило ПЕРЕД direct)."""
     over = route_overrides() if overrides is None else overrides
     forced_direct = {dom for dom, ent in over.items() if ent["path"] == "direct"}
     result = [dom for dom in ALWAYS_PROXY_DOMAINS if dom not in forced_direct]
+    # Discord через VPN: без этого direct-правило (DEFAULT_DIRECT_DOMAINS или
+    # direct_domains.txt) уводит gateway.discord.gg и cdn.discordapp.com мимо
+    # туннеля — при живом API клиент висит на «подключение» (07.12.2026).
+    if discord_via_vpn():
+        for dom in DISCORD_DOMAINS:
+            if dom not in forced_direct and dom not in result:
+                result.append(dom)
     for dom, ent in over.items():
         if ent["path"] == "proxy" and dom not in result:
             result.append(dom)
@@ -1204,6 +1259,12 @@ def route_entries(over: dict | None = None) -> list:
     # Каждая группа — одно правило build_singbox: (домен, источник, причина, ts).
     proxy_rule: list = [(dom, "always", "", 0)
                         for dom in ALWAYS_PROXY_DOMAINS if dom not in forced_direct]
+    # Discord через VPN — решение настройки, а не файла/умолчания. Домены с
+    # оверрайдом не дублируем: их источник честнее показать как `override`.
+    if discord_via_vpn():
+        proxy_rule += [(dom, "setting", "discord_via=vpn", 0)
+                       for dom in DISCORD_DOMAINS
+                       if dom not in forced_direct and dom not in over]
     proxy_rule += [(dom, "override", ent["reason"], ent["ts"]) for dom, ent in proxy_over]
     # Оверрайды direct — первыми в группе: путь от этого не меняется, но источник
     # должен быть честным (`override`, а не `default-direct`/`file`), иначе
@@ -2386,6 +2447,35 @@ def nodes(profile_index: int) -> list:
     return out
 
 
+def resolve_server_address(address: str) -> list[str]:
+    """IP-литерал или домен сервера → список CIDR для route_exclude_address.
+
+    route_exclude_address принимает только IP/CIDR. Если сервер задан доменом
+    (частая подписка), одного domain-правила недостаточно: TUN перехватывает
+    пакет раньше правила, и соединение Xray к собственному серверу зацикливается.
+    """
+    text = str(address or "").strip()
+    if not text:
+        return []
+    try:
+        ip = ipaddress.ip_address(text)
+        return [str(ip) + ("/32" if ip.version == 4 else "/128")]
+    except ValueError:
+        pass
+    try:
+        infos = socket.getaddrinfo(text, 443, type=socket.SOCK_STREAM)
+    except (OSError, UnicodeError):
+        return []
+    result: set[str] = set()
+    for info in infos:
+        try:
+            ip = ipaddress.ip_address(info[4][0])
+        except (ValueError, IndexError, TypeError):
+            continue
+        result.add(str(ip) + ("/32" if ip.version == 4 else "/128"))
+    return sorted(result)
+
+
 def server_endpoints(profile_index: int) -> tuple[list, list]:
     """(ip_cidr, domains) — куда Xray может дозваниваться напрямую."""
     configs = get_configs()
@@ -2399,11 +2489,13 @@ def server_endpoints(profile_index: int) -> tuple[list, list]:
         if not address:
             continue
         try:
-            import ipaddress
             ip = ipaddress.ip_address(address)
             ips.append(str(ip) + ("/32" if ip.version == 4 else "/128"))
         except ValueError:
+            # Домен оставляем и в domain-правиле, и резолвим в IP для
+            # route_exclude_address: иначе TUN зацикливает Xray на своём сервере.
             domains.append(address)
+            ips.extend(resolve_server_address(address))
     return sorted(set(ips)), sorted(set(domains))
 
 
@@ -2961,7 +3053,8 @@ def telegram_path_field_safe() -> dict:
                 "probed": False, "ts": 0, "source": "error"}
 
 
-def build_singbox(profile_index: int, strict: bool, stack: str | None = None) -> dict:
+def build_singbox(profile_index: int, strict: bool, stack: str | None = None,
+                  *, endpoints: tuple[list, list] | None = None) -> dict:
     # Стек TUN — из настроек, если не задан явно. Значение всегда проверенное:
     # gvisor|system (mixed и пусто → gvisor, см. singbox_stack).
     if stack is None:
@@ -2974,7 +3067,7 @@ def build_singbox(profile_index: int, strict: bool, stack: str | None = None) ->
     if tg_out["outbound"] == "proxy":
         warn("Telegram: " + (tg_out["reason"] or "прямой путь к DC не проходит")
              + " — процессы Telegram идут через VPN")
-    ips, domains = server_endpoints(profile_index)
+    ips, domains = server_endpoints(profile_index) if endpoints is None else endpoints
     # Re:filter: заблокированное в РФ добиваем в туннель. Наборы — только если
     # функция включена и файлы уже скачаны (иначе правила просто нет).
     rf_sets, rf_rules = refilter_rules()
@@ -3411,6 +3504,28 @@ def wait_default_route(timeout: float = DEFAULT_ROUTE_WAIT) -> bool:
         time.sleep(1.0)
 
 
+def route_via_tun(address: str, iface: str = TUN_IFACE) -> bool:
+    """Уходит ли маршрут к address в TUN. Нужен для проверки сервера VPN."""
+    ip = str(address or "").split("/")[0]
+    if not ip:
+        return False
+    cmd = ["ip", "-6", "route", "get", ip] if ":" in ip else ["ip", "route", "get", ip]
+    out = _run_out(cmd, 5)
+    tokens = out.split()
+    return any(
+        tokens[i] == "dev" and tokens[i + 1] == iface
+        for i in range(len(tokens) - 1)
+    )
+
+
+def system_zapret_active() -> bool:
+    """Активен ли системный nfqws/zapret. С TUN они конфликтуют."""
+    for unit in ("zapret.service", "zapret2.service"):
+        if _run_out(["systemctl", "is-active", unit], 5) == "active":
+            return True
+    return False
+
+
 def log_grew(path: Path, offset: int, needle: str) -> bool:
     """Появилась ли строка `needle` в логе после позиции `offset`."""
     try:
@@ -3504,11 +3619,12 @@ def _cmd_off(quiet: bool = False, *, preserve_session: bool = False) -> dict:
 def cmd_on(profile_index: int | None, node_index: int | None, mode: str | None,
            quiet: bool = False, *, expect_session: str | None = None,
            expect_profile: int | None = None, expect_node: int | None = None,
-           expect_mode: str | None = None) -> dict:
+           expect_mode: str | None = None, restart: bool = False) -> dict:
     with ctrl_lock():
         return _cmd_on(profile_index, node_index, mode, quiet,
                        expect_session=expect_session, expect_profile=expect_profile,
-                       expect_node=expect_node, expect_mode=expect_mode)
+                       expect_node=expect_node, expect_mode=expect_mode,
+                       restart=restart)
 
 
 def check_profile(profile_index) -> int:
@@ -3546,7 +3662,7 @@ def check_node(profile_index: int, node_index) -> int:
 def _cmd_on(profile_index: int | None, node_index: int | None, mode: str | None,
             quiet: bool = False, *, expect_session: str | None = None,
             expect_profile: int | None = None, expect_node: int | None = None,
-            expect_mode: str | None = None) -> dict:
+            expect_mode: str | None = None, restart: bool = False) -> dict:
     """Поднимает VPN. Печатает только main (через emit).
 
     Профиль и нода проверяются ДО записи настроек: `omavpn node 99` раньше
@@ -3608,6 +3724,10 @@ def _cmd_on(profile_index: int | None, node_index: int | None, mode: str | None,
         raise RuntimeError("Xray не установлен — запустите install.sh")
     if mode == "tun" and not SB_BIN.exists():
         raise RuntimeError("sing-box не установлен — запустите install.sh")
+    if mode == "tun" and system_zapret_active():
+        raise RuntimeError(
+            "системный zapret активен — его nfqws/nft правила ломают TLS внутри "
+            "TUN. Остановите zapret.service (или замаскируйте его) и повторите.")
 
     configs = get_configs()
 
@@ -3643,8 +3763,14 @@ def _cmd_on(profile_index: int | None, node_index: int | None, mode: str | None,
         raise RuntimeError(f"конфиг Xray отклонён: {err}")
 
     sb_cfg = None
+    server_ips: list[str] = []
     if mode == "tun":
-        sb_cfg = build_singbox(profile_index, _truthy(s.get("strict_route", False)))
+        # IP серверов нужны и для route_exclude_address (внутри build_singbox),
+        # и для пост-проверки: маршрут к серверу не должен уходить в TUN.
+        endpoints = server_endpoints(profile_index)
+        server_ips, _ = endpoints
+        strict_route = _truthy(s.get("strict_route", False))
+        sb_cfg = build_singbox(profile_index, strict_route, endpoints=endpoints)
         # Проверка на временной копии ДО записи: рабочий singbox.json не
         # портится, если бинарь не принял сборку.
         err = save_singbox_config(sb_cfg)
@@ -3665,7 +3791,9 @@ def _cmd_on(profile_index: int | None, node_index: int | None, mode: str | None,
         warn(f"default route не появился за {int(DEFAULT_ROUTE_WAIT)} с — "
              "поднимаю туннель как есть")
 
-    _cmd_off(quiet=True, preserve_session=True)
+    # Явный restart закрывает старую сессию как off+on, но только после
+    # предзапусковых проверок: отказ (например, активный zapret) не гасит VPN.
+    _cmd_off(quiet=True, preserve_session=not restart)
 
     last_error = ""
     try:
@@ -3697,9 +3825,8 @@ def _cmd_on(profile_index: int | None, node_index: int | None, mode: str | None,
                         stack_fallback = True
                         warn("TUN не поднялся со stack=system — повторяю с gvisor")
                         stop_proc(SB_PID, "sing-box")
-                        sb_cfg = build_singbox(profile_index,
-                                               _truthy(s.get("strict_route", False)),
-                                               stack="gvisor")
+                        sb_cfg = build_singbox(profile_index, strict_route,
+                                               stack="gvisor", endpoints=endpoints)
                         err = save_singbox_config(sb_cfg)
                         if err:
                             raise RuntimeError(f"конфиг sing-box отклонён: {err}")
@@ -3718,9 +3845,8 @@ def _cmd_on(profile_index: int | None, node_index: int | None, mode: str | None,
                     warn("TUN поднят, но трафик не идёт со stack=system — "
                          "повторяю с gvisor")
                     stop_proc(SB_PID, "sing-box")
-                    sb_cfg = build_singbox(profile_index,
-                                           _truthy(s.get("strict_route", False)),
-                                           stack="gvisor")
+                    sb_cfg = build_singbox(profile_index, strict_route,
+                                           stack="gvisor", endpoints=endpoints)
                     err = save_singbox_config(sb_cfg)
                     if err:
                         raise RuntimeError(f"конфиг sing-box отклонён: {err}")
@@ -3734,6 +3860,15 @@ def _cmd_on(profile_index: int | None, node_index: int | None, mode: str | None,
                 stop_proc(SB_PID, "sing-box")
                 time.sleep(TUN_RETRY_PAUSE)
                 sb_offset = SB_LOG.stat().st_size if SB_LOG.exists() else 0
+            # TUN поднят, но если маршрут к самому серверу идёт в TUN, Xray
+            # зациклится на своём же соединении. Лучше упасть здесь с понятной
+            # причиной, чем оставить «TUN есть, трафика нет».
+            looped = [cidr for cidr in server_ips if route_via_tun(cidr)]
+            if looped:
+                raise RuntimeError(
+                    "IP VPN-сервера уходит в " + TUN_IFACE + ": "
+                    + ", ".join(looped)
+                    + " — route_exclude_address не сработал")
         elif not _proxy_ok():
             # В режиме proxy TUN нет: единственный признак рабочего VPN — выход
             # через SOCKS. Одна повторная попытка гасит случайный обрыв сети.
@@ -5155,9 +5290,7 @@ def main(argv: list) -> int:
         elif args.cmd == "off":
             emit(cmd_off(), "Отключено")
         elif args.cmd == "restart":
-            with ctrl_lock():  # off+on — одна операция, лок на обе половины
-                cmd_off(quiet=True)
-                res = cmd_on(None, None, None)
+            res = cmd_on(None, None, None, restart=True)
             emit(res, "Перезапущено")
         elif args.cmd == "toggle":
             if is_on():
