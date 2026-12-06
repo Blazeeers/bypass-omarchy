@@ -1,0 +1,119 @@
+"""Сетевая карта: путь YouTube/Discord/Telegram/заблокированных и маршрутов."""
+
+from __future__ import annotations
+
+from omavpn_core.netmap import build_map, entry_path
+
+
+def _state(**extra) -> dict:
+    state = {
+        "vpn": {"state": "on", "tun_iface": "omavpn0", "node_name": "nl-2"},
+        "zapret": {"active": True, "strategy": "11"},
+        "tgwsproxy": {"running": True},
+        "refilter": {"enabled": True, "loaded": True},
+        "routes": {"entries": [], "overrides": [], "youtube_path": {}, "telegram_path": {}},
+        "direct": {},
+    }
+    state.update(extra)
+    return state
+
+
+def _target(result: dict, target_id: str) -> dict:
+    return next(item for item in result["targets"] if item["id"] == target_id)
+
+
+def test_nodes_and_edges_shape():
+    result = build_map(_state(), {"youtube_via_vpn": True})
+
+    ids = [node["id"] for node in result["nodes"]]
+    assert ids == ["wan", "tun", "direct", "dpi", "vpn"]
+    assert {"from": "tun", "to": "vpn"} in result["edges"]
+    assert result["vpn_on"] is True
+    assert result["zapret_active"] is True
+
+
+def test_youtube_via_vpn_true_goes_to_vpn():
+    result = build_map(_state(), {"youtube_via_vpn": True})
+
+    assert _target(result, "youtube")["path"] == "vpn"
+
+
+def test_youtube_without_vpn_uses_dpi_when_zapret_alive():
+    state = _state()
+    state["routes"]["youtube_path"] = {"path": "direct", "reason": "обход работает"}
+
+    result = build_map(state, {"youtube_via_vpn": False})
+
+    assert _target(result, "youtube")["path"] == "dpi"
+
+
+def test_youtube_without_vpn_and_zapret_down_goes_direct():
+    state = _state(zapret={"active": False, "strategy": ""})
+    state["routes"]["youtube_path"] = {"path": "direct"}
+
+    result = build_map(state, {"youtube_via_vpn": False})
+
+    assert _target(result, "youtube")["path"] == "direct"
+
+
+def test_discord_via_zapret_is_dpi():
+    result = build_map(_state(), {"youtube_via_vpn": True, "discord_via": "zapret"})
+
+    assert _target(result, "discord")["path"] == "dpi"
+
+
+def test_discord_via_vpn_is_vpn():
+    result = build_map(_state(), {"youtube_via_vpn": True, "discord_via": "vpn"})
+
+    assert _target(result, "discord")["path"] == "vpn"
+
+
+def test_blocked_with_refilter_goes_to_vpn():
+    result = build_map(_state(), {"youtube_via_vpn": True})
+
+    assert _target(result, "blocked")["path"] == "vpn"
+
+
+def test_blocked_without_refilter_is_direct():
+    state = _state(refilter={"enabled": False, "loaded": False})
+
+    result = build_map(state, {"youtube_via_vpn": True})
+
+    assert _target(result, "blocked")["path"] == "direct"
+
+
+def test_direct_domain_from_routes_stays_direct():
+    state = _state(
+        routes={
+            "entries": [
+                {"domain": "webdav.yandex.ru", "path": "direct", "source": "override"},
+                {"domain": "example.com", "path": "proxy", "source": "override"},
+            ],
+            "overrides": [],
+            "youtube_path": {},
+            "telegram_path": {},
+        }
+    )
+
+    result = build_map(state, {"youtube_via_vpn": True})
+
+    assert result["paths"]["webdav.yandex.ru"]["path"] == "direct"
+    assert _target(result, "route:webdav.yandex.ru")["path"] == "direct"
+    assert result["paths"]["example.com"]["path"] == "vpn"
+
+
+def test_telegram_proxy_goes_to_vpn():
+    state = _state()
+    state["routes"]["telegram_path"] = {"setting": "auto", "now": "proxy"}
+
+    result = build_map(state, {"youtube_via_vpn": True})
+
+    assert _target(result, "telegram")["path"] == "vpn"
+
+
+def test_entry_path_normalizes_cli_values():
+    assert entry_path("proxy") == "vpn"
+    assert entry_path("direct") == "direct"
+    assert entry_path("zapret") == "dpi"
+    assert entry_path("") == "direct"
+    assert entry_path(None) == "direct"
