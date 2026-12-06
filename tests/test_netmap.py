@@ -108,7 +108,9 @@ def test_direct_domain_from_routes_stays_direct():
     result = build_map(state, {"youtube_via_vpn": True})
 
     assert result["paths"]["webdav.yandex.ru"]["path"] == "direct"
-    assert _target(result, "route:webdav.yandex.ru")["path"] == "direct"
+    # webdav.yandex.ru — категория «Яндекс» (домен в её списке, не отдельный target).
+    assert _target(result, "yandex")["path"] == "direct"
+    assert "webdav.yandex.ru" in _target(result, "yandex")["domains"]
     assert result["paths"]["example.com"]["path"] == "vpn"
 
 
@@ -287,3 +289,151 @@ def test_routing_mode_all_with_vpn_off_keeps_reserve():
     result = build_map(state, settings)
 
     assert _target(result, "youtube")["path"] == "direct"
+
+
+# --- категории адресатов ------------------------------------------------
+_YT_DOMAINS = [
+    "googlevideo.com", "youtu.be", "youtube-nocookie.com", "youtube.com",
+    "youtube.googleapis.com", "youtubeeducation.com", "youtubegaming.com",
+    "youtubei.googleapis.com", "youtubekids.com", "youtubemusic.com",
+    "ytimg.com", "ytstatic.com",
+]
+_YA_DOMAINS = [
+    "webdav.yandex.ru", "ya.ru", "yandex-team.ru", "yandex.com",
+    "yandex.net", "yandex.ru", "yastatic.net",
+]
+
+
+def _routes(*pairs) -> dict:
+    return {
+        "entries": [{"domain": d, "path": p, "reason": "маршрут"} for d, p in pairs],
+        "overrides": [],
+        "youtube_path": {},
+        "telegram_path": {},
+    }
+
+
+def test_youtube_domains_grouped_into_single_target():
+    state = _state(routes=_routes(*[(d, "proxy") for d in _YT_DOMAINS]))
+    result = build_map(state, {"youtube_via_vpn": True})
+
+    yt = _target(result, "youtube")
+    assert yt["label"] == "YouTube"
+    assert yt["path"] == "vpn"
+    assert yt["count"] == len(_YT_DOMAINS)
+    assert yt["domains"] == _YT_DOMAINS
+    # Категория одна: ни route-таргетов, ни второго «YouTube».
+    assert [t["id"] for t in result["targets"]].count("youtube") == 1
+    assert not [t for t in result["targets"] if t["id"].startswith("route:")]
+
+
+def test_yandex_domains_grouped_into_single_target():
+    state = _state(routes=_routes(*[(d, "direct") for d in _YA_DOMAINS]))
+    result = build_map(state, {"youtube_via_vpn": True})
+
+    ya = _target(result, "yandex")
+    assert ya["label"] == "Яндекс"
+    assert ya["path"] == "direct"
+    assert ya["count"] == len(_YA_DOMAINS)
+    assert ya["domains"] == _YA_DOMAINS
+    assert [t["id"] for t in result["targets"]].count("yandex") == 1
+
+
+def test_deepseek_tailscale_max_are_categories():
+    state = _state(
+        routes=_routes(
+            ("deepseek.ai", "direct"),
+            ("deepseek.com", "direct"),
+            ("tailscale.com", "direct"),
+            ("tailscale.io", "direct"),
+            ("ts.net", "direct"),
+            ("max.ru", "direct"),
+        )
+    )
+    result = build_map(state, {"youtube_via_vpn": True})
+
+    assert _target(result, "deepseek")["count"] == 2
+    assert _target(result, "deepseek")["label"] == "DeepSeek"
+    assert _target(result, "tailscale")["count"] == 3
+    assert _target(result, "tailscale")["label"] == "Tailscale"
+    assert _target(result, "max")["domains"] == ["max.ru"]
+    assert _target(result, "max")["label"] == "MAX"
+
+
+def test_same_path_domains_share_one_category_target():
+    state = _state(
+        routes=_routes(
+            ("yandex.ru", "direct"),
+            ("yandex.net", "direct"),
+            ("deepseek.com", "direct"),
+        )
+    )
+    result = build_map(state, {"youtube_via_vpn": True})
+
+    by_cat = [t for t in result["targets"] if t["id"] in ("yandex", "deepseek")]
+    assert len(by_cat) == 2
+    assert result["paths"]["yandex.ru"]["path"] == "direct"
+    assert result["paths"]["yandex.net"]["path"] == "direct"
+
+
+def test_category_does_not_spread_across_paths():
+    """Домены одной категории с разными путями — отдельные таргеты по веткам."""
+    state = _state(
+        routes=_routes(
+            ("yandex.ru", "direct"),
+            ("yandex-team.ru", "proxy"),
+        )
+    )
+    result = build_map(state, {"youtube_via_vpn": True})
+
+    ya = [t for t in result["targets"] if t["id"] == "yandex"]
+    assert sorted(t["path"] for t in ya) == ["direct", "vpn"]
+    for item in ya:
+        assert item["count"] == len(item["domains"]) == 1
+
+
+def test_unknown_domain_is_its_own_category():
+    state = _state(routes=_routes(("example.com", "direct")))
+    result = build_map(state, {"youtube_via_vpn": True})
+
+    item = _target(result, "example.com")
+    assert item["label"] == "example.com"
+    assert item["domains"] == ["example.com"]
+    assert item["count"] == 1
+
+
+def test_domain_classification_ignores_case():
+    from omavpn_core.netmap import classify_domain
+
+    assert classify_domain("YOUTU.BE") == ("youtube", "YouTube")
+    assert classify_domain("WWW.Yandex.RU") == ("yandex", "Яндекс")
+    assert classify_domain("Chat.DeepSeek.com") == ("deepseek", "DeepSeek")
+    assert classify_domain("login.tailscale.com") == ("tailscale", "Tailscale")
+    assert classify_domain("max.ru") == ("max", "MAX")
+    assert classify_domain("vendor.example.org") == ("vendor.example.org", "vendor.example.org")
+
+
+def test_leaf_targets_have_empty_domains():
+    result = build_map(_state(), {"youtube_via_vpn": True})
+
+    for target_id in ("discord", "telegram", "blocked"):
+        item = _target(result, target_id)
+        assert item["domains"] == []
+        assert item["count"] == 0
+
+
+def test_no_duplicate_youtube_with_named_target():
+    """Именованный YouTube и его route-домены — один target, а не два."""
+    state = _state(zapret={"active": False, "strategy": ""})
+    state["routes"]["entries"] = [
+        {"domain": "youtube.com", "path": "proxy", "reason": "маршрут"},
+        {"domain": "youtu.be", "path": "proxy", "reason": "маршрут"},
+    ]
+
+    result = build_map(state, {"youtube_via_vpn": True})
+
+    yt = [t for t in result["targets"] if t["id"] == "youtube"]
+    assert len(yt) == 1
+    assert yt[0]["path"] == "vpn"
+    assert yt[0]["count"] == 2
+    assert yt[0]["domains"] == ["youtube.com", "youtu.be"]

@@ -18,11 +18,19 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
-__all__ = ["build_map", "entry_path"]
+__all__ = ["build_map", "classify_domain", "entry_path"]
 
 _PATHS = ("direct", "dpi", "vpn")
 #: В режиме «весь трафик через VPN» эти адресаты идут в туннель, если он поднят.
 _ALL_MODE_TARGETS = ("youtube", "discord", "blocked", "telegram")
+#: Подписи категорий: домены одной категории в графе идут одной строкой.
+_CATEGORY_LABELS = {
+    "youtube": "YouTube",
+    "yandex": "Яндекс",
+    "deepseek": "DeepSeek",
+    "tailscale": "Tailscale",
+    "max": "MAX",
+}
 
 
 def _dict(value: Any) -> dict:
@@ -45,6 +53,39 @@ def entry_path(path: Any) -> str:
     if text in ("zapret", "dpi", "bypass"):
         return "dpi"
     return "direct"
+
+
+def classify_domain(domain: Any) -> tuple[str, str]:
+    """Категория домена: ``(category_id, category_label)``, регистр не важен.
+
+    Известный сервис → общая категория (в графе одна строка со счётчиком);
+    неизвестный домен → одиночная категория ``(domain, domain)``.
+    """
+    text = _text(domain).strip().lower()
+    labels = [part for part in text.split(".") if part]
+    head = labels[0] if labels else ""
+    # YouTube: сам домен, короткие youtu/ytimg/ytstatic и видео-хосты googlevideo.
+    if head.startswith(("youtub", "youtu", "ytimg", "ytstatic")) or any(
+        part.startswith("googlevideo") for part in labels
+    ):
+        return "youtube", _CATEGORY_LABELS["youtube"]
+    if (
+        any(part.startswith(("yandex", "yastatic")) for part in labels)
+        or text == "ya.ru"
+        or text.endswith(".ya.ru")
+    ):
+        return "yandex", _CATEGORY_LABELS["yandex"]
+    if any(part.startswith("deepseek") for part in labels):
+        return "deepseek", _CATEGORY_LABELS["deepseek"]
+    if (
+        any(part.startswith("tailscale") for part in labels)
+        or text == "ts.net"
+        or text.endswith(".ts.net")
+    ):
+        return "tailscale", _CATEGORY_LABELS["tailscale"]
+    if text == "max.ru" or text.endswith(".max.ru"):
+        return "max", _CATEGORY_LABELS["max"]
+    return text, text
 
 
 def _youtube_path(state: dict, settings: dict, zapret_active: bool) -> tuple[str, str]:
@@ -195,6 +236,9 @@ def build_map(
             "path": actual,
             "intended": intended,
             "reason": reason,
+            # Домены категории (по клику в графе); у листовых — пусто.
+            "domains": [],
+            "count": 0,
         }
         if domain:
             item["domain"] = domain
@@ -264,7 +308,10 @@ def build_map(
             }
         )
 
-    # Пользовательские маршруты и оверрайды: показываем фактический путь.
+    # Пользовательские маршруты и оверрайды: показываем фактический путь,
+    # но группируем домены в КАТЕГОРИИ — один target на (категория, путь),
+    # чтобы одна категория не расползалась по веткам разных путей.
+    groups: dict[tuple[str, str], dict] = {}
     seen: set[str] = set()
     for entry in list(routes.get("entries") or []) + list(routes.get("overrides") or []):
         if not isinstance(entry, dict):
@@ -275,7 +322,35 @@ def build_map(
         seen.add(domain)
         path = entry_path(entry.get("path"))
         reason = _text(entry.get("reason")) or f"маршрут {path}"
-        add(f"route:{domain}", domain, path, reason, domain=domain)
+        cat_id, cat_label = classify_domain(domain)
+        forced = routing_all and vpn_on and cat_id in _ALL_MODE_TARGETS
+        intended = "vpn" if forced else (path if path in _PATHS else "direct")
+        actual = "vpn" if forced else _effective(intended, cat_id)
+        cat_reason = f"{reason} (резерв: {actual})" if actual != intended else reason
+        paths[domain] = {"path": actual, "reason": cat_reason}
+        item = groups.get((cat_id, actual))
+        if item is None:
+            # Именованный адресат (например, YouTube) уже в списке: домены
+            # его категории дописываем туда, дубль «YouTube» не плодим.
+            item = next(
+                (t for t in targets if t["id"] == cat_id and t["path"] == actual),
+                None,
+            )
+            if item is None:
+                item = {
+                    "id": cat_id,
+                    "label": cat_label,
+                    "path": actual,
+                    "intended": intended,
+                    "reason": cat_reason,
+                    "domains": [],
+                    "count": 0,
+                }
+                targets.append(item)
+            groups[(cat_id, actual)] = item
+        if domain not in item["domains"]:
+            item["domains"].append(domain)
+            item["count"] = len(item["domains"])
 
     return {
         "nodes": nodes,

@@ -16,7 +16,8 @@
 // Раскладка: слева источник, справа столбец веток; высота ветки — по числу
 // адресатов/профилей. Активные ветки цветные, неактивные — серые; вдоль
 // активных дорожек бегут точки. Клик по тумблеру включает/выключает ветку,
-// клик по сайту листает путь, по профилю — показывает его домены.
+// клик по категории (▸) раскрывает её домены, по одиночному сайту листает
+// путь, по профилю — показывает его домены.
 import QtQuick
 import Quickshell
 import qs.Commons
@@ -142,6 +143,35 @@ Item {
     root.invoke(root.tgwsOn ? "tgws.stop" : "tgws.start")
   }
 
+  // --- раскрытие категорий --------------------------------------------
+  // Адресаты сгруппированы по категориям (YouTube, Яндекс, …); конкретные
+  // домены показываются по клику. Состояние локально: ключ «ветка:категория».
+  property var expanded: ({})
+  function expandKey(lanePath, id) { return String(lanePath) + ":" + String(id) }
+  function isExpanded(lanePath, id) {
+    return root.expanded[root.expandKey(lanePath, id)] === true
+  }
+  function toggleExpanded(lanePath, id) {
+    var key = root.expandKey(lanePath, id)
+    // Новый объект: биндинг destItems (и высота ветки) должен пересчитаться.
+    var next = {}
+    for (var k in root.expanded) next[k] = root.expanded[k]
+    next[key] = root.expanded[key] !== true
+    root.expanded = next
+  }
+  // Клик по строке домена внутри раскрытой категории: путь листаем как раньше.
+  function cycleDomainRow(row) {
+    var tr = row.targetRef
+    var id = tr ? String(tr.id || "") : ""
+    if (id === "youtube" || id === "discord" || id === "telegram" || id === "blocked") {
+      if (tr) root.cycleTarget(tr)
+      return
+    }
+    var next = row.path === "direct" ? "dpi" : row.path === "dpi" ? "vpn" : "direct"
+    root.invoke("route.set", { domain: String(row.label || ""), path: next })
+    root.note = "клик: " + row.label + " → " + next
+  }
+
   // --- геометрия -------------------------------------------------------
   readonly property real srcRight: 140
   readonly property real chipLeft: 168
@@ -237,6 +267,7 @@ Item {
       width: parent.width
       text: "Обычный трафик идёт напрямую; обход DPI, VPN и tg-ws — только для проблемных ресурсов. "
           + "TUN — интерфейс VPN-ветки (" + root.tunIface + "): в нём трафик уходит на VPN-сервер. "
+          + "▸ — категория сайтов, клик раскрывает домены. "
           + "▣ — активный профиль (набор доменов) в своей ветке."
       color: root.dim; font.family: root.fontFamily; font.pixelSize: Style.font.caption
       wrapMode: Text.WordWrap
@@ -264,32 +295,53 @@ Item {
                      root.lanePad * 2 + destItems.length * root.itemH
                      + Math.max(0, destItems.length - 1) * root.itemGap) * root.s
 
-    // адресаты ветки: обычные сайты + активные профили этого пути
+    // адресаты ветки: категории/листы по её пути + активные профили.
+    // Категория несёт список domains; раскрытая добавляет строки доменов
+    // прямо в destItems — высота ветки считается по его длине.
     readonly property var destItems: {
-      var out = []
+      var top = []
       for (var i = 0; i < root.targets.length; i++) {
         var t = root.targets[i]
         var ti = (t.intended !== undefined) ? String(t.intended) : String(t.path || "direct")
         var p = root.effectivePath(ti, String(t.id || ""))
         if (p !== lane.pathName) continue
-        out.push({ label: String(t.label || t.id || ""), count: Number(t.count || 0),
-                   path: p, isProfile: false, targetRef: t })
+        var doms = (t.domains && t.domains.length > 0) ? t.domains : []
+        top.push({ label: String(t.label || t.id || ""), count: Number(t.count || 0),
+                   path: p, domains: doms, id: String(t.id || ""),
+                   isProfile: false, targetRef: t })
       }
       for (var j = 0; j < root.profilesList.length; j++) {
         var pr = root.profilesList[j]
         var pi = (pr.intended !== undefined) ? String(pr.intended) : String(pr.path || "direct")
         var pp = root.effectivePath(pi, "profile:" + String(pr.id || ""))
         if (pp !== lane.pathName) continue
-        out.push({ label: String(pr.name || pr.id || ""), count: Number(pr.count || 0),
-                   path: pp, isProfile: true, domains: pr.domains })
+        top.push({ label: String(pr.name || pr.id || ""), count: Number(pr.count || 0),
+                   path: pp, domains: pr.domains || [], id: String(pr.id || ""),
+                   isProfile: true, targetRef: pr })
       }
-      // Не раздуваем ветку: показываем первые MAXI, остальное — «+N ещё».
+      // Не раздуваем ветку: показываем первые MAXI, остальное — «+N ещё»
+      // (свёрнутые категории; раскрываются по клику).
       var MAXI = 7
-      if (out.length > MAXI) {
-        var hidden = out.length - (MAXI - 1)
-        out = out.slice(0, MAXI - 1)
-        out.push({ label: "+" + hidden + " ещё", count: 0, path: lane.pathName,
-                   isProfile: false, summary: true, targetRef: null })
+      var capped = top
+      if (top.length > MAXI) {
+        var hidden = top.length - (MAXI - 1)
+        capped = top.slice(0, MAXI - 1)
+        capped.push({ label: "+" + hidden + " ещё", count: 0, path: lane.pathName,
+                      domains: [], id: "", isProfile: false, summary: true, targetRef: null })
+      }
+      // Раскрытые категории вставляют свои домены сразу под строкой.
+      var out = []
+      for (var k = 0; k < capped.length; k++) {
+        var it = capped[k]
+        it.expanded = !it.summary && it.isProfile !== true && it.domains.length > 0
+                      && root.isExpanded(lane.pathName, it.id)
+        out.push(it)
+        if (!it.expanded) continue
+        for (var d = 0; d < it.domains.length; d++) {
+          out.push({ label: String(it.domains[d]), count: 0, path: it.path,
+                     domains: [], id: it.id + ":" + String(it.domains[d]),
+                     isProfile: false, isDomainRow: true, targetRef: it.targetRef })
+        }
       }
       return out
     }
@@ -404,13 +456,19 @@ Item {
           model: lane.destItems
           delegate: Item {
             required property var modelData
+            readonly property bool isCategory: !modelData.summary && modelData.isProfile !== true
+                                                && modelData.domains !== undefined
+                                                && modelData.domains.length > 0
+            readonly property bool isDomainRow: modelData.isDomainRow === true
             width: parent ? parent.width : 0
             height: root.itemH * root.s
             Row {
-              anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
+              x: isDomainRow ? 12 * root.s : 0
+              anchors.verticalCenter: parent.verticalCenter
               spacing: 6 * root.s
               Rectangle { visible: !modelData.isProfile
-                          width: 7 * root.s; height: 7 * root.s; radius: width / 2
+                          width: (isDomainRow ? 6 : 7) * root.s
+                          height: (isDomainRow ? 6 : 7) * root.s; radius: width / 2
                           anchors.verticalCenter: parent.verticalCenter
                           color: root.pathColor(String(modelData.path || "direct"), lane.on) }
               Text { visible: modelData.isProfile; text: "▣"
@@ -419,17 +477,27 @@ Item {
                      anchors.verticalCenter: parent.verticalCenter }
               Text { text: String(modelData.label || "")
                        + (Number(modelData.count || 0) > 0 ? " · " + Number(modelData.count) : "")
-                     color: lane.on ? root.foreground : root.dim
+                     color: isDomainRow ? root.dim : (lane.on ? root.foreground : root.dim)
                      font.bold: modelData.isProfile === true
                      font.family: root.fontFamily; font.pixelSize: Style.font.caption
                      anchors.verticalCenter: parent.verticalCenter
-                     elide: Text.ElideRight; width: (root.baseW - root.destLeft - 44) * root.s }
+                     elide: Text.ElideRight
+                     width: (root.baseW - root.destLeft - (isCategory ? 58 : 44)) * root.s }
+              Text { visible: isCategory; text: modelData.expanded === true ? "▾" : "▸"
+                     color: root.dim
+                     font.family: root.fontFamily; font.pixelSize: Style.font.caption
+                     anchors.verticalCenter: parent.verticalCenter }
             }
             MouseArea {
               anchors.fill: parent; cursorShape: Qt.PointingHandCursor
               onClicked: {
+                if (modelData.summary) return
                 if (modelData.isProfile)
                   root.note = modelData.label + ": " + (modelData.domains || []).join(", ")
+                else if (isDomainRow)
+                  root.cycleDomainRow(modelData)
+                else if (isCategory)
+                  root.toggleExpanded(lane.pathName, modelData.id)
                 else if (modelData.targetRef)
                   root.cycleTarget(modelData.targetRef)
               }
