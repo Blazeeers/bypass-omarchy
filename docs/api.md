@@ -1,0 +1,96 @@
+# API агента omavpn
+
+Контракт между UI (QML-панель) и бэкендом `omavpn-agent`. Панель только читает
+снапшот и шлёт команды; все действия выполняет агент.
+
+## Транспорт
+
+- Unix-socket `$XDG_RUNTIME_DIR/omavpn/agent.sock` (в песочнице —
+  `$OMAVPN_ROOT/.run/omavpn/agent.sock`), права `0600`, каталог `0700`.
+- JSON-RPC 2.0, одна строка = один объект JSON. Ошибки — стандартные коды:
+  `-32700` разбор, `-32600` невалидный запрос, `-32601` метод не найден,
+  `-32602` неверные параметры, `-32603` внутренняя ошибка.
+- Клиент: `bin/omavpnctl status | watch | action <method> [json] | job …`.
+- QML: `components/Backend.qml` на `Quickshell.Io.Socket` (NDJSON + JSON-RPC).
+
+## Схема статуса (`status.get` / `status.snapshot`)
+
+Один JSON-объект, `schema: 2`, растёт `rev` только при реальном изменении.
+Секции: `intent, icon, vpn, zapret, tgwsproxy, health, route_audit, routes,
+refilter, traffic, profiles, activity, history_summary, diagnose, wizard,
+updates, jobs, net, fsm, netmap, degraded`. Секреты (ссылки `vless://`, UUID,
+`publicKey`, MTProto secret) на границе API маскируются.
+
+## Методы
+
+### Чтение состояния
+| Метод | Назначение |
+|---|---|
+| `status.get`, `status.snapshot` | полный снапшот state |
+| `health.get` | секция health из state (без сети) |
+| `history.get {hours}` | строки истории + сводка |
+| `diagnose.get {checks?}` | список проблем с `severity`/`fix_action` |
+| `updates.get` | кэш проверки обновлений |
+| `jobs.list`, `job.status {job_id}`, `job.cancel {job_id}` | длинные задачи |
+
+### VPN и серверы
+| Метод | Назначение |
+|---|---|
+| `vpn.on / off / restart` | поднять/погасить/перезапустить туннель |
+| `vpn.select {profile_index, node_index}` | выбрать профиль/ноду |
+| `vpn.mode {mode: tun|proxy}`, `vpn.strict {value}` | режим и strict_route |
+| `vpn.profiles`, `vpn.nodes {profile_index}` | списки профилей/нод |
+| `vpn.best`, `vpn.probe {profile_index}` | подбор/проба как задачи (`job_id`) |
+| `vpn.subscription.get`, `vpn.subscription.set {url}` | URL подписки |
+
+### Сервисы и маршруты
+| Метод | Назначение |
+|---|---|
+| `zapret.start/stop/restart` | управление `zapret.service` (при отказе — `needs_privileges`, без pkexec) |
+| `zapret.set {strategy}`, `zapret.rescan` | стратегия / запрос автотюна |
+| `tgws.start/restart` | user-юнит `tg-ws-proxy` |
+| `refilter.on/off/update` | Re:filter (заблокированное через VPN) |
+| `route.set {domain,path}`, `route.unset {domain}` | пользовательский маршрут |
+| `route.audit`, `route.audit_apply` | аудит доменов / применение |
+| `youtube.via_vpn {value}`, `telegram.mode {auto|direct|proxy}`, `discord.via {zapret|vpn}` | маршруты сервисов |
+| `telegram.config` | готовый конфиг прокси (секрет маскирован) |
+
+### Профили, сценарии, мастер, перенос
+| Метод | Назначение |
+|---|---|
+| `profile.list/template/create/update/delete/apply/remove/active` | профили-наборы доменных маршрутов |
+| `preset.apply {id}`, `preset.state` | 4 сценария + `scenario_snapshot` |
+| `wizard.status/next/back/skip/finish/reset/test` | мастер 8 шагов (strategy не пропустить) |
+| `transfer.export {include_secrets}`, `transfer.import {payload}` | экспорт/импорт с отчётом и бэкапом |
+
+### Проверки, обновления, авария, настройки
+| Метод | Назначение |
+|---|---|
+| `checks.list/add/update/delete/run` | свои https/tcp-проверки (≤10) |
+| `updates.check {force}`, `updates.update_all`, `updates.update_component {name}` | обновления (SHA256, откат, G5) |
+| `panic.disable_all` | «Отключить всё» с отчётом по шагам |
+| `app.uninstall_plan {with_settings}` | план удаления (только чтение) |
+| `guard.tick` | ручной тик надзора |
+| `theme.set {value}`, `autoconnect.set`, `autoheal.set`, `quiet.set` | настройки поведения |
+
+## Длинные задачи
+
+`vpn.best`, `vpn.probe`, `route.audit`, `updates.update_all`, `zapret.rescan`,
+`wizard.test` возвращают `{job_id}`; повтор того же типа — `accepted=false,
+reason="busy"`. Прогресс — событием `job`.
+
+## События (`events.watch`, NDJSON)
+
+`{type: state, rev, signature, state}`, `{type: traffic, rx, tx}`,
+`{type: health, level, verdict, checked, items}`, `{type: activity, entries}`,
+`{type: job, action: started|progress|done, job_id, …}`,
+`{type: audit, …}`, `{type: notice, …}`. `state` дросселируется 250 мс по `rev`.
+Payload маскируется через `secrets.redact_obj` перед рассылкой.
+
+## Действия и безопасность
+
+- Состояние рантайма пишет только агент; CLI — клиент API.
+- Надзор — единый FSM (`fsm.py`), по умолчанию `dry_run`: решения видны в
+  `state.fsm.decision`, реальные действия включаются явно.
+- Действия, требующие прав (zapret), не вызывают `pkexec` из цикла: статус
+  `needs_privileges`, решение принимает человек.

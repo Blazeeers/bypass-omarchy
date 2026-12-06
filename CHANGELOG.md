@@ -4,6 +4,32 @@
 Формат — [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 версии — [SemVer](https://semver.org/lang/ru/).
 
+## [4.0.0-dev] — ветка `work/v4-core`
+
+Переписывание архитектуры под паритет с Windows-аналогом `bypass-tray`:
+единый Python-пакет `omavpn_core` + демон `omavpn-agent` (unix-socket,
+JSON-RPC 2.0), единый `state.json` как источник правды, единый FSM надзора
+вместо нескольких «лекарей», QML-панель v4 (граф сети, график трафика,
+карточки, вкладки, мастер). Реальные действия по умолчанию выключены
+(`dry_run`). Тесты — pytest, ~300. План и матрица паритета:
+`docs/upgrade-plan.md`. Контракт API: `docs/api.md`.
+
+### Added
+- `lib/omavpn_core`: `paths/store/config/state/migrate` — база и миграция.
+- `events/jobs/api/supervisor/server`, `bin/omavpn-agent`, `bin/omavpnctl`,
+  `system/omavpn-agent.service`.
+- `status/traffic/activity/netmap` — статус, трафик, журнал, карта путей.
+- `vpn/actions` — подписка, профили/ноды, probe/best, refilter/route/telegram/
+  tgws/zapret/wizard.test обёртки.
+- `profiles` — профили-наборы доменных маршрутов, 10 шаблонов.
+- `presets/secrets/transfer/wizard` — 4 сценария, маскирование, перенос, мастер.
+- `history/checks/diagnose` — история, свои проверки, диагностика списком.
+- `updater/panic` — обновления (SHA256+откат, G5), «Отключить всё».
+- QML v4: `NetworkMap`, `TrafficGraph`, `VpnCard`/`ServerList`,
+  `ProfileCard`/`ProfilesPage`, `HistoryPage`, `DiagnoseCard`, `ChecksEditor`,
+  `SettingsPage`, `Wizard`, `TelegramCard`, `PanicButton`, `UpdatesCard`.
+  Рабочий `Panel.qml` пока не переключён на v4 (см. `docs/upgrade-plan.md`).
+
 ## [3.2.0] — 2026-11-27
 
 Релиз включает всё, что было подготовлено в 3.1.0 (её тега и страницы релиза
