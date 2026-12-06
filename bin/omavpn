@@ -2714,6 +2714,26 @@ def telegram_probe(force: bool = False,
     return result
 
 
+TGWS_CONFIG_FILE = os.path.join(os.path.expanduser("~"), ".config", "TgWsProxy", "config.json")
+
+
+def tgws_bridge_up() -> bool:
+    """Локальный tg-ws-proxy слушает: Telegram идёт через него, а не через VPN."""
+    port = 1443
+    try:
+        cfg = load_json(Path(TGWS_CONFIG_FILE), {})
+        if isinstance(cfg, dict) and cfg.get("port"):
+            port = int(cfg.get("port"))
+    except (OSError, ValueError, TypeError):
+        pass
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.settimeout(0.3)
+    try:
+        return sock.connect_ex(("127.0.0.1", port)) == 0
+    finally:
+        sock.close()
+
+
 def telegram_outbound(force: bool = False) -> dict:
     """Куда направить процессы Telegram: {"outbound", "source", "reason", "probe"}.
 
@@ -2726,6 +2746,11 @@ def telegram_outbound(force: bool = False) -> dict:
         entry = process_overrides().get("telegram") or {}
         return {"outbound": setting, "source": "override",
                 "reason": entry.get("reason", ""), "probe": None}
+    # tg-ws локальный мост: если слушает, Telegram идёт через него, а не в VPN.
+    # Это приоритет «лёгкого инструмента» над туннелем.
+    if tgws_bridge_up():
+        return {"outbound": "direct", "source": "tgws",
+                "reason": "Telegram через tg-ws-proxy", "probe": None}
     probe = telegram_probe(force=force)
     if not probe.get("probed"):
         return {"outbound": "direct", "source": "unknown",
