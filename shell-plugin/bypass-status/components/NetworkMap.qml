@@ -90,6 +90,17 @@ Item {
     return root.directColor
   }
 
+  // Фактический путь адресата с резервом при выключенных ветках.
+  // VPN выкл → обход DPI, а без него → напрямую; DPI выкл → напрямую;
+  // Telegram → tg-ws, пока мост включён, иначе напрямую.
+  function effectivePath(intended, id) {
+    if (id === "telegram") return root.tgwsOn ? "tgws" : "direct"
+    if (intended === "vpn" && !root.vpnOn)
+      return id === "blocked" ? "direct" : (root.zapretOn ? "dpi" : "direct")
+    if (intended === "dpi" && !root.zapretOn) return "direct"
+    return intended
+  }
+
   readonly property real baseW: 640
   readonly property real s: width / baseW
 
@@ -247,25 +258,21 @@ Item {
     // адресаты ветки: обычные сайты + активные профили этого пути
     readonly property var destItems: {
       var out = []
-      if (lane.pathName === "tgws") {
-        var tg = root.targetById("telegram")
-        if (tg) out.push({ label: tg.label, count: Number(tg.count || 0),
-                           path: "tgws", isProfile: false, targetRef: tg })
-        return out
-      }
       for (var i = 0; i < root.targets.length; i++) {
         var t = root.targets[i]
-        var p = String(t.path || "direct")
+        var ti = (t.intended !== undefined) ? String(t.intended) : String(t.path || "direct")
+        var p = root.effectivePath(ti, String(t.id || ""))
         if (p !== lane.pathName) continue
-        if (lane.pathName === "direct" && t.id === "telegram") continue
         out.push({ label: String(t.label || t.id || ""), count: Number(t.count || 0),
                    path: p, isProfile: false, targetRef: t })
       }
       for (var j = 0; j < root.profilesList.length; j++) {
         var pr = root.profilesList[j]
-        if (String(pr.path) !== lane.pathName) continue
+        var pi = (pr.intended !== undefined) ? String(pr.intended) : String(pr.path || "direct")
+        var pp = root.effectivePath(pi, "profile:" + String(pr.id || ""))
+        if (pp !== lane.pathName) continue
         out.push({ label: String(pr.name || pr.id || ""), count: Number(pr.count || 0),
-                   path: lane.pathName, isProfile: true, domains: pr.domains })
+                   path: pp, isProfile: true, domains: pr.domains })
       }
       return out
     }

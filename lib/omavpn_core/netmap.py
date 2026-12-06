@@ -138,11 +138,31 @@ def build_map(
     targets: list[dict] = []
     paths: dict[str, dict] = {}
 
+    def _effective(path: str, target_id: str) -> str:
+        """Фактический путь: если выбранный обход выключен — уходим на резерв.
+
+        VPN выключен → проблемное уходит на обход DPI, а если и он выключен —
+        напрямую. Заблокированные (Re:filter) без VPN — напрямую. Обход DPI
+        выключен → его адресаты идут напрямую.
+        """
+        if path == "vpn" and not vpn_on:
+            if target_id == "blocked":
+                return "direct"
+            return "dpi" if zapret_active else "direct"
+        if path == "dpi" and not zapret_active:
+            return "direct"
+        return path
+
     def add(target_id: str, label: str, path: str, reason: str, domain: str = "") -> None:
+        intended = path if path in _PATHS else "direct"
+        actual = _effective(intended, target_id)
+        if actual != intended:
+            reason = f"{reason} (резерв: {actual})"
         item = {
             "id": target_id,
             "label": label,
-            "path": path if path in _PATHS else "direct",
+            "path": actual,
+            "intended": intended,
             "reason": reason,
         }
         if domain:
@@ -198,7 +218,8 @@ def build_map(
         doms = profile_domains.get(pid) or []
         if not doms:
             continue
-        path = "vpn" if _text(item.get("path")).lower() == "proxy" else "direct"
+        intended = "vpn" if _text(item.get("path")).lower() == "proxy" else "direct"
+        path = _effective(intended, f"profile:{pid}")
         covered.update(doms)
         profiles_out.append(
             {
@@ -206,6 +227,7 @@ def build_map(
                 "name": _text(item.get("name")) or pid,
                 "kind": _text(item.get("kind")),
                 "path": path,
+                "intended": intended,
                 "domains": doms,
                 "count": len(doms),
             }

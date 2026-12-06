@@ -149,3 +149,51 @@ def test_active_profiles_listed_and_domains_not_duplicated():
     target_ids = [item["id"] for item in result["targets"]]
     assert "route:twitch.tv" not in target_ids
     assert "route:rtmp.example.ru" not in target_ids
+
+
+def _state_vpn_off(**extra) -> dict:
+    state = _state(**extra)
+    state["vpn"] = {"state": "off", "tun_iface": "omavpn0", "node_name": ""}
+    return state
+
+
+def test_youtube_falls_back_to_dpi_when_vpn_off_and_zapret_on():
+    result = build_map(_state_vpn_off(), {"youtube_via_vpn": True})
+    yt = _target(result, "youtube")
+    assert yt["intended"] == "vpn"
+    assert yt["path"] == "dpi"
+
+
+def test_youtube_falls_back_to_direct_when_vpn_and_zapret_off():
+    state = _state_vpn_off(zapret={"active": False, "strategy": ""})
+    yt = _target(build_map(state, {"youtube_via_vpn": True}), "youtube")
+    assert yt["path"] == "direct"
+
+
+def test_blocked_falls_back_to_direct_when_vpn_off():
+    blocked = _target(build_map(_state_vpn_off(), {}), "blocked")
+    assert blocked["intended"] == "vpn"
+    assert blocked["path"] == "direct"
+
+
+def test_discord_falls_back_to_direct_when_zapret_off():
+    state = _state(zapret={"active": False, "strategy": ""})
+    discord = _target(build_map(state, {"discord_via": "zapret"}), "discord")
+    assert discord["path"] == "direct"
+
+
+def test_profile_proxy_falls_back_when_vpn_off():
+    state = _state_vpn_off()
+    state["routes"]["entries"] = [
+        {"domain": "twitch.tv", "path": "proxy", "reason": "profile:twitch"},
+    ]
+    settings = {
+        "profiles": [
+            {"id": "twitch", "name": "Twitch", "kind": "site",
+             "path": "proxy", "enabled": True},
+        ],
+    }
+    result = build_map(state, settings)
+    prof = next(p for p in result["profiles"] if p["id"] == "twitch")
+    assert prof["intended"] == "vpn"
+    assert prof["path"] == "dpi"
