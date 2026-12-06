@@ -123,10 +123,6 @@ KeyboardPanel {
         foreground: Commons.Color.foreground
         accent: Commons.Color.accent
         urgent: Commons.Color.urgent
-        onSettingsRequested: {
-          root.selectTab(root.settingsIndex)
-          root.settingsRequested()
-        }
       }
 
       TabStrip {

@@ -421,7 +421,6 @@ ShellRoot {
           foreground: Commons.Color.foreground
           accent: Commons.Color.accent
           urgent: Commons.Color.urgent
-          onSettingsRequested: root.currentIndex = 2
         }
 
         TabStrip {

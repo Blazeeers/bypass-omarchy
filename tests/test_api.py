@@ -7,6 +7,7 @@ import os
 import socket
 import stat
 import threading
+import types
 from pathlib import Path
 
 import pytest
@@ -727,3 +728,56 @@ def test_wizard_quick_setup_runs_and_tolerates_zapret_failure(tmp_path, monkeypa
     assert by_id["zapret"]["ok"] is False          # права недоступны — не фатально
     assert res["ok"] is True
     assert res["wizard"]["needed"] is False         # мастер закрыт
+
+
+def test_updates_auto_starts_unit(tmp_path, monkeypatch):
+    """Штатный путь: systemctl --no-block принял запуск, CLI не зовётся."""
+    from omavpn_core import api as api_mod
+
+    calls = []
+
+    def fake_run(argv, **kwargs):
+        calls.append((argv, kwargs))
+        return types.SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(api_mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(
+        api_mod.subprocess, "Popen", lambda *a, **kw: pytest.fail("Popen не нужен")
+    )
+
+    res = Api(root=tmp_path).call("updates.auto")
+
+    assert res == {"ok": True, "started": True, "unit": "omavpn-autoupdate.service"}
+    assert calls and calls[0][0][:4] == ["systemctl", "--user", "start", "--no-block"]
+
+
+def test_updates_auto_falls_back_to_cli(tmp_path, monkeypatch):
+    """Юнит не стартовал — CLI запускается отдельным процессом и не ждётся."""
+    from omavpn_core import api as api_mod
+
+    binary = tmp_path / ".local" / "bin" / "omavpn-updater"
+    binary.parent.mkdir(parents=True)
+    binary.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    monkeypatch.setattr(
+        api_mod.subprocess,
+        "run",
+        lambda *a, **kw: types.SimpleNamespace(returncode=1),
+    )
+    launched = []
+
+    def fake_popen(argv, **kwargs):
+        launched.append((argv, kwargs))
+        return types.SimpleNamespace(pid=1)
+
+    monkeypatch.setattr(api_mod.subprocess, "Popen", fake_popen)
+
+    res = Api(root=tmp_path).call("updates.auto")
+
+    assert res["ok"] is True and res["started"] is True
+    assert res["unit"] is None
+    argv, kwargs = launched[0]
+    assert argv == [str(binary), "--auto-json"]
+    assert kwargs["start_new_session"] is True
+    assert "/usr/bin" in kwargs["env"]["PATH"]
+

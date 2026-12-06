@@ -1,8 +1,12 @@
-// Шапка панели: заголовок, строка состояния и шестерёнка.
+// Шапка панели: заголовок, строка состояния и кнопка обновлений.
 //
 // Подзаголовок считается из Backend.snapshot на месте: никаких таймеров,
 // ничего не опрашивается. «N мин назад» обновится со следующим снапшотом —
 // агент шлёт state по rev, так что этого достаточно.
+//
+// Настройки живут отдельной вкладкой, поэтому шестерёнки здесь нет: справа
+// кнопка «проверить и установить обновления» — она лишь запускает фоновый
+// юнит, результат появляется в подзаголовке на несколько секунд.
 import QtQuick
 import qs.Commons
 import qs.Commons as Commons
@@ -16,8 +20,6 @@ Item {
   property color accent: Commons.Color.accent
   property color urgent: Commons.Color.urgent
 
-  signal settingsRequested()
-
   readonly property string fontFamily: Style.font.family
   readonly property color dim: Qt.darker(root.foreground, 1.55)
   readonly property color hoverFill: Style.hoverFillFor(root.foreground, root.accent)
@@ -28,6 +30,17 @@ Item {
     && typeof root.snapshot.vpn === "object") ? root.snapshot.vpn : ({})
   readonly property var healthState: (root.snapshot && root.snapshot.health
     && typeof root.snapshot.health === "object") ? root.snapshot.health : ({})
+
+  readonly property var updates: (root.snapshot && root.snapshot.updates
+    && typeof root.snapshot.updates === "object") ? root.snapshot.updates : ({})
+  readonly property int outdatedCount: (root.updates.outdated
+    && typeof root.updates.outdated.length === "number")
+    ? root.updates.outdated.length : 0
+
+  //: Идёт запуск автообновления (сам процесс — в фоне, панель не ждёт).
+  property bool updating: false
+  //: Короткий итог запуска; несколько секунд заменяет подзаголовок.
+  property string updateNote: ""
 
   readonly property bool hasAgent: root.snapshot !== null
     && root.snapshot !== undefined && Number(root.snapshot.rev || 0) > 0
@@ -60,8 +73,34 @@ Item {
     return root.vpnText + " · " + root.healthText
   }
 
-  implicitHeight: Math.max(labels.implicitHeight, settingsButton.height,
+  function runAutoUpdate() {
+    if (root.updating) return
+    root.updating = true
+    root.updateNote = ""
+    Backend.invoke("updates.auto", {}, function(result, error) {
+      root.updating = false
+      if (error) {
+        root.updateNote = "не удалось запустить обновление"
+      } else if (result && result.ok === true) {
+        root.updateNote = "обновление запущено"
+      } else if (result && result.error) {
+        root.updateNote = String(result.error)
+      } else {
+        root.updateNote = "обновление не запущено"
+      }
+      noteTimer.restart()
+    })
+  }
+
+  implicitHeight: Math.max(labels.implicitHeight, updateButton.height,
                            levelIcon.implicitHeight)
+
+  // Итог запуска показываем вместо подзаголовка: высота шапки не меняется.
+  Timer {
+    id: noteTimer
+    interval: 5000
+    onTriggered: root.updateNote = ""
+  }
 
   StatusIcon {
     id: levelIcon
@@ -80,7 +119,7 @@ Item {
     id: labels
     anchors.left: levelIcon.right
     anchors.leftMargin: Style.space(10)
-    anchors.right: settingsButton.left
+    anchors.right: updateButton.left
     anchors.rightMargin: Style.space(8)
     anchors.verticalCenter: parent.verticalCenter
     spacing: Style.space(2)
@@ -98,9 +137,9 @@ Item {
 
     Text {
       width: parent.width
-      text: root.subtitle
+      text: root.updateNote !== "" ? root.updateNote : root.subtitle
       textFormat: Text.PlainText
-      color: root.dim
+      color: root.updateNote !== "" ? root.accent : root.dim
       font.family: root.fontFamily
       font.pixelSize: Style.font.caption
       elide: Text.ElideRight
@@ -108,30 +147,40 @@ Item {
   }
 
   Rectangle {
-    id: settingsButton
+    id: updateButton
     anchors.right: parent.right
     anchors.verticalCenter: parent.verticalCenter
     width: Style.space(28)
     height: width
     radius: Style.cornerRadius > 0 ? Style.space(8) : 0
-    color: settingsHover.containsMouse ? root.hoverFill : "transparent"
+    color: updateHover.containsMouse ? root.hoverFill : "transparent"
     Behavior on color { ColorAnimation { duration: Style.duration(120) } }
 
     Text {
+      id: updateIcon
       anchors.centerIn: parent
-      text: "⚙"
+      text: "↻"
       textFormat: Text.PlainText
-      color: root.foreground
+      color: (root.updating || root.outdatedCount > 0) ? root.accent : root.foreground
       font.family: root.fontFamily
       font.pixelSize: Style.font.iconLarge
+
+      RotationAnimation on rotation {
+        running: root.updating
+        from: 0
+        to: 360
+        duration: 900
+        loops: Animation.Infinite
+        onStopped: updateIcon.rotation = 0
+      }
     }
 
     MouseArea {
-      id: settingsHover
+      id: updateHover
       anchors.fill: parent
       hoverEnabled: true
       cursorShape: Qt.PointingHandCursor
-      onClicked: root.settingsRequested()
+      onClicked: root.runAutoUpdate()
     }
   }
 }

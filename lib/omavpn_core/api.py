@@ -35,6 +35,7 @@ import os
 import queue
 import shutil
 import socket
+import subprocess
 import threading
 from pathlib import Path
 from typing import Any
@@ -802,7 +803,60 @@ class Api:
                     ERROR_CODES["invalid_params"], "нужен строковый name компонента"
                 )
             return updater.update_component(name.strip(), **callbacks)
+        if method == "updates.auto":
+            return self._auto_update()
         raise RpcError(ERROR_CODES["method_not_found"], f"метод не найден: {method}")
+
+    #: Юнит, который обновляет плагин и компоненты в фоне (тот же, что у таймера).
+    AUTOUPDATE_UNIT = "omavpn-autoupdate.service"
+
+    def _auto_update(self) -> dict[str, Any]:
+        """Запустить автообновление и сразу вернуть управление.
+
+        Панель не должна ждать сеть и установку: сначала ``systemctl --user
+        start --no-block``. Юнита может не быть (например, старая установка) —
+        тогда CLI запускается отдельным процессом и тоже не ждёт завершения.
+        """
+        try:
+            done = subprocess.run(
+                ["systemctl", "--user", "start", "--no-block", self.AUTOUPDATE_UNIT],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            if done.returncode == 0:
+                return {"ok": True, "started": True, "unit": self.AUTOUPDATE_UNIT}
+        except (OSError, subprocess.SubprocessError):
+            pass
+        # Фолбэк: CLI рядом с установкой; PATH нужен, чтобы найти
+        # omarchy-restart-shell при обновлении самого плагина.
+        binary = paths.root(self.root) / ".local" / "bin" / "omavpn-updater"
+        if not binary.is_file():
+            found = shutil.which("omavpn-updater")
+            if found:
+                binary = Path(found)
+        if not binary.is_file():
+            return {"ok": False, "error": "omavpn-updater не найден"}
+        env = os.environ.copy()
+        env["PATH"] = os.pathsep.join(
+            (
+                str(paths.root(self.root) / ".local" / "bin"),
+                "/usr/local/bin",
+                "/usr/bin",
+                "/bin",
+            )
+        )
+        try:
+            subprocess.Popen(
+                [str(binary), "--auto-json"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+                env=env,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return {"ok": False, "error": f"omavpn-updater не запущен: {exc}"}
+        return {"ok": True, "started": True, "unit": None, "command": str(binary)}
 
     # --- аварийное выключение (Ф7) ----------------------------------------
     def _panic_call(self, method: str, params: dict[str, Any]) -> Any:
