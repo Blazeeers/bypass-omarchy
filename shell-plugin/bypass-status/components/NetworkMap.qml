@@ -246,61 +246,14 @@ Item {
     }
   }
 
-  // --- легенда и пояснение --------------------------------------------
+  // --- заметка по клику (статичная легенда убрана как избыточная) -------
   Column {
     id: footer
     x: 8 * root.s
-    y: lanesColumn.y + lanesColumn.height + 12 * root.s
+    y: lanesColumn.y + lanesColumn.height + (root.note !== "" ? 10 * root.s : 0)
     width: (root.baseW - 16) * root.s
     spacing: 7 * root.s
 
-    Row {
-      spacing: 12 * root.s
-      Repeater {
-        model: [ { p: "direct", t: "напрямую" }, { p: "dpi", t: "обход DPI" },
-                 { p: "vpn", t: "VPN" }, { p: "tgws", t: "tg-ws" } ]
-        delegate: Row {
-          required property var modelData
-          spacing: 5 * root.s
-          Rectangle { width: 8 * root.s; height: 8 * root.s; radius: width / 2
-                      anchors.verticalCenter: parent.verticalCenter
-                      color: root.pathColor(modelData.p, true) }
-          Text { text: modelData.t; color: root.dim; font.family: root.fontFamily
-                 font.pixelSize: root.fCaption; anchors.verticalCenter: parent.verticalCenter }
-        }
-      }
-    }
-    // Легенда — короткими пунктами, а не сплошным абзацем.
-    Column {
-      width: parent.width
-      spacing: 4 * root.s
-      Repeater {
-        model: [
-          { m: "▸", t: "категория сайтов — клик раскрывает домены" },
-          { m: "▣", t: "активный профиль (набор доменов) в своей ветке" },
-          { m: "TUN", t: root.tunIface + " — трафик VPN-ветки уходит через сервер" },
-          { m: "•", t: "прямо — обычный трафик; DPI, VPN, tg-ws — только для проблемных" }
-        ]
-        delegate: Row {
-          required property var modelData
-          width: parent.width
-          spacing: 6 * root.s
-          Text {
-            text: modelData.m
-            width: 22 * root.s
-            color: root.dim; font.family: root.fontFamily
-            font.pixelSize: root.fCaption
-          }
-          Text {
-            text: modelData.t
-            width: parent.width - 22 * root.s - 6 * root.s
-            color: root.dim; font.family: root.fontFamily
-            font.pixelSize: root.fCaption
-            wrapMode: Text.WordWrap
-          }
-        }
-      }
-    }
     Text { width: parent.width; text: root.note; color: root.dim; visible: text !== ""
            font.family: root.fontFamily; font.pixelSize: root.fCaption; wrapMode: Text.WordWrap }
   }
