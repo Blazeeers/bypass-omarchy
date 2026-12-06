@@ -105,7 +105,7 @@ def _youtube_path(state: dict, settings: dict, zapret_active: bool) -> tuple[str
     return ("dpi" if zapret_active else "direct"), "обход DPI"
 
 
-def _telegram_path(state: dict) -> tuple[str, str]:
+def _telegram_path(state: dict, tgws_working: bool | None = None) -> tuple[str, str]:
     routes = _dict(state.get("routes"))
     current = _dict(routes.get("telegram_path")) or _dict(
         _dict(state.get("direct")).get("telegram")
@@ -115,6 +115,8 @@ def _telegram_path(state: dict) -> tuple[str, str]:
             return "vpn", "Telegram идёт через SOCKS5 (Xray/VPN)"
         return "vpn", "Telegram идёт через VPN"
     if current.get("now"):
+        if tgws_working is False:
+            return "direct", "мост tg-ws не проходит проверку Telegram"
         return "direct", "Telegram идёт напрямую (tg-ws)"
     return "direct", "нет данных о пути Telegram"
 
@@ -139,7 +141,12 @@ def build_map(
     # Идёт подбор сервера VPN (job vpn.best/vpn.probe): туннель может кратко
     # перезапускаться — в графе показываем это, а не «VPN выключен».
     vpn_selecting = _bool(vpn.get("selecting"), False)
-    tgws_on = _bool(_dict(snapshot.get("tgwsproxy")).get("running"), False)
+    tgws = _dict(snapshot.get("tgwsproxy"))
+    tgws_on = _bool(tgws.get("running"), False)
+    # Проба прямого канала приходит из снапшота: сеть здесь не трогаем.
+    # None — не проверяли, тогда ведём себя как раньше (мост считается живым).
+    tgws_working = tgws.get("working") if isinstance(tgws.get("working"), bool) else None
+    tgws_reason = _text(tgws.get("reason"))
     tun_iface = _text(vpn.get("tun_iface")) or "omavpn0"
     routing_all = _text(source.get("routing_mode")).lower() == "all"
 
@@ -211,10 +218,11 @@ def build_map(
                 if vpn_on:
                     return "vpn"
                 # Туннель недоступен: свой мост (tg-ws) приоритетнее обхода DPI.
-                if tgws_on:
+                # Сломанный мост (проба не проходит) рабочим не считаем.
+                if tgws_on and tgws_working is not False:
                     return "direct"
                 return "dpi" if zapret_active else "direct"
-            if tgws_on:
+            if tgws_on and tgws_working is not False:
                 return "direct"  # локальный мост: путь «напрямую» через tg-ws
             if zapret_active:
                 return "dpi"
@@ -270,7 +278,7 @@ def build_map(
     else:
         add("discord", "Discord", "dpi", "настройка discord_via=zapret")
 
-    tg_path, tg_reason = _telegram_path(snapshot)
+    tg_path, tg_reason = _telegram_path(snapshot, tgws_working)
     add("telegram", "Telegram", tg_path, tg_reason)
 
     if _bool(refilter.get("enabled"), True):
@@ -379,6 +387,10 @@ def build_map(
         "zapret_tuning": zapret_tuning,
         "vpn_selecting": vpn_selecting,
         "tgws_on": tgws_on,
+        # Результат пробы прямого канала (из снапшота, не сеть): граф красит
+        # ветку tg-ws тревожным цветом, когда мост жив, а Telegram недоступен.
+        "tgws_working": tgws_working,
+        "tgws_reason": tgws_reason,
         "vpn_mode": _text(vpn.get("mode")) or "tun",
         "vpn_server": _text(vpn.get("node_name")) or "",
         "tun_iface": tun_iface,

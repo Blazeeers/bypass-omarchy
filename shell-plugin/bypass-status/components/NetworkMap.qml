@@ -50,6 +50,10 @@ Item {
   readonly property bool vpnOn: root.netmap ? root.netmap.vpn_on === true : false
   readonly property bool zapretOn: root.netmap ? root.netmap.zapret_active === true : false
   readonly property bool tgwsOn: root.netmap ? root.netmap.tgws_on === true : false
+  // Мост жив, а проба прямого канала до Telegram не проходит: ветка tg-ws
+  // красная и пульсирует, бегущая точка не запускается.
+  readonly property bool tgwsBroken: root.tgwsOn && root.netmap
+    && root.netmap.tgws_working === false
   readonly property string vpnMode: String((root.netmap && root.netmap.vpn_mode) || "tun")
   readonly property string vpnServer: String((root.netmap && root.netmap.vpn_server) || "")
   readonly property string tunIface: String((root.netmap && root.netmap.tun_iface) || "omavpn0")
@@ -223,9 +227,15 @@ Item {
                               : "не подключён")
            onChipTapped: root.toggleVpn() }
     Lane { idx: 3; pathName: "tgws"; title: "tg-ws"
-           chipLabel: root.tgwsOn ? "tg-ws вкл" : "tg-ws выкл"
-           tone: root.tgwsColor; on: root.tgwsOn
-           sub: root.tgwsOn ? "локальный мост" : "выключен"
+           chipLabel: root.tgwsBroken ? "tg-ws сломан"
+                      : (root.tgwsOn ? "tg-ws вкл" : "tg-ws выкл")
+           // Тревожный тон только по факту пробы; None (неизвестно) — как раньше.
+           tone: root.tgwsBroken ? root.urgent : root.tgwsColor
+           pulse: root.tgwsBroken; pulseColor: root.urgent
+           flow: !root.tgwsBroken
+           on: root.tgwsOn
+           sub: root.tgwsBroken ? "мост есть, Telegram недоступен"
+                : (root.tgwsOn ? "локальный мост" : "выключен")
            onChipTapped: root.toggleTgws() }
   }
 
@@ -301,6 +311,8 @@ Item {
     property bool chipEnabled: true
     property bool pulse: false
     property color pulseColor: root.foreground
+    // Бегущая точка вдоль дорожки: у сломанной ветки движения нет — только пульс.
+    property bool flow: true
     signal chipTapped()
     x: 0; width: root.width
     height: Math.max(root.minLaneH,
@@ -365,7 +377,9 @@ Item {
       onPaint: {
         var ctx = getContext("2d"); ctx.reset(); var s = root.s
         var cy = lane.height / 2
-        var col = root.pathColor(lane.pathName === "tgws" ? "tgws" : lane.pathName, lane.on)
+        var col = (lane.pathName === "tgws" && root.tgwsBroken)
+          ? root.urgent
+          : root.pathColor(lane.pathName === "tgws" ? "tgws" : lane.pathName, lane.on)
         function dash(x0, x1) {
           ctx.strokeStyle = col; ctx.lineWidth = 1.3 * s; ctx.setLineDash([4 * s, 4 * s])
           ctx.beginPath(); ctx.moveTo(x0 * s, cy); ctx.lineTo(x1 * s, cy); ctx.stroke()
@@ -396,7 +410,7 @@ Item {
       id: mover
       width: 10; height: 10
       y: lane.height / 2 - height / 2
-      visible: lane.on && lane.destItems.length > 0
+      visible: lane.on && lane.flow && lane.destItems.length > 0
       property real t: 0
       x: (root.srcRight + (root.destLeft - root.srcRight) * mover.t) * root.s - width / 2
       Rectangle { anchors.centerIn: parent; width: 6 * root.s; height: 6 * root.s

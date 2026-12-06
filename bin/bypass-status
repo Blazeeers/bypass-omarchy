@@ -48,6 +48,19 @@ TGWS_CHURN_WINDOW = 300                  # окно подсчёта ошибо�
 TGWS_CHURN_TAIL = 1 << 20                # читаем хвост лога (файл ротируется на 5 МБ)
 TGWS_CHURN_LIMITS = {"fd": 300, "close_wait": 40, "syn_sent": 20,
                      "errors_per_min": 20.0}
+# Проверка смысла моста: tg-ws нужен, чтобы Telegram работал БЕЗ VPN, значит
+# пробуем прямой канал (SO_BINDTODEVICE на физический WAN), а не туннель.
+# Провайдер режет DC Telegram и web.telegram.org — тогда процесс жив и порт
+# слушает, но мост бесполезен, и граф обязан это показать.
+TGWS_REACH_PORT = 443
+TGWS_REACH_TIMEOUT = 2.0                 # на один TCP-коннект, с
+TGWS_REACH_TTL = 60                     # кэш результата, с
+TGWS_REACH_CACHE = os.path.join(HOME, ".cache", "omavpn", "tgws-reach.json")
+TGWS_WEB_PROBE = "web.telegram.org"
+# DC Telegram по IP: DNS тут не нужен, зато видно обход блокировки по адресам.
+TGWS_DC_PROBES = ("149.154.167.51", "149.154.175.50", "91.108.56.130")
+# Не физический WAN: loopback, туннели, мосты и контейнерные интерфейсы.
+TGWS_WAN_EXCLUDE = ("lo", "tun", "tailscale", "docker", "veth", "br", "omavpn", "vpn")
 # Состояния TCP, которые считаем и показываем: ESTAB — рабочие соединения,
 # CLOSE-WAIT — утечка дескрипторов, SYN-SENT — ретраи на мёртвые узлы,
 # FIN-WAIT — незакрытые полузакрытые соединения.
@@ -342,6 +355,112 @@ def wan_iface() -> str:
                 continue
             return dev
     return ""
+
+
+def _carrier_up(iface: str) -> bool:
+    """Есть ли линк на интерфейсе (`/sys/class/net/<if>/carrier`)."""
+    return _read_text(os.path.join("/sys/class/net", iface, "carrier")).strip() == "1"
+
+
+def physical_wan_iface() -> str:
+    """Физический WAN (wl*/en*), а не TUN/мост/контейнер. Пусто — не нашли.
+
+    `ip -br link` печатает «имя состояние …»: берём UP с ненулевым carrier и
+    отбрасываем виртуальные (омархи, docker, veth, tailscale, omavpn). Если
+    такого нет — резерв по маршруту по умолчанию, но тоже без туннелей.
+    """
+    for line in run(["ip", "-br", "link"]).splitlines():
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        name = parts[0].split("@")[0]     # vethN@ifM: хвост не часть имени
+        if parts[1] != "UP" or name.startswith(TGWS_WAN_EXCLUDE):
+            continue
+        if _carrier_up(name):
+            return name
+    for line in run(["ip", "-o", "route", "show", "default"]).splitlines():
+        parts = line.split()
+        if "dev" not in parts:
+            continue
+        name = parts[parts.index("dev") + 1]
+        if not name.startswith(TGWS_WAN_EXCLUDE):
+            return name
+    return ""
+
+
+def _tgws_tcp_probe(host: str, iface: str, timeout: float = TGWS_REACH_TIMEOUT) -> bool:
+    """TCP-коннект к host:443, привязанный к физическому WAN.
+
+    SO_BINDTODEVICE гарантирует, что даже при поднятом VPN коннект уйдёт в
+    физический канал: проверяем именно «работает без туннеля». Ядро без права
+    на опцию — коннект без привязки (результат грубее, но не молчим).
+    """
+    try:
+        infos = socket.getaddrinfo(host, TGWS_REACH_PORT, socket.AF_INET,
+                                   socket.SOCK_STREAM)
+    except OSError:
+        return False
+    for _family, socktype, proto, _canon, addr in infos:
+        sock = socket.socket(socket.AF_INET, socktype, proto)
+        try:
+            sock.settimeout(timeout)
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE,
+                                iface.encode())
+            except OSError:
+                pass
+            if sock.connect_ex(addr) == 0:
+                return True
+        except OSError:
+            continue
+        finally:
+            sock.close()
+    return False
+
+
+def _tgws_reach_cache_write(result: dict) -> None:
+    """Записать кэш пробы; нет прав/места — не повод падать."""
+    try:
+        os.makedirs(os.path.dirname(TGWS_REACH_CACHE), exist_ok=True)
+        tmp = TGWS_REACH_CACHE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as handle:
+            json.dump(result, handle, ensure_ascii=False)
+        os.replace(tmp, TGWS_REACH_CACHE)
+    except OSError:
+        return
+
+
+def tgws_reachable(use_cache: bool = True) -> dict:
+    """Доходит ли tg-ws до Telegram по ПРЯМОМУ каналу (без VPN).
+
+    Возвращает ``{ts, reachable, iface, note}``: ``reachable=None``, если
+    физический WAN не определился — «неизвестно» лучше ложного «сломано».
+    Кэш на ``TGWS_REACH_TTL``, чтобы частый статус не ждал сеть.
+    """
+    if use_cache:
+        cached = _read_json(TGWS_REACH_CACHE)
+        if isinstance(cached, dict) and "reachable" in cached:
+            try:
+                age = time.time() - float(cached.get("ts") or 0)
+            except (TypeError, ValueError):
+                age = TGWS_REACH_TTL + 1
+            if 0 <= age <= TGWS_REACH_TTL:
+                return cached
+    iface = physical_wan_iface()
+    now = int(time.time())
+    if not iface:
+        result = {"ts": now, "reachable": None, "iface": "",
+                  "note": "физический WAN не найден"}
+    else:
+        hosts = (TGWS_WEB_PROBE,) + TGWS_DC_PROBES
+        # Параллельно: 4 коннекта по 2 с подряд — это 8 с на каждый статус.
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(hosts)) as pool:
+            oks = list(pool.map(lambda item: _tgws_tcp_probe(item, iface), hosts))
+        good = sum(1 for ok in oks if ok)
+        result = {"ts": now, "reachable": good > 0, "iface": iface,
+                  "note": f"прямой канал: {good}/{len(hosts)} TCP-коннектов"}
+    _tgws_reach_cache_write(result)
+    return result
 
 
 def net_key(iface: str) -> str:
@@ -680,14 +799,31 @@ def tgwsproxy_status() -> dict:
     log_path = os.path.join(os.path.dirname(conf), "proxy.log")
     if not os.path.exists(log_path):
         log_path = ""
+    listening = port_open(port)
+    reach = tgws_reachable()
+    reachable = reach.get("reachable")
+    # «Слушает» ≠ «работает»: если прямой канал до Telegram закрыт, мост
+    # бесполезен. Неизвестность (WAN не нашли) не красим по догадке.
+    if not pids or not listening:
+        working, reason = False, "мост не слушает"
+    elif reachable is True:
+        working, reason = True, "ok"
+    elif reachable is False:
+        working = False
+        reason = "Telegram недоступен напрямую (режет провайдер)"
+    else:
+        working, reason = None, "неизвестно: физический WAN не найден"
     return {
         "running": bool(pids),
         "pid": pids[0] if pids else 0,
         "port": port,
-        "listening": port_open(port),
+        "listening": listening,
         "cfproxy": cfproxy,
         "h2": h2,
         "pool_size": pool_size,
+        "reachable": reachable,
+        "working": working,
+        "reason": reason,
         "churn": _tgws_churn(pids, log_path),
     }
 
@@ -1149,6 +1285,7 @@ def health_items(app: str, cli: str) -> tuple[list, dict]:
     # не должна красить health/FSM. Статус моста нужен раньше пробы.
     tg = tgwsproxy_status()
     tgws_on = bool(tg.get("listening"))
+    tgws_working = tg.get("working")
     running = bool(v.get("running"))
     mode = str(v.get("mode") or "")
     use_proxy = running and mode == "proxy"
@@ -1162,7 +1299,13 @@ def health_items(app: str, cli: str) -> tuple[list, dict]:
     data["telegram"] = {"code": tg_code, "proxy": bool(proxy), "mode": mode,
                         "tgws": tgws_on}
     via = " · через HTTP-прокси VPN" if use_proxy else (" · через туннель" if running else "")
-    if tgws_on:
+    if tgws_on and tgws_working is False:
+        # Мост слушает, но прямой канал до Telegram закрыт. health НЕ красим в
+        # bad: guard начал бы «лечить» неизлечимое (режет провайдер) — цикл
+        # рестартов. Проблему показывает граф (tgws_working) и подпись ниже.
+        tg_state = "ok"
+        tg_detail = "мост слушает, но " + str(tg.get("reason") or "Telegram недоступен")
+    elif tgws_on:
         tg_state = "ok"
         tg_detail = "работает через tg-ws (порт " + str(tg.get("port")) + ")"
     elif _responsive(tg_code):
@@ -1183,13 +1326,15 @@ def health_items(app: str, cli: str) -> tuple[list, dict]:
     churn = tg.get("churn") or {}
     detail = ("порт " + str(tg.get("port")) + " слушает") if tg.get("listening") \
         else "не слушает"
+    if tg.get("listening") and tgws_working is False:
+        detail += "; " + str(tg.get("reason") or "Telegram недоступен напрямую")
     # Деградацию (утечка сокетов, шторм ошибок) показываем в подписи, но
     # состояние строки не трогаем: Telegram через H2-fallback работает, и
     # «bad» заставил бы guard лечить то, что пользователю пока не мешает.
     if churn.get("verdict") == "degraded":
         detail += "; " + ", ".join(str(r) for r in (churn.get("reason") or []))
     items.append({"id": "tgwsproxy", "name": "tg-ws-proxy",
-                  "state": "ok" if tg.get("listening") else "bad",
+                  "state": "bad" if not tg.get("listening") else "ok",
                   "detail": detail})
     return items, data
 

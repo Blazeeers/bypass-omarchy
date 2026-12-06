@@ -127,6 +127,11 @@ def _str(value: Any) -> str:
     return "" if value is None else str(value)
 
 
+def _tri(value: Any) -> bool | None:
+    """Третий вариант: True/False как есть, всё остальное — «неизвестно» (None)."""
+    return value if isinstance(value, bool) else None
+
+
 def health_level(verdict: Any) -> str:
     """Вердикт health → уровень иконки. Неизвестное — ``unknown``."""
     return {
@@ -230,6 +235,10 @@ def _tgws_section(raw: dict) -> dict:
             "running": False,
             "port": 0,
             "listening": False,
+            # Проба прямого канала: None — не проверяли/неизвестно.
+            "reachable": None,
+            "working": None,
+            "reason": "",
             "churn": {"fd": 0, "close_wait": 0},
         }
     running = bool(raw.get("running", False))
@@ -244,6 +253,10 @@ def _tgws_section(raw: dict) -> dict:
         "cfproxy": bool(raw.get("cfproxy", False)),
         "h2": bool(raw.get("h2", False)),
         "pool_size": _int(raw.get("pool_size", 0)),
+        # «Мост слушает» и «Telegram через него доступен» — разные факты.
+        "reachable": _tri(raw.get("reachable")),
+        "working": _tri(raw.get("working")),
+        "reason": _str(raw.get("reason", "")),
         "churn": {
             "fd": _int(churn.get("fd", 0)),
             "close_wait": _int(churn.get("close_wait", 0)),
