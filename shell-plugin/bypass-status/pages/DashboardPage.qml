@@ -14,6 +14,11 @@ Item {
   property var snapshot: ({})
   // Демо: правдоподобные профили/серверы вместо запросов к агенту.
   property var vpnPreview: null
+  // Демо-данные Ф7b: конфиг Telegram и готовый отчёт panic.
+  property var telegramPreview: null
+  property var panicPreview: null
+  // Демо: отчёт updates.update_all (клики карточки ничего не зовут).
+  property var updatesPreviewResult: null
   // Демо-режим: DiagnoseCard не зовёт fix_action у агента.
   property bool preview: false
 
@@ -191,6 +196,18 @@ Item {
       }
     }
 
+    // --- Telegram --------------------------------------------------------
+    // Готовый конфиг: SOCKS5 Xray или мост tg-ws, с копированием адреса.
+    TelegramCard {
+      width: parent.width
+      visible: root.hasAgent || root.preview
+      previewModel: root.telegramPreview
+      foreground: root.fg
+      accent: root.accent
+      muted: Commons.Color.muted
+      warning: Commons.Color.warning
+    }
+
     // --- Журнал ----------------------------------------------------------
     Card {
       width: parent.width
@@ -223,11 +240,28 @@ Item {
       UpdatesCard {
         width: parent.width
         updates: root.updates
+        preview: root.preview
+        previewResult: root.updatesPreviewResult
         foreground: root.fg
         accent: root.accent
         warning: Commons.Color.warning
+        urgent: root.urgent
+        muted: Commons.Color.muted
         onUpdateAll: root.updateAll()
       }
+    }
+
+    // --- Аварийное выключение -------------------------------------------
+    // Внизу, отдельной карточкой: кнопка с подтверждением и отчёт по шагам.
+    PanicButton {
+      width: parent.width
+      visible: root.hasAgent || root.preview
+      previewModel: root.panicPreview
+      foreground: root.fg
+      accent: root.accent
+      urgent: root.urgent
+      warning: Commons.Color.warning
+      muted: Commons.Color.muted
     }
   }
 }

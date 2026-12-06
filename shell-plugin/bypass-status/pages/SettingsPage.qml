@@ -52,7 +52,13 @@ Item {
   property bool transferBusy: false
   property var transferReport: null
 
-  readonly property int sectionCount: 7
+  // Удаление (Ф7b): только план, никаких удалений.
+  property bool uninstallWithSettings: false
+  property bool uninstallBusy: false
+  property var uninstallPlan: null
+  property string uninstallError: ""
+
+  readonly property int sectionCount: 8
 
   readonly property string fontFamily: Style.font.family
   readonly property color fg: Commons.Color.foreground
@@ -111,6 +117,11 @@ Item {
     var map = {}
     for (const key in settings) map[key] = settings[key]
     root.values = map
+    // Демо сразу показывает план удаления: так проверяется вёрстка списка,
+    // а кнопка остаётся рабочей. В живом режиме план появляется только по ней.
+    if (source.uninstall && typeof source.uninstall === "object") {
+      root.uninstallPlan = source.uninstall
+    }
     console.log("SettingsPage preview: presets=" + root.presetList.length
       + " active=" + String(root.activePreset.id || "")
       + " sections=" + root.sectionCount)
@@ -439,6 +450,46 @@ Item {
     root.transferReport = null
     root.notice = ""
     root.setTransferText("")
+  }
+
+  // --- удаление (только план) ------------------------------------------
+  function setUninstallWithSettings(value) {
+    root.uninstallWithSettings = value === true
+    if (root.uninstallPlan !== null) root.showUninstallPlan()
+  }
+
+  function showUninstallPlan() {
+    if (root.uninstallBusy) return
+    root.uninstallError = ""
+    root.notice = ""
+    if (root.preview) {
+      var plan = root.model.uninstall
+      if (!plan || typeof plan !== "object") {
+        root.uninstallError = "демо: план удаления не передан"
+        return
+      }
+      root.uninstallPlan = plan
+      root.notice = "демо: план удаления — " + (Array.isArray(plan.files) ? plan.files.length : 0)
+        + " путей, ничего не удалено"
+      return
+    }
+    root.uninstallBusy = true
+    Backend.invoke("app.uninstall_plan", { with_settings: root.uninstallWithSettings },
+      function(result, error) {
+        root.uninstallBusy = false
+        if (error) {
+          root.uninstallError = error
+          return
+        }
+        if (!result || typeof result !== "object" || result.ok === false) {
+          root.uninstallError = "план не получен" + (result && result.error
+            ? ": " + String(result.error) : "")
+          return
+        }
+        root.uninstallPlan = result
+        root.notice = "план удаления: " + (Array.isArray(result.files)
+          ? result.files.length : 0) + " путей, ничего не удалено"
+      })
   }
 
   // --- мастер -----------------------------------------------------------
@@ -888,6 +939,114 @@ Item {
       ActionButton {
         label: "Пройти заново"
         onActivated: root.requestWizard()
+      }
+    }
+
+    // --- удаление (Ф7b, G6) --------------------------------------------
+    // Только план: панель показывает, что будет затронуто, и ничего не стирает.
+    Card {
+      width: parent.width
+      title: "Удаление"
+      icon: "⌫"
+      foreground: root.fg
+      accent: root.accent
+      urgent: root.urgent
+
+      Text {
+        width: parent.width
+        text: "Показывает, какие файлы и каталоги затронет удаление. Сама панель "
+          + "ничего не удаляет: исполнение — отдельный шаг с правами."
+        textFormat: Text.PlainText
+        color: root.dim
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+        wrapMode: Text.WordWrap
+      }
+
+      SettingRow {
+        width: parent.width
+        title: "Включая настройки"
+        subtitle: "Добавит в план ~/.config/omavpn, состояние и кэш"
+        toggle: true
+        checked: root.uninstallWithSettings
+        foreground: root.fg
+        accent: root.accent
+        muted: root.muted
+        onChanged: function(value) { root.setUninstallWithSettings(value === true) }
+      }
+
+      Row {
+        spacing: Style.space(8)
+
+        ActionButton {
+          label: root.uninstallBusy ? "получаю…" : "Показать план удаления"
+          enabled: !root.uninstallBusy
+          onActivated: root.showUninstallPlan()
+        }
+      }
+
+      Text {
+        width: parent.width
+        visible: root.uninstallError !== ""
+        text: root.uninstallError
+        textFormat: Text.PlainText
+        color: root.urgent
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+        wrapMode: Text.WordWrap
+      }
+
+      Text {
+        width: parent.width
+        visible: root.uninstallPlan !== null
+        text: {
+          if (root.uninstallPlan === null) return ""
+          var count = Array.isArray(root.uninstallPlan.files)
+            ? root.uninstallPlan.files.length : 0
+          var tail = root.uninstallPlan.remove_settings === true
+            ? "настройки и данные попадут в план" : "настройки сохранятся"
+          return "будет затронуто путей: " + count + " · " + tail
+        }
+        textFormat: Text.PlainText
+        color: root.fg
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.bodySmall
+        wrapMode: Text.WordWrap
+      }
+
+      Column {
+        width: parent.width
+        spacing: Style.space(1)
+        visible: root.uninstallPlan !== null
+
+        Repeater {
+          model: (root.uninstallPlan !== null && Array.isArray(root.uninstallPlan.files))
+            ? root.uninstallPlan.files : []
+
+          delegate: Text {
+            id: planRow
+            required property var modelData
+            required property int index
+            width: parent.width
+            text: String(planRow.modelData)
+            textFormat: Text.PlainText
+            color: root.muted
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.caption
+            elide: Text.ElideMiddle
+          }
+        }
+      }
+
+      Text {
+        width: parent.width
+        visible: root.uninstallPlan !== null
+        text: "Это план, а не удаление: файлы на месте."
+        textFormat: Text.PlainText
+        color: root.muted
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+        wrapMode: Text.WordWrap
       }
     }
 

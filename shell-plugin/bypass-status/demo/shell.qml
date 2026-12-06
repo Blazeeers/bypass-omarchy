@@ -83,7 +83,15 @@ ShellRoot {
       paths: {}
     },
     traffic: root.mkTraffic(),
-    updates: { checked: 1764990000, outdated: [] },
+    updates: {
+      checked: 1764990000, outdated: ["zapret"], error: "", cached: true,
+      components: {
+        zapret: { installed: "1.2", latest: "1.3", outdated: true },
+        tgws: { installed: "1.0", latest: "1.0", outdated: false },
+        "xray-core": { installed: "25.9.11", latest: "25.9.11", outdated: false }
+      },
+      program: { label: "omavpn", installed: "4.0.0", latest: "4.0.0", outdated: false }
+    },
     activity: [
       { ts: 1764999700, kind: "heal", text: "поднят tg-ws-proxy" },
       { ts: 1764999000, kind: "audit", text: "маршрут youtube.com → proxy" }
@@ -204,6 +212,19 @@ ShellRoot {
       { id: "gh", name: "GitHub", kind: "https", target: "https://api.github.com",
         expect_status: 200, important: false, route: "proxy", order: 2 }
     ],
+    uninstall: {
+      ok: true, remove_settings: false,
+      settings_dir: "/home/user/.config/omavpn",
+      files: [
+        "/home/user/.local/bin/omavpn",
+        "/home/user/.local/bin/omavpn-guard",
+        "/home/user/.local/bin/bypass-status",
+        "/home/user/.local/bin/omavpn-updater",
+        "/home/user/.config/omarchy/plugins/io.github.blazeeers.omavpn",
+        "/home/user/.config/systemd/user/omavpn-guard.service",
+        "/home/user/.config/systemd/user/omavpn-updates.timer"
+      ]
+    },
     wizard: {
       ok: true, step: "strategy", index: 5, total: 8,
       steps: ["transfer", "components", "vpn", "telegram",
@@ -230,11 +251,47 @@ ShellRoot {
     ]
   })
 
+  // Telegram (Ф7b): SOCKS5 Xray, адрес и инструкция. Секрет не выводится.
+  readonly property var telegramPreview: ({
+    ok: true, mode: "xray",
+    socks_host: "127.0.0.1", socks_port: 10818,
+    tg_host: "127.0.0.1", tg_port: 1443,
+    tg_url: "tg://proxy?server=127.0.0.1&port=1443&secret=dd1f…",
+    secret_configured: true, tgws_running: false,
+    instructions: [
+      "Откройте Telegram Desktop → Настройки → Продвинутые → Тип подключения.",
+      "Выберите SOCKS5, сервер 127.0.0.1, порт 10818; логин и пароль не нужны.",
+      "SOCKS5 появится, когда VPN поднят: прокси слушает только при запущенном Xray.",
+      "Если фото и видео не грузятся, очистите поле DC→IP в настройках прокси."
+    ]
+  })
+
+  // Аварийное выключение (Ф7b): честный отчёт, zapret без прав — skipped.
+  readonly property var panicPreview: ({
+    ok: true,
+    steps: [
+      { name: "vpn", result: "done", reason: "sing-box остановлен, TUN снят" },
+      { name: "tgws", result: "done", reason: "tg-ws-proxy.service остановлена" },
+      { name: "zapret", result: "skipped",
+        reason: "системная служба zapret требует прав: остановите её через polkit" },
+      { name: "settings", result: "done", reason: "autoconnect выключен" },
+      { name: "internet", result: "done", reason: "прямой интернет есть" }
+    ]
+  })
+
+  // Отчёт updates.update_all для демо: клики показывают этот образец.
+  readonly property var updatesPreviewResult: ({
+    ok: true, updated: ["zapret"], failed: [], rolled_back: [], errors: {}
+  })
+
   readonly property var pages: [root.dashboardPage, root.profilesPage, root.historyPage, root.settingsPage]
   readonly property Component dashboardPage: Component {
     DashboardPage {
       snapshot: root.shown
       vpnPreview: root.vpnPreviewModel
+      telegramPreview: root.telegramPreview
+      panicPreview: root.panicPreview
+      updatesPreviewResult: root.updatesPreviewResult
       preview: !root.agentLive
     }
   }
@@ -375,6 +432,15 @@ ShellRoot {
           presetChanged: root.settingsPreview.active.changed === true,
           wizardStep: wizardDemo.step,
           wizardProgress: (wizardDemo.stepIndex + 1) + "/" + wizardDemo.total,
+          telegramMode: root.telegramPreview.mode,
+          telegramSocks: root.telegramPreview.socks_host + ":"
+            + root.telegramPreview.socks_port,
+          panicSteps: root.panicPreview.steps.length,
+          panicSkipped: root.panicPreview.steps.filter(function(step) {
+            return step.result === "skipped"
+          }).length,
+          uninstallFiles: root.settingsPreview.uninstall.files.length,
+          updateRows: Object.keys(root.sample.updates.components).length + 1,
           connected: Backend.connected
         }))
       }
