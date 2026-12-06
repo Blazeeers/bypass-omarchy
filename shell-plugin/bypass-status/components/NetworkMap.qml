@@ -24,6 +24,8 @@ Item {
 
   property var netmap: ({})
   property var traffic: ({})
+  // Явный список активных профилей (демо/превью). null — брать из netmap.
+  property var profilesOverride: null
   property bool preview: false
   property color foreground: Commons.Color.foreground
   property color accent: Commons.Color.accent
@@ -91,7 +93,11 @@ Item {
     return "SOCKS-прокси → " + srv
   }
 
-  readonly property var profilesList: (root.netmap && root.netmap.profiles) ? root.netmap.profiles : []
+  readonly property var profilesList: {
+    if (root.profilesOverride !== null && root.profilesOverride !== undefined)
+      return root.profilesOverride
+    return (root.netmap && root.netmap.profiles) ? root.netmap.profiles : []
+  }
 
   function pathColor(p, active) {
     if (!active) return root.dim

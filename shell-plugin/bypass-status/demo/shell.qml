@@ -82,12 +82,6 @@ ShellRoot {
         { id: "blocked", label: "Заблокированные", path: "vpn", reason: "Re:filter", count: 1284 },
         { id: "route:max.ru", label: "max.ru", path: "direct", reason: "российский сервис" }
       ],
-      profiles: [
-        { id: "twitch", name: "Twitch-стрим", kind: "site", path: "vpn",
-          domains: ["twitch.tv", "ttvnw.net", "jtvnw.net"], count: 3 },
-        { id: "obs-custom", name: "Мой OBS", kind: "site", path: "direct",
-          domains: ["rtmp.example.ru"], count: 1 }
-      ],
       paths: {}
     },
     traffic: root.mkTraffic(),
@@ -140,9 +134,27 @@ ShellRoot {
     best: { profile_index: 0, node_index: 2, name: "proxy-11", delay: 92 }
   })
 
-  // Профили (Ф3b): демо-набор из шаблонов profiles.py — 4 профиля, один из
-  // них process_only (OBS), у Twitch длинный список доменов, чтобы карточка
-  // показала «+N ещё» и раскрывался по клику.
+  // Профили (Ф3b): демо-набор; и граф, и страница «Профили» читают ОДИН
+  // список, поэтому включение профиля сразу видно в графе. Есть и кастомный
+  // профиль «Мой сервер» со своими доменами.
+  property var demoProfiles: [
+    { id: "twitch", name: "Twitch-стрим", kind: "stream", path: "proxy",
+      domains: ["twitch.tv", "ttvnw.net", "jtvnw.net", "twitchcdn.net",
+                "ext-twitch.tv", "twitchsvc.net", "twitchvideo.com"],
+      process_only: false, builtin: true, enabled: true },
+    { id: "steam-downloads", name: "Steam-загрузки", kind: "launcher", path: "direct",
+      domains: ["steamcontent.com", "steampowered.com", "steamstatic.com",
+                "steamcdn-a.akamaihd.net"],
+      process_only: false, builtin: true, enabled: false },
+    { id: "roblox", name: "Roblox", kind: "game", path: "proxy",
+      domains: ["roblox.com", "rbxcdn.com", "robloxlabs.com"],
+      process_only: false, builtin: true, enabled: false },
+    { id: "obs", name: "OBS", kind: "video", path: "direct", domains: [],
+      process_only: true, builtin: true, enabled: false },
+    { id: "my-site", name: "Мой сервер", kind: "custom", path: "direct",
+      domains: ["rtmp.example.ru", "vault.example.ru"],
+      process_only: false, builtin: false, enabled: true }
+  ]
   readonly property var profilesPreview: ({
     templates: [
       { id: "cs2", name: "CS2", kind: "game", path: "direct", domains: [], process_only: true },
@@ -160,22 +172,32 @@ ShellRoot {
       { id: "discord-voice", name: "Голос Discord", kind: "voice", path: "direct",
         domains: [], process_only: true }
     ],
-    profiles: [
-      { id: "twitch", name: "Twitch-стрим", kind: "stream", path: "proxy",
-        domains: ["twitch.tv", "ttvnw.net", "jtvnw.net", "twitchcdn.net",
-                  "ext-twitch.tv", "twitchsvc.net", "twitchvideo.com"],
-        process_only: false, builtin: true, enabled: true },
-      { id: "steam-downloads", name: "Steam-загрузки", kind: "launcher", path: "direct",
-        domains: ["steamcontent.com", "steampowered.com", "steamstatic.com",
-                  "steamcdn-a.akamaihd.net"],
-        process_only: false, builtin: true, enabled: false },
-      { id: "roblox", name: "Roblox", kind: "game", path: "proxy",
-        domains: ["roblox.com", "rbxcdn.com", "robloxlabs.com"],
-        process_only: false, builtin: true, enabled: false },
-      { id: "obs", name: "OBS", kind: "video", path: "direct", domains: [],
-        process_only: true, builtin: true, enabled: false }
-    ]
+    profiles: root.demoProfiles
   })
+
+  // Активные профили для графа: включённые и с доменами (proxy → vpn).
+  readonly property var netmapProfiles: {
+    var out = []
+    for (var i = 0; i < root.demoProfiles.length; i++) {
+      var p = root.demoProfiles[i]
+      if (p.enabled !== true || !p.domains || p.domains.length === 0) continue
+      out.push({ id: p.id, name: p.name, kind: p.kind,
+                 path: String(p.path) === "proxy" ? "vpn" : "direct",
+                 domains: p.domains, count: p.domains.length })
+    }
+    return out
+  }
+  function onDemoProfileToggled(id, enabled) {
+    var next = []
+    for (var i = 0; i < root.demoProfiles.length; i++) {
+      var p = root.demoProfiles[i]
+      var copy = ({})
+      for (var k in p) copy[k] = p[k]
+      if (String(p.id) === String(id)) copy.enabled = enabled
+      next.push(copy)
+    }
+    root.demoProfiles = next
+  }
 
   readonly property int previewProcessOnly: {
     var count = 0
@@ -312,6 +334,7 @@ ShellRoot {
       panicPreview: root.panicPreview
       presetsPreview: ({ presets: root.settingsPreview.presets,
                         active: root.settingsPreview.active })
+      profilesOverride: root.netmapProfiles
       preview: !root.agentLive
     }
   }
@@ -319,7 +342,10 @@ ShellRoot {
     TrafficPage { snapshot: root.shown }
   }
   readonly property Component profilesPage: Component {
-    ProfilesPage { previewModel: root.profilesPreview }
+    ProfilesPage {
+      previewModel: root.profilesPreview
+      onProfileToggled: root.onDemoProfileToggled(id, enabled)
+    }
   }
   readonly property Component historyPage: Component {
     HistoryPage { previewModel: root.historyPreview }

@@ -26,6 +26,8 @@ Item {
   property var panicPreview: null
   // Демо: сценарии { presets, active } вместо preset.state.
   property var presetsPreview: null
+  // Демо: явный список активных профилей для графа (в проде — из netmap).
+  property var profilesOverride: null
   // Демо-режим: карточки не зовут действия у агента.
   property bool preview: false
 
@@ -181,6 +183,7 @@ Item {
       visible: root.hasAgent || root.preview
       netmap: root.netmap
       traffic: root.traffic
+      profilesOverride: root.profilesOverride
       preview: root.preview
       foreground: root.fg
       accent: root.accent

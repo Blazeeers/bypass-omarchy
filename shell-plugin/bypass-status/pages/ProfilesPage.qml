@@ -28,6 +28,9 @@ Item {
   // { templates: [...], profiles: [...] } — демо вместо агента.
   property var previewModel: null
 
+  // Включение/выключение профиля (в т.ч. в демо) — чтобы граф мог обновиться.
+  signal profileToggled(string id, bool enabled)
+
   property var templates: []
   property var profiles: []
   property bool loading: false
@@ -314,6 +317,7 @@ Item {
       root.notice = enabled
         ? "«" + root.nameOf(id) + "» включён — домены уведены на его маршрут"
         : "«" + root.nameOf(id) + "» выключен — маршруты профиля сняты"
+      root.profileToggled(String(id), enabled)
       return
     }
     root.actionId = String(id)
@@ -338,6 +342,7 @@ Item {
         root.notice = enabled
           ? "«" + root.nameOf(id) + "» включён"
           : "«" + root.nameOf(id) + "» выключен"
+        root.profileToggled(String(id), enabled)
         root.loadProfiles()
       })
   }
