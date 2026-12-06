@@ -146,12 +146,15 @@ def _run_guard(name: str, callback: Callable[[], Any] | None) -> dict[str, str]:
 
 def _disable_autoconnect(root: str | os.PathLike[str] | None) -> dict[str, str]:
     """Снять флаг автозапуска, чтобы после аварии VPN не поднялся сам."""
-    settings = config.load_settings(root).data
-    if not settings.get("autoconnect"):
-        return _step("settings", "done", "autoconnect уже выключен")
-    settings["autoconnect"] = False
     try:
-        config.save_settings(settings, root)
+        # Чтение и запись — под одним межпроцессным локом: иначе CLI или
+        # панель могли записать свой снимок между ними и вернуть true.
+        with config.settings_lock(root):
+            settings = config.load_settings(root).data
+            if not settings.get("autoconnect"):
+                return _step("settings", "done", "autoconnect уже выключен")
+            settings["autoconnect"] = False
+            config.save_settings(settings, root)
     except (config.SettingsError, OSError) as exc:
         return _step("settings", "failed", f"настройки не записаны: {exc}")
     return _step("settings", "done", "autoconnect выключен")

@@ -119,7 +119,9 @@ def _decode(payload: Any) -> tuple[dict[str, Any] | None, int, str]:
             return None, len(raw), "payload_too_large"
         try:
             data = json.loads(raw.decode("utf-8"))
-        except (ValueError, UnicodeDecodeError):
+        except (ValueError, UnicodeDecodeError, RecursionError):
+            # Глубоко вложенный JSON валит парсер по лимиту рекурсии; это
+            # такой же негодный вход, как синтаксическая ошибка.
             return None, len(raw), "invalid_json"
         return (data if isinstance(data, dict) else None), len(raw), (
             "" if isinstance(data, dict) else "invalid_payload"
@@ -130,7 +132,7 @@ def _decode(payload: Any) -> tuple[dict[str, Any] | None, int, str]:
             return None, len(raw), "payload_too_large"
         try:
             data = json.loads(payload)
-        except ValueError:
+        except (ValueError, RecursionError):
             return None, len(raw), "invalid_json"
         return (data if isinstance(data, dict) else None), len(raw), (
             "" if isinstance(data, dict) else "invalid_payload"
@@ -140,7 +142,7 @@ def _decode(payload: Any) -> tuple[dict[str, Any] | None, int, str]:
             size = len(
                 json.dumps(payload, ensure_ascii=False).encode("utf-8")
             )
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, RecursionError):
             return None, 0, "invalid_payload"
         if size > MAX_BYTES:
             return None, size, "payload_too_large"

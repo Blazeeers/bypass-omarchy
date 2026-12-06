@@ -31,14 +31,26 @@ QtObject {
     var sandbox = root._env("OMAVPN_ROOT")
     if (sandbox !== "") return sandbox + "/.run/omavpn/agent.sock"
     var runtime = root._env("XDG_RUNTIME_DIR")
-    return (runtime !== "" ? runtime : "/run/user/0") + "/omavpn/agent.sock"
+    if (runtime !== "") return runtime + "/omavpn/agent.sock"
+    // paths.runtime_dir() без XDG_RUNTIME_DIR кладёт сокет в state/run,
+    // а не в /run/user/0: подставлять чужой uid нельзя.
+    var state = root._env("XDG_STATE_HOME")
+    if (state !== "") return state + "/omavpn/run/agent.sock"
+    var home = root._env("HOME")
+    if (home !== "") return home + "/.local/state/omavpn/run/agent.sock"
+    return "/run/user/0/omavpn/agent.sock"
   }
 
-  // OMAVPN_CTL — override для установки; иначе клиент лежит в репозитории
-  // рядом с плагином (bin/omavpnctl). ~/.local/bin не хардкодим.
+  // OMAVPN_CTL — явный override. Дальше — установленный клиент
+  // (~/.local/bin/omavpnctl: установщик кладёт его туда), а без HOME —
+  // клиент из репозитория рядом с плагином (demo/spike). Прежний порядок
+  // давал ~/.config/omarchy/bin/omavpnctl, которого в установке нет, и
+  // fallback молча не запускался.
   property string ctlPath: {
     var explicit = root._env("OMAVPN_CTL")
     if (explicit !== "") return explicit
+    var home = root._env("HOME")
+    if (home !== "") return home + "/.local/bin/omavpnctl"
     var local = Qt.resolvedUrl("../../../bin/omavpnctl").toString()
     return local.indexOf("file://") === 0 ? decodeURIComponent(local.slice(7)) : local
   }
@@ -60,9 +72,42 @@ QtObject {
 
   // --- настройки --------------------------------------------------------
   readonly property int queueLimit: 60
+  // Базовый дедлайн для быстрых чтений. Долгие методы получают свой по
+  // _timeoutFor(): 10 с не хватало на законные vpn.on/checks.run/updates.*,
+  // панель показывала «агент не ответил» и разрешала повторный клик.
   readonly property int requestTimeoutMs: 10000
   readonly property int reconnectMs: 1500
   readonly property int fallbackCooldownMs: 5000
+
+  // Дедлайны согласованы с таймаутами lib/omavpn_core (vpn.ACTION_TIMEOUT
+  // 120 с, checks до 10×30 с, updater install до 900 с) плюс запас.
+  function _timeoutFor(method) {
+    var name = String(method || "")
+    if (name === "updates.update_all" || name === "updates.update_component")
+      return 960000
+    if (name === "updates.check" || name === "updates.auto")
+      return 120000
+    if (name === "checks.run" || name === "wizard.test"
+        || name === "route.audit_apply" || name === "refilter.update")
+      return 320000
+    if (name === "wizard.quick_setup")
+      return 420000
+    if (name === "profile.apply" || name === "profile.remove"
+        || name === "preset.apply" || name === "route.set"
+        || name === "route.unset" || name === "telegram.mode"
+        || name === "refilter.on" || name === "refilter.off"
+        || name === "zapret.rescan"
+        || name === "vpn.on" || name === "vpn.off" || name === "vpn.restart"
+        || name === "vpn.select")
+      return 130000
+    if (name === "zapret.start" || name === "zapret.stop"
+        || name === "zapret.restart" || name === "tgws.start"
+        || name === "tgws.restart")
+      return 40000
+    if (name === "transfer.import" || name === "history.get")
+      return 30000
+    return root.requestTimeoutMs
+  }
 
   // --- служебное --------------------------------------------------------
   property bool _rpcUp: false
@@ -141,7 +186,7 @@ QtObject {
       id: id,
       method: method,
       callback: callback || null,
-      deadline: Date.now() + root.requestTimeoutMs
+      deadline: Date.now() + root._timeoutFor(method)
     }
     var map = {}
     for (const key in root.pending) map[key] = root.pending[key]

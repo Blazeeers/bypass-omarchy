@@ -15,7 +15,7 @@ import os
 from typing import Any
 
 from . import paths
-from .store import JsonLoad, load_json, save_json
+from .store import JsonLoad, file_lock, load_json, save_json
 
 __all__ = [
     "DEFAULT_SETTINGS",
@@ -24,6 +24,7 @@ __all__ = [
     "normalize_settings",
     "load_settings",
     "save_settings",
+    "settings_lock",
     "validate_settings",
 ]
 
@@ -276,6 +277,21 @@ def validate_settings(settings: dict[str, Any]) -> dict[str, Any]:
     normalized = normalize_settings(settings)
     normalized["schema"] = SETTINGS_SCHEMA
     return normalized
+
+
+def settings_lock(root: str | os.PathLike[str] | None = None):
+    """Межпроцессный lock на ``settings.json`` для чтения-изменения-записи.
+
+    Агент и отдельный ``bin/omavpn`` пишут один файл. Блокировка ``save_json``
+    сама по себе не спасает от потерянной правки: процесс A читает, процесс B
+    читает, B пишет, A пишет поверх. Поэтому обёртка берётся вокруг всей
+    последовательности, а не только записи.
+
+    Использовать только для коротких операций без запуска внешних процессов:
+    долгий lock (например, вокруг ``omavpn route set``) может пересечься с
+    ``ctrl.lock`` и дать взаимную блокировку.
+    """
+    return file_lock(paths.settings_path(root))
 
 
 def load_settings(

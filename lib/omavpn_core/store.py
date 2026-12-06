@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
@@ -17,11 +18,17 @@ import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
+
+try:  # POSIX; без fcntl блокировка вырождается в no-op (см. file_lock)
+    import fcntl
+except ImportError:  # pragma: no cover - Windows/нестандартная сборка
+    fcntl = None
 
 __all__ = [
     "JsonLoad",
     "atomic_write",
+    "file_lock",
     "load_json",
     "save_json",
     "backup_file",
@@ -146,6 +153,41 @@ def atomic_write(
                 time.sleep(_RETRY_DELAY * (attempt + 1))
     assert last_error is not None
     raise last_error
+
+
+@contextlib.contextmanager
+def file_lock(path: str | os.PathLike[str]) -> Iterator[None]:
+    """Эксклюзивный межпроцессный lock рядом с файлом.
+
+    Блокировка живёт на отдельном ``<имя>.lock``, а не на самом JSON: рабочий
+    файл пересоздаётся через ``os.replace``, и flock на старом inode перестал
+    бы защищать новый. Замок нужен вокруг *чтения-изменения-записи*, а не
+    только вокруг ``save_json``: иначе два процесса читают одну версию и
+    второй молча затирает правку первого.
+
+    Без ``fcntl`` (Windows) вырождается в no-op: вызывающий код продолжает
+    работать, но межпроцессной гарантии нет. Каталог лока создаётся 0700.
+    """
+    if fcntl is None:  # pragma: no cover - Windows
+        yield
+        return
+    target = Path(path)
+    lock_path = target.with_name(f"{target.name}.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        os.chmod(lock_path.parent, 0o700)
+    except OSError:
+        pass
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(fd)
 
 
 def load_json(

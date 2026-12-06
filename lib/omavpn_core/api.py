@@ -182,6 +182,12 @@ class Api:
         self.verify = verify
         self.panic_actions = panic_actions
         self.probe = probe
+        #: Каждый клиент RPC — свой поток; load-modify-save settings.json без
+        #: общей блокировки теряет одну из двух одновременных правок. Замок
+        #: только внутри процесса агента: отдельный `bin/omavpn` пишет
+        #: settings.json сам (save_json) и этой блокировкой не покрыт —
+        #: одновременную правку из CLI и панели не гарантирует.
+        self._settings_lock = threading.RLock()
 
     # --- данные -----------------------------------------------------------
     def snapshot(self) -> dict[str, Any]:
@@ -454,16 +460,19 @@ class Api:
         if not isinstance(preset_id, str) or not preset_id.strip():
             preset_id = "just"
         try:
-            settings = config.load_settings(self.root).data
-            applied = presets.apply(settings, preset_id.strip())
-            config.save_settings(settings, self.root)
+            with config.settings_lock(self.root):
+                settings = config.load_settings(self.root).data
+                applied = presets.apply(settings, preset_id.strip())
+                config.save_settings(settings, self.root)
             note("preset", True, str(applied.get("title") or preset_id))
         except Exception as exc:  # noqa: BLE001
             note("preset", False, f"{type(exc).__name__}: {exc}")
 
         # 3. Поднять VPN (идемпотентно: если уже идёт — не помешает).
+        #    vpn.on() не принимает root: путь к CLI и песочница задаются
+        #    окружением процесса, а не аргументом.
         try:
-            res = vpn.on(root=self.root)
+            res = vpn.on()
             note("vpn", bool(res.get("ok")), str(res.get("error") or ""))
         except Exception as exc:  # noqa: BLE001
             note("vpn", False, f"{type(exc).__name__}: {exc}")
@@ -478,9 +487,10 @@ class Api:
 
         # 5. Автозапуск при входе.
         try:
-            settings = config.load_settings(self.root).data
-            settings["autoconnect"] = True
-            config.save_settings(settings, self.root)
+            with config.settings_lock(self.root):
+                settings = config.load_settings(self.root).data
+                settings["autoconnect"] = True
+                config.save_settings(settings, self.root)
             note("autoconnect", True, "включён")
         except Exception as exc:  # noqa: BLE001
             note("autoconnect", False, f"{type(exc).__name__}: {exc}")
@@ -1182,26 +1192,52 @@ class Api:
             }
         if method.startswith("vpn."):
             return self._vpn_call(method, params)
+        # Группы ниже читают и перезаписывают settings.json целиком. Без
+        # блокировки два параллельных вызова (два окна, панель и CLI) дают
+        # потерянную правку: второй сохраняет копию, снятую до первого.
         if method.startswith("profile."):
-            return self._profile_call(method, params)
+            with self._settings_lock:
+                # apply/remove зовут внешний CLI и держат ctrl.lock: файловый
+                # settings-lock вокруг них дал бы цикл ожидания с bin/omavpn.
+                # Остальные методы — короткое чтение-изменение-запись.
+                if method in ("profile.list", "profile.create",
+                              "profile.update", "profile.delete"):
+                    with config.settings_lock(self.root):
+                        return self._profile_call(method, params)
+                return self._profile_call(method, params)
         if method in PRESET_METHODS:
+            if method == "preset.apply":
+                with self._settings_lock, config.settings_lock(self.root):
+                    return self._preset_call(method, params)
             return self._preset_call(method, params)
         if method in TRANSFER_METHODS:
-            return self._transfer_call(method, params)
+            with self._settings_lock:
+                if method == "transfer.import":
+                    with config.settings_lock(self.root):
+                        return self._transfer_call(method, params)
+                return self._transfer_call(method, params)
         if method in WIZARD_METHODS:
-            return self._wizard_call(method, params)
+            with self._settings_lock:
+                return self._wizard_call(method, params)
         if method == "history.get":
             return self._history_call(method, params)
         if method == "diagnose.get":
             return self._diagnose_call(method, params)
         if method.startswith("checks."):
+            if method in ("checks.add", "checks.update", "checks.delete"):
+                with self._settings_lock, config.settings_lock(self.root):
+                    return self._checks_call(method, params)
             return self._checks_call(method, params)
         if method in self.BOOL_SETTINGS or method in ("theme.set", "discord.via"):
-            return self._settings_call(method, params)
+            with self._settings_lock, config.settings_lock(self.root):
+                return self._settings_call(method, params)
         if method.startswith("updates."):
             return self._updates_call(method, params)
         if method == "panic.disable_all":
-            return self._panic_call(method, params)
+            # panic пишет autoconnect=false в settings.json; без общей
+            # блокировки параллельная правка настроек могла бы вернуть true.
+            with self._settings_lock:
+                return self._panic_call(method, params)
         if method in ("telegram.config", "telegram.secret"):
             return self._telegram_call(method, params)
         if method in SERVICE_METHODS:
@@ -1209,7 +1245,9 @@ class Api:
         if method == "app.uninstall_plan":
             return self._uninstall_call(method, params)
         if method == "app.uninstall":
-            return self._app_uninstall(params)
+            # Удаление каталога настроек не должно пересечься с их записью.
+            with self._settings_lock:
+                return self._app_uninstall(params)
         if method in STUB_METHODS:
             return not_implemented()
         raise RpcError(ERROR_CODES["method_not_found"], f"метод не найден: {method}")
@@ -1217,6 +1255,11 @@ class Api:
 
 class JsonRpcServer:
     """Unix-socket сервер: поток на соединение, JSON-RPC 2.0, NDJSON-события."""
+
+    #: Верхний предел одной строки запроса. Сокет доступен только владельцу
+    #: (0600), но даже свой процесс не должен позволить одной строкой занять
+    #: память без предела. 1 МиБ с запасом покрывает любой законный RPC.
+    MAX_REQUEST_BYTES = 1024 * 1024
 
     def __init__(
         self,
@@ -1310,8 +1353,24 @@ class JsonRpcServer:
         return self._sock is not None and not self._stop.is_set()
 
     def _unlink_stale(self) -> None:
-        """Убрать сокет, оставшийся от убитого процесса (bind иначе упадёт)."""
+        """Убрать сокет убитого процесса; живой агент не подменять.
+
+        Сокет — это ещё и замок от второго экземпляра: если на нём кто-то
+        отвечает, второй supervisor не должен молча занять путь и начать
+        писать ``state.json`` параллельно. Мёртвый сокет (ECONNREFUSED)
+        по-прежнему удаляется: иначе агент не поднимется после SIGKILL.
+        """
         if self.socket_path.is_socket():
+            probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            probe.settimeout(0.3)
+            try:
+                probe.connect(str(self.socket_path))
+            except OSError:
+                pass  # никто не слушает — сокет остался от убитого процесса
+            else:
+                raise OSError(f"агент уже слушает {self.socket_path}")
+            finally:
+                probe.close()
             self.socket_path.unlink()
         elif self.socket_path.exists():
             raise OSError(f"{self.socket_path} существует и это не сокет")
@@ -1342,8 +1401,20 @@ class JsonRpcServer:
             reader = conn.makefile("rb")
             try:
                 while not self._stop.is_set():
-                    raw = reader.readline()
+                    raw = reader.readline(self.MAX_REQUEST_BYTES + 1)
                     if not raw:
+                        break
+                    if len(raw) > self.MAX_REQUEST_BYTES:
+                        # Не читаем остаток строки в память и не пытаемся
+                        # разбирать обрезанный JSON: обычный отказ и закрытие
+                        # соединения. Остальные ошибки — как раньше.
+                        self._send_error(
+                            conn,
+                            None,
+                            ERROR_CODES["invalid_request"],
+                            f"запрос больше {self.MAX_REQUEST_BYTES} байт — "
+                            "соединение закрыто",
+                        )
                         break
                     self._handle_line(conn, raw)
             finally:

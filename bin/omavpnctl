@@ -23,6 +23,48 @@ if str(LIB) not in sys.path:
 from omavpn_core.api import default_socket_path  # noqa: E402
 
 _RPC_TIMEOUT = 10.0
+#: Методы, которые законно работают дольше быстрого чтения. Значения
+#: согласованы с таймаутами lib/omavpn_core: vpn.ACTION_TIMEOUT=120 с,
+#: checks.run — до 10 проверок по 30 с, updates install — до 900 с.
+_METHOD_TIMEOUTS = {
+    "vpn.on": 130.0,
+    "vpn.off": 130.0,
+    "vpn.restart": 130.0,
+    "vpn.select": 130.0,
+    "profile.apply": 130.0,
+    "profile.remove": 130.0,
+    "preset.apply": 130.0,
+    "route.set": 130.0,
+    "route.unset": 130.0,
+    "telegram.mode": 130.0,
+    "refilter.on": 130.0,
+    "refilter.off": 130.0,
+    "zapret.rescan": 130.0,
+    "route.audit_apply": 320.0,
+    "refilter.update": 320.0,
+    "checks.run": 320.0,
+    "wizard.test": 320.0,
+    "zapret.start": 40.0,
+    "zapret.stop": 40.0,
+    "zapret.restart": 40.0,
+    "tgws.start": 40.0,
+    "tgws.restart": 40.0,
+    "wizard.quick_setup": 420.0,
+    "updates.check": 120.0,
+    "updates.auto": 120.0,
+    "updates.update_all": 960.0,
+    "updates.update_component": 960.0,
+    # Панель держит эти методы 30 с (Backend.qml::_timeoutFor); без записи
+    # CLI обрывал бы transfer.import/history.get на базовых 10 с.
+    "transfer.import": 30.0,
+    "history.get": 30.0,
+}
+
+
+def _timeout_for(method: str, override: float | None) -> float:
+    if override is not None:
+        return max(0.1, float(override))
+    return _METHOD_TIMEOUTS.get(method, _RPC_TIMEOUT)
 
 
 class CtlError(RuntimeError):
@@ -47,8 +89,14 @@ def _connect(path: Path, timeout: float | None = _RPC_TIMEOUT) -> socket.socket:
     return sock
 
 
-def _rpc(path: Path, method: str, params: dict[str, Any] | None = None) -> Any:
-    sock = _connect(path)
+def _rpc(
+    path: Path,
+    method: str,
+    params: dict[str, Any] | None = None,
+    *,
+    timeout: float | None = _RPC_TIMEOUT,
+) -> Any:
+    sock = _connect(path, timeout=timeout)
     try:
         request = {"jsonrpc": "2.0", "id": 1, "method": method}
         if params is not None:
@@ -59,6 +107,11 @@ def _rpc(path: Path, method: str, params: dict[str, Any] | None = None) -> Any:
             raw = reader.readline()
         finally:
             reader.close()
+    except (socket.timeout, TimeoutError) as exc:
+        # Дедлайн — обычный отказ клиента, а не падение: main ловит CtlError
+        # и возвращает код 2. Прочие OSError не скрываем — это реальные сбои.
+        limit = f"{timeout:g} с" if timeout is not None else "отведённое время"
+        raise CtlError(f"агент не ответил за {limit}: {method}") from exc
     finally:
         sock.close()
     if not raw:
@@ -143,7 +196,12 @@ def cmd_action(args: argparse.Namespace) -> int:
         if not isinstance(parsed, dict):
             raise CtlError("аргументы должны быть JSON-объектом")
         params = parsed
-    result = _rpc(args.socket, args.method, params)
+    result = _rpc(
+        args.socket,
+        args.method,
+        params,
+        timeout=_timeout_for(args.method, args.timeout),
+    )
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
 
@@ -184,6 +242,12 @@ def build_parser() -> argparse.ArgumentParser:
     action = subparsers.add_parser("action", help="вызвать метод API")
     action.add_argument("method", help="например, status.get или vpn.on")
     action.add_argument("json_args", nargs="?", default=None, help='JSON-объект аргументов, e.g. \'{"job_id":"j-1"}\'')
+    action.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        help="свой таймаут, секунды (по умолчанию — по методу)",
+    )
     action.set_defaults(func=cmd_action)
 
     job = subparsers.add_parser("job", help="задачи агента")

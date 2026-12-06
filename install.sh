@@ -61,6 +61,21 @@ verify_sha256() { # $1 — файл, $2 — ожидаемый sha256, $3 — и
 for tool in curl python3 tar sha256sum jq ip flock; do
   command -v "$tool" >/dev/null || { echo "Нужен '$tool' в PATH"; exit 1; }
 done
+
+# --- Активный агент: отказ ДО любых изменений --------------------------------
+# Подмена lib/CLI/юнита под работающим процессом оставляет в памяти старый код
+# и делает поведение панели неопределённым. Проверяем до mkdir, скачиваний,
+# setcap и любых записей; перезапуск — решение человека в окно обслуживания,
+# а не установщика.
+AGENT_UNIT_NAME="omavpn-agent.service"
+if command -v systemctl >/dev/null 2>&1 \
+   && systemctl --user is-active --quiet "$AGENT_UNIT_NAME" 2>/dev/null; then
+  warn "Служба $AGENT_UNIT_NAME активна. Установщик ничего не меняет."
+  warn "Остановите агент в окно обслуживания и повторите:"
+  warn "  systemctl --user stop $AGENT_UNIT_NAME"
+  warn "После установки запустите вручную: systemctl --user start $AGENT_UNIT_NAME"
+  exit 1
+fi
 # getcap — только чтобы показать выданные caps и подсказать, что записать.
 # Без него (нет libcap) установка не должна отказывать: caps ставятся setcap,
 # а guard умеет жить без getcap и не считает это поломкой.
@@ -141,6 +156,241 @@ fi
 # --- CLI --------------------------------------------------------------------
 say "Ставлю CLI в $LOCAL_BIN/omavpn"
 install -m 0755 "$HERE/bin/omavpn" "$LOCAL_BIN/omavpn"
+
+# --- Runtime v4: агент, клиент и пакет omavpn_core ---------------------------
+# Панель v4 (manifest entryPoints.barWidget = PanelV4.qml) говорит с агентом по
+# unix-сокету. Без этих файлов виджет остаётся без данных, а fallback-клиент
+# omavpnctl ищется в ~/.local/bin. Раскладка совпадает с расчётом путей в
+# bin/omavpn-agent и bin/omavpnctl: <prefix>/bin + <prefix>/lib/omavpn_core.
+if [ -f "$HERE/bin/omavpn-agent" ] && [ -d "$HERE/lib/omavpn_core" ] \
+   && [ -f "$HERE/bin/omavpnctl" ]; then
+  say "Ставлю runtime v4: omavpn-agent, omavpnctl и omavpn_core…"
+  LIB_ROOT="$HOME_DIR/.local/lib"
+  LIB_DIR="$LIB_ROOT/omavpn_core"
+  SRC_LIB="$HERE/lib/omavpn_core"
+  UNIT_DIR="$HOME_DIR/.config/systemd/user"
+  AGENT_UNIT="$UNIT_DIR/omavpn-agent.service"
+  install -d -m 0755 "$LIB_ROOT"
+
+  # Предпроверка целей — до staging и единой транзакции. Симлинк/файл вместо
+  # каталога и симлинк вместо CLI не трогаем: иначе backup/rollback сам
+  # окажется опаснее установки.
+  if [ -L "$LIB_DIR" ] || { [ -e "$LIB_DIR" ] && [ ! -d "$LIB_DIR" ]; }; then
+    warn "$LIB_DIR — симлинк или не каталог. Runtime не трогаю."
+    warn "Уберите симлинк/файл вручную и повторите install.sh."
+    exit 1
+  fi
+  for target in "$LOCAL_BIN/omavpn-agent" "$LOCAL_BIN/omavpnctl"; do
+    if [ -L "$target" ] || { [ -e "$target" ] && [ ! -f "$target" ]; }; then
+      warn "$target — симлинк или не обычный файл. Runtime не трогаю."
+      exit 1
+    fi
+  done
+
+  # Юнит — часть транзакции только если его ещё нет. Существующий файл
+  # пользователя (там может быть --enable-actions и свои Environment=) не
+  # перезаписываем и не откатываем: он вне транзакции.
+  UNIT_ACTION="install"
+  if [ -L "$AGENT_UNIT" ] || { [ -e "$AGENT_UNIT" ] && [ ! -f "$AGENT_UNIT" ]; }; then
+    UNIT_ACTION="skip"
+    warn "$AGENT_UNIT — симлинк или не обычный файл. Юнит не трогаю."
+  elif [ -f "$AGENT_UNIT" ]; then
+    UNIT_ACTION="preserve"
+  fi
+
+  shopt -s nullglob
+  SRC_FILES=("$SRC_LIB"/*.py)
+  shopt -u nullglob
+  if [ ${#SRC_FILES[@]} -eq 0 ]; then
+    warn "В $SRC_LIB нет *.py — runtime не установлен."
+    exit 1
+  fi
+
+  # --- Единая транзакция: lib + два CLI + новый юнит ----------------------
+  # Границы: только эти четыре цели. Более ранние шаги (Xray/sing-box/omavpn/
+  # caps) и более поздние (хуки, плагин, таймеры) сюда не входят и при сбое
+  # здесь не откатываются.
+  STAGE_LIB="$(mktemp -d "$LIB_ROOT/.omavpn-stage.XXXXXX")"
+  STAGE_BIN="$(mktemp -d "$LOCAL_BIN/.omavpn-stage.XXXXXX")"
+  STAGE_DIRS=("$STAGE_LIB" "$STAGE_BIN")
+  tx_cleanup() {
+    local dir
+    for dir in "${STAGE_DIRS[@]}"; do
+      if [ -d "$dir" ]; then
+        rm -rf -- "$dir" || true
+      fi
+    done
+  }
+  trap tx_cleanup EXIT
+  if [ "$UNIT_ACTION" = "install" ]; then
+    if ! mkdir -p "$UNIT_DIR"; then
+      tx_cleanup
+      warn "Не удалось создать $UNIT_DIR — ничего не изменено."
+      exit 1
+    fi
+    STAGE_UNIT="$(mktemp -d "$UNIT_DIR/.omavpn-stage.XXXXXX")"
+    STAGE_DIRS+=("$STAGE_UNIT")
+  fi
+
+  TX_TARGETS=()
+  TX_BACKUPS=()
+  TX_CHANGED=0
+  unique_backup() {
+    # Отдельные присваивания: в Bash `local a=... b="$a"` раскрывает $a до
+    # объявления, и при set -u это «unbound variable».
+    local base candidate n
+    base="$1.bak-$(date +%Y%m%d-%H%M%S)"
+    candidate="$base"
+    n=1
+    while [ -e "$candidate" ]; do
+      candidate="$base-$n"
+      n=$((n + 1))
+    done
+    printf '%s\n' "$candidate"
+  }
+  rollback_tx() {
+    local ok=0 i target backup
+    # Новые цели (раньше файла не было) удаляем; старые возвращаем из backup.
+    for ((i=${#TX_TARGETS[@]}-1; i>=0; i--)); do
+      target="${TX_TARGETS[i]}"
+      if [ -e "$target" ] || [ -L "$target" ]; then
+        if ! rm -rf -- "$target"; then
+          warn "Не удалось удалить новый файл $target."
+          ok=1
+        fi
+      fi
+    done
+    for ((i=${#TX_BACKUPS[@]}-1; i>=0; i--)); do
+      target="${TX_BACKUPS[i]%%|*}"
+      backup="${TX_BACKUPS[i]#*|}"
+      if [ ! -e "$backup" ] && [ ! -L "$backup" ]; then
+        warn "Backup $backup пропал — $target не восстановить."
+        ok=1
+        continue
+      fi
+      if [ -e "$target" ] || [ -L "$target" ]; then
+        if ! rm -rf -- "$target"; then
+          warn "Не удалось удалить $target перед восстановлением."
+          ok=1
+        fi
+      fi
+      if ! mv -- "$backup" "$target"; then
+        warn "Не удалось вернуть $target из $backup."
+        ok=1
+      fi
+    done
+    return "$ok"
+  }
+  commit_step() { # $1 — staged источник, $2 — цель
+    local src="$1" target="$2" backup=""
+    if [ -e "$target" ] || [ -L "$target" ]; then
+      backup="$(unique_backup "$target")"
+      if ! mv -- "$target" "$backup"; then
+        warn "Не удалось отодвинуть $target в backup."
+        return 1
+      fi
+      TX_BACKUPS+=("$target|$backup")
+      TX_CHANGED=1
+    else
+      TX_TARGETS+=("$target")
+    fi
+    if ! mv -- "$src" "$target"; then
+      warn "Не удалось поставить $target."
+      return 1
+    fi
+    TX_CHANGED=1
+  }
+  tx_fail() {
+    local entry backup
+    warn "$1"
+    if [ "$TX_CHANGED" = 0 ]; then
+      # Ни один файл ещё не сдвинут: «откатано» здесь было бы ложью.
+      warn "Ничего не изменено: откат не требовался."
+      exit 1
+    fi
+    if rollback_tx; then
+      warn "Транзакция откатана: прежние файлы возвращены, новые удалены."
+    else
+      warn "ОТКАТ НЕПОЛНЫЙ. Сохранившиеся backup-пути:"
+      for entry in "${TX_BACKUPS[@]}"; do
+        backup="${entry#*|}"
+        if [ -e "$backup" ] || [ -L "$backup" ]; then
+          warn "  $backup"
+        fi
+      done
+      warn "Восстановите вручную; неудалённые новые файлы перечислены выше."
+    fi
+    exit 1
+  }
+
+  if ! install -m 0644 "${SRC_FILES[@]}" "$STAGE_LIB/"; then
+    tx_cleanup
+    warn "Не удалось подготовить staging runtime — ничего не изменено."
+    exit 1
+  fi
+  if ! install -m 0755 "$HERE/bin/omavpn-agent" "$STAGE_BIN/omavpn-agent" \
+     || ! install -m 0755 "$HERE/bin/omavpnctl" "$STAGE_BIN/omavpnctl"; then
+    tx_cleanup
+    warn "Не удалось подготовить staging CLI — ничего не изменено."
+    exit 1
+  fi
+  if [ "$UNIT_ACTION" = "install" ]; then
+    if ! install -m 0644 "$HERE/system/omavpn-agent.service" \
+         "$STAGE_UNIT/omavpn-agent.service"; then
+      tx_cleanup
+      warn "Не удалось подготовить staging юнита — ничего не изменено."
+      exit 1
+    fi
+  fi
+  chmod 0755 "$STAGE_LIB" "$STAGE_BIN"
+
+  commit_step "$STAGE_LIB" "$LIB_DIR" \
+    || tx_fail "Замена lib/omavpn_core не удалась."
+  commit_step "$STAGE_BIN/omavpn-agent" "$LOCAL_BIN/omavpn-agent" \
+    || tx_fail "Установка omavpn-agent не удалась."
+  commit_step "$STAGE_BIN/omavpnctl" "$LOCAL_BIN/omavpnctl" \
+    || tx_fail "Установка omavpnctl не удалась."
+  if [ "$UNIT_ACTION" = "install" ]; then
+    commit_step "$STAGE_UNIT/omavpn-agent.service" "$AGENT_UNIT" \
+      || tx_fail "Установка omavpn-agent.service не удалась."
+    warn "Агент поставлен в безопасном режиме (без --enable-actions)."
+    warn "Реальные действия включаются вручную правкой ExecStart юнита."
+  elif [ "$UNIT_ACTION" = "preserve" ]; then
+    # Не перезаписываем: у работающей установки там может быть
+    # --enable-actions, и тихая замена на dry-run выключила бы лечение.
+    say "omavpn-agent.service уже есть — оставляю как настроен"
+    if grep -q -- '--enable-actions' "$AGENT_UNIT" 2>/dev/null; then
+      warn "В существующем юните есть --enable-actions — это ваша настройка,"
+      warn "установщик её не меняет и реальные действия по умолчанию не включает."
+    fi
+  else
+    warn "Юнит не установлен: цель занята не обычным файлом."
+  fi
+  if [ ${#TX_BACKUPS[@]} -gt 0 ]; then
+    say "Прежние версии сохранены рядом как *.bak-<ts> (транзакция завершена)."
+  fi
+
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl --user daemon-reload >/dev/null 2>&1 || true
+    # Ранний гейт уже отклонил активный агент. Повторная проверка — только
+    # чтобы не перезапускать процесс, который подняли параллельно.
+    if systemctl --user is-active --quiet "$AGENT_UNIT_NAME"; then
+      warn "Агент стал активен во время установки — не перезапускаю его."
+      warn "Новые файлы на диске; перезапустите вручную в окно обслуживания:"
+      warn "  systemctl --user restart $AGENT_UNIT_NAME"
+    else
+      systemctl --user enable --now "$AGENT_UNIT_NAME" >/dev/null 2>&1 || \
+        warn "Не удалось запустить $AGENT_UNIT_NAME — включи вручную: systemctl --user enable --now $AGENT_UNIT_NAME"
+    fi
+  fi
+else
+  warn "Runtime v4 не установлен: в проекте нет bin/omavpn-agent, bin/omavpnctl"
+  warn "или lib/omavpn_core."
+  warn "Возьмите исходники bypass-omarchy (git-репозиторий проекта или"
+  warn "официальный релиз) и запустите install.sh из корня. Нужны"
+  warn "lib/omavpn_core/*.py, bin/omavpn-agent и bin/omavpnctl."
+  exit 1
+fi
 
 # --- хук на смену сети и выход из сна ---------------------------------------
 # Таймер guard живёт на монотонных часах и на время сна «замирает», а autostart

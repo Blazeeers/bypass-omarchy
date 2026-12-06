@@ -17,7 +17,9 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import contextlib
 import glob
+import hashlib
 import json
 import os
 import re
@@ -42,6 +44,19 @@ CACHE_DIR = os.path.join(HOME, ".cache", APP)
 CACHE_UPDATER = os.path.join(CACHE_DIR, "updater.json")   # наш кэш проверки (24 ч)
 CACHE_UPDATES = os.path.join(CACHE_DIR, "updates.json")   # пишет bypass-status --updates
 ACTIONS_FILE = os.path.join(CACHE_DIR, "actions.jsonl")   # журнал действий
+# Один замок на любой изменяющий прогон (--update-json/--auto-json). Второй
+# процесс получает busy до сети и до временных каталогов. Путь считается так
+# же, как paths.cache_dir() у агента: OMAVPN_ROOT → XDG_CACHE_HOME → HOME,
+# иначе API и CLI брали бы разные файлы и не видели друг друга.
+_SANDBOX = os.environ.get("OMAVPN_ROOT", "").strip()
+_LOCK_CACHE = (
+    os.path.join(os.path.expanduser(_SANDBOX), ".cache")
+    if _SANDBOX
+    else (os.environ.get("XDG_CACHE_HOME", "").strip()
+          or os.path.join(HOME, ".cache"))
+)
+UPDATE_LOCK = os.path.join(_LOCK_CACHE, APP, "update.lock")
+EXIT_BUSY = 75  # EX_TEMPFAIL: «занято, повторите позже» — не ошибка установки
 SHARE_BIN = os.path.join(HOME, ".local", "share", APP, "bin")
 LOCAL_BIN = os.path.join(HOME, ".local", "bin")
 PLUGIN_ID = "io.github.blazeeers.omavpn"
@@ -85,6 +100,43 @@ def _num(value, default: float = 0.0) -> float:
         return float(value)
     except (TypeError, ValueError):
         return default
+
+
+@contextlib.contextmanager
+def _update_lock():
+    """Неблокирующий межпроцессный замок на изменяющий прогон.
+
+    Возвращает ``(acquired, reason)``: ``(True, "")`` — можно работать;
+    ``(False, "busy")`` — замок держит другой процесс; ``(False, текст)`` —
+    сам замок открыть не удалось (нет прав/диска). Второй вызов не должен
+    доходить до сети и до staging: иначе два прогона делают бэкапы поверх
+    чужой установки. Внутренние вызовы ``cmd_update`` из ``cmd_auto``
+    передают ``_locked=True`` и замок повторно не берут.
+    """
+    if fcntl is None:  # pragma: no cover - не POSIX
+        yield True, ""
+        return
+    try:
+        os.makedirs(os.path.dirname(UPDATE_LOCK), exist_ok=True)
+        fd = os.open(UPDATE_LOCK, os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError as exc:
+        yield False, f"замок обновления: {exc}"
+        return
+    acquired = False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            acquired = True
+        except OSError:
+            acquired = False
+        yield acquired, "" if acquired else "busy"
+    finally:
+        if acquired:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(fd)
 
 
 def _ver_tuple(value: str):
@@ -692,7 +744,128 @@ def _prune_widget_backups() -> None:
         shutil.rmtree(os.path.join(CACHE_DIR, name), ignore_errors=True)
 
 
+def _file_sha256(path: str) -> str:
+    """SHA256 файла целиком; OSError отдаёт вызывающему (fail-closed)."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+_MANUAL_RUNTIME_HINT = (
+    "Возьмите исходники bypass-omarchy (git-репозиторий проекта или "
+    "официальный релиз) и запустите install.sh из корня: он поставит точный "
+    "набор lib/omavpn_core, bin/omavpn-agent и bin/omavpnctl. После установки "
+    "перезапустите агент вручную в окно обслуживания — возможен разрыв "
+    "соединения."
+)
+
+
+def _manual_runtime(reason: str) -> dict:
+    return {"ok": False, "manual": True,
+            "error": f"{reason} {_MANUAL_RUNTIME_HINT}"}
+
+
+def _runtime_preflight(bundle_root: str) -> dict:
+    """Побайтовая проверка runtime до подмены виджета.
+
+    `__version__` не идентификатор содержимого (в этом же аудите модули
+    менялись без bump), поэтому сравниваем SHA256 всех проектных `*.py` и
+    двух CLI. Набор модулей должен совпадать точно: лишний/недостающий файл,
+    разное содержимое, ошибка чтения или отсутствие исходников в архиве —
+    ручное совместное обновление. Ни виджет, ни runtime при этом не меняются,
+    restart/enable не выполняются.
+    """
+    src_lib = os.path.join(bundle_root, "lib", "omavpn_core")
+    src_bins = {
+        "omavpn-agent": os.path.join(bundle_root, "bin", "omavpn-agent"),
+        "omavpnctl": os.path.join(bundle_root, "bin", "omavpnctl"),
+    }
+    if not os.path.isdir(src_lib):
+        return _manual_runtime(
+            "В архиве обновления нет lib/omavpn_core — идентичность runtime "
+            "подтвердить нельзя."
+        )
+    try:
+        names = sorted(name for name in os.listdir(src_lib) if name.endswith(".py"))
+        have = sorted(
+            name for name in os.listdir(os.path.join(HOME, ".local", "lib",
+                                                     "omavpn_core"))
+            if name.endswith(".py")
+        )
+    except OSError as exc:
+        return _manual_runtime(
+            f"Не удалось прочитать набор модулей runtime: {exc}."
+        )
+    if not names:
+        return _manual_runtime(
+            "В архиве пустой lib/omavpn_core — идентичность runtime "
+            "подтвердить нельзя."
+        )
+    if set(names) != set(have):
+        return _manual_runtime(
+            "Набор модулей runtime различается "
+            f"(архив: {len(names)}, установлено: {len(have)})."
+        )
+    try:
+        for name in names:
+            shipped = _file_sha256(os.path.join(src_lib, name))
+            installed = _file_sha256(
+                os.path.join(HOME, ".local", "lib", "omavpn_core", name)
+            )
+            if shipped != installed:
+                return _manual_runtime(
+                    f"Содержимое runtime-модуля {name} отличается от архива."
+                )
+        for name, source in src_bins.items():
+            if not os.path.isfile(source):
+                return _manual_runtime(
+                    f"В архиве нет bin/{name} — идентичность CLI подтвердить "
+                    "нельзя."
+                )
+            if _file_sha256(source) != _file_sha256(os.path.join(LOCAL_BIN, name)):
+                return _manual_runtime(
+                    f"Содержимое bin/{name} отличается от архива."
+                )
+    except OSError as exc:
+        return _manual_runtime(
+            f"Не удалось прочитать runtime для сверки: {exc}."
+        )
+    return {"ok": True, "checked": "sha256", "modules": len(names), "clis": 2}
+
+
 # --- Обновление виджета ------------------------------------------------------
+def _widget_rollback(old_dir: str, had_plugin: bool, stamp: str) -> bool:
+    """Вернуть прежний каталог плагина после неудачного commit.
+
+    ``old_dir`` — каталог, куда уехал рабочий плагин перед подменой. Если
+    плагина раньше не было, удаляем новый. Возврат ``False`` означает, что
+    автоматически восстановить не удалось; вызывающий обязан назвать путь к
+    ``old_dir``/бэкапу и не выдавать это за успех.
+    """
+    if not had_plugin:
+        shutil.rmtree(PLUGIN_DIR, ignore_errors=True)
+        return not os.path.exists(PLUGIN_DIR)
+    if not old_dir or not os.path.isdir(old_dir):
+        return False
+    failed = os.path.join(os.path.dirname(PLUGIN_DIR),
+                          f".bypass-status-failed-{stamp}")
+    n = 1
+    while os.path.exists(failed):
+        failed = os.path.join(os.path.dirname(PLUGIN_DIR),
+                              f".bypass-status-failed-{stamp}-{n}")
+        n += 1
+    try:
+        if os.path.isdir(PLUGIN_DIR):
+            os.replace(PLUGIN_DIR, failed)
+        os.replace(old_dir, PLUGIN_DIR)
+    except OSError:
+        return False
+    shutil.rmtree(failed, ignore_errors=True)
+    return True
+
+
 def update_widget(bundle: RepoBundle) -> dict:
     """Обновление плагина панели. Никогда не удаляет рабочий каталог заранее."""
     error = bundle.ensure()
@@ -710,8 +883,32 @@ def update_widget(bundle: RepoBundle) -> dict:
     installed_version = str(installed.get("version") or "")
 
     if installed_version and _ver_tuple(new_version) <= _ver_tuple(installed_version):
-        return {"ok": True, "updated": False, "message": "уже последняя версия",
+        same = bool(new_version) and _ver_tuple(new_version) == _ver_tuple(installed_version)
+        if same:
+            # Версия та же, но содержимое могло разойтись (локальная сборка,
+            # частичная установка). Успех «уже последняя» допустим только после
+            # той же побайтовой сверки runtime, что и перед подменой виджета.
+            runtime = _runtime_preflight(bundle.root)
+            if not runtime.get("ok"):
+                return {"ok": False, **runtime, "version": installed_version}
+            return {"ok": True, "updated": False,
+                    "message": "уже последняя версия; runtime сверен",
+                    "version": installed_version, "runtime": runtime}
+        if new_version:
+            return {"ok": True, "updated": False,
+                    "message": (f"в архиве версия {new_version} ниже установленной "
+                                f"{installed_version} — не откатываю"),
+                    "version": installed_version}
+        return {"ok": True, "updated": False,
+                "message": "в архиве нет версии — виджет не трогаю",
                 "version": installed_version}
+
+    # Fail-closed: runtime не копируем и агент не перезапускаем. Если версии
+    # QML-бандла и установленного пакета не совпадают (или сравнить нельзя),
+    # ничего не меняем и просим ручное совместное обновление.
+    runtime = _runtime_preflight(bundle.root)
+    if not runtime.get("ok"):
+        return {"ok": False, **runtime}
 
     plugin_src = os.path.join(bundle.root, "shell-plugin", "bypass-status")
     entry = ""
@@ -728,9 +925,14 @@ def update_widget(bundle: RepoBundle) -> dict:
     # Бэкап того, что реально стоит: весь каталог плагина как есть.
     stamp = time.strftime("%Y%m%d-%H%M%S")
     backup = os.path.join(CACHE_DIR, f"widget-backup-{stamp}")
+    n = 1
+    while os.path.exists(backup):
+        backup = os.path.join(CACHE_DIR, f"widget-backup-{stamp}-{n}")
+        n += 1
+    had_plugin = os.path.isdir(PLUGIN_DIR)
     try:
         os.makedirs(backup, exist_ok=True)
-        if os.path.isdir(PLUGIN_DIR):
+        if had_plugin:
             missed = _copy_tree(PLUGIN_DIR, backup)
             if missed:
                 return {"ok": False,
@@ -738,12 +940,18 @@ def update_widget(bundle: RepoBundle) -> dict:
     except OSError as exc:
         return {"ok": False, "error": f"не удалось сделать бэкап: {exc}"}
 
-    # Копируем только после успешного бэкапа, каждый файл — атомарно.
+    # Собираем новый плагин целиком в staging рядом с целевым каталогом: так
+    # `os.replace` остаётся атомарным (один fs), а рабочий каталог не трогается
+    # до успешной проверки манифеста и файлов.
+    parent = os.path.dirname(PLUGIN_DIR)
+    stage = ""
+    old_dir = ""
+    updater_tmp = ""
+    updater = os.path.join(bundle.root, "bin", "omavpn-updater")
     try:
-        os.makedirs(PLUGIN_DIR, exist_ok=True)
-        # Копируем весь плагин рекурсивно: новые компоненты, шрифты и прочее
-        # из репозитория должны доезжать, а не только Panel.qml и картинки.
-        missed = _copy_tree(plugin_src, PLUGIN_DIR)
+        os.makedirs(parent, exist_ok=True)
+        stage = tempfile.mkdtemp(prefix=".bypass-status-stage-", dir=parent)
+        missed = _copy_tree(plugin_src, stage)
         if missed:
             return {"ok": False,
                     "error": f"скопировано не всё: {', '.join(missed[:3])} "
@@ -752,20 +960,98 @@ def update_widget(bundle: RepoBundle) -> dict:
         # перетираем его на старый Panel.qml.
         if not isinstance(remote.get("entryPoints"), dict):
             remote["entryPoints"] = {"barWidget": entry}
-        _write_json(os.path.join(PLUGIN_DIR, "manifest.json"), remote)
-        # Сам обновлятор тоже обновляем — иначе новая логика не доедет никогда.
-        updater = os.path.join(bundle.root, "bin", "omavpn-updater")
+        stage_manifest = os.path.join(stage, "manifest.json")
+        _write_json(stage_manifest, remote)
+        checked = _read_json(stage_manifest, {})
+        if not isinstance(checked, dict) or str(checked.get("version") or "") != new_version:
+            return {"ok": False,
+                    "error": f"манифест виджета не прошёл проверку (бэкап: {backup})"}
+        if not os.path.isfile(os.path.join(stage, entry)):
+            return {"ok": False,
+                    "error": f"в staged-плагине нет {entry} (бэкап: {backup})"}
+        if had_plugin:
+            mode = os.stat(PLUGIN_DIR).st_mode & 0o777
+        else:
+            mode = 0o755
+        os.chmod(stage, mode)
+
+        # Обновлятор готовим заранее: при сбое его замены откатываем плагин,
+        # чтобы QML и CLI остались одной версии.
         if os.path.isfile(updater):
             os.makedirs(LOCAL_BIN, exist_ok=True)
-            _atomic_copy(updater, os.path.join(LOCAL_BIN, "omavpn-updater"), mode=0o755)
-    except OSError as exc:
-        return {"ok": False,
-                "error": f"копирование не удалось: {exc} (бэкап: {backup})"}
+            fd, updater_tmp = tempfile.mkstemp(prefix=".omavpn-updater.", dir=LOCAL_BIN)
+            os.close(fd)
+            shutil.copyfile(updater, updater_tmp)
+            os.chmod(updater_tmp, 0o755)
 
+        old_dir = os.path.join(parent, f".bypass-status-old-{stamp}")
+        n = 1
+        while os.path.exists(old_dir):
+            old_dir = os.path.join(parent, f".bypass-status-old-{stamp}-{n}")
+            n += 1
+        if had_plugin:
+            os.replace(PLUGIN_DIR, old_dir)
+        try:
+            os.replace(stage, PLUGIN_DIR)
+            stage = ""
+        except OSError:
+            if had_plugin and _widget_rollback(old_dir, True, stamp):
+                old_dir = ""
+                return {"ok": False,
+                        "error": f"замена каталога плагина не удалась; "
+                                 f"прежний виджет возвращён (бэкап: {backup})"}
+            if had_plugin and old_dir:
+                return {"ok": False,
+                        "error": f"замена каталога плагина не удалась; "
+                                 f"ОТКАТ НЕПОЛНЫЙ: прежний каталог {old_dir}, "
+                                 f"бэкап {backup}"}
+            if not had_plugin:
+                shutil.rmtree(PLUGIN_DIR, ignore_errors=True)
+            return {"ok": False,
+                    "error": f"замена каталога плагина не удалась (бэкап: {backup})"}
+
+        if updater_tmp:
+            try:
+                os.replace(updater_tmp,
+                           os.path.join(LOCAL_BIN, "omavpn-updater"))
+                updater_tmp = ""
+            except OSError:
+                if _widget_rollback(old_dir, had_plugin, stamp):
+                    old_dir = ""
+                    return {"ok": False,
+                            "error": f"обновлятор не заменён; прежний виджет "
+                                     f"возвращён (бэкап: {backup})"}
+                return {"ok": False,
+                        "error": f"обновлятор не заменён; ОТКАТ НЕПОЛНЫЙ: "
+                                 f"старый виджет {old_dir or backup}, бэкап {backup}"}
+    except OSError as exc:
+        # Неожиданный сбой после того, как старый каталог уже уехал: вернуть
+        # его, а не оставить плагин в промежуточном состоянии.
+        restored = False
+        if old_dir:
+            restored = _widget_rollback(old_dir, had_plugin, stamp)
+            if restored:
+                old_dir = ""
+        detail = "; прежний виджет возвращён" if restored else ""
+        if old_dir:
+            detail = f"; ОТКАТ НЕПОЛНЫЙ: старый каталог {old_dir}"
+        return {"ok": False,
+                "error": f"копирование не удалось: {exc} (бэкап: {backup}{detail})"}
+    finally:
+        if stage:
+            shutil.rmtree(stage, ignore_errors=True)
+        if updater_tmp:
+            try:
+                os.unlink(updater_tmp)
+            except OSError:
+                pass
+
+    if old_dir:
+        shutil.rmtree(old_dir, ignore_errors=True)
     _prune_widget_backups()
     _invalidate_cache()
     return {"ok": True, "updated": True, "version": new_version,
-            "restart_required": True,
+            "restart_required": True, "runtime": runtime,
             "message": "виджет обновлён — перезапусти оболочку"}
 
 
@@ -872,7 +1158,35 @@ def cmd_state(force: bool) -> dict:
     }
 
 
-def cmd_update(only: str) -> dict:
+def _busy_result(only: str, reason: str, *, busy: bool) -> dict:
+    return {"ok": False, "only": only, "updated": False, "deferred": False,
+            "restart_required": False, "manual": False, "busy": busy,
+            "messages": [reason],
+            "detail": {"busy": busy, "lock": UPDATE_LOCK}}
+
+
+def cmd_update(only: str, *, _locked: bool = False) -> dict:
+    """Изменяющий прогон; замок берётся здесь, если не передан _locked.
+
+    ``_locked`` — только для ``cmd_auto``: он уже держит общий замок и не
+    должен брать его второй раз (flock не рекурсивен).
+    """
+    if _locked:
+        return _cmd_update_locked(only)
+    with _update_lock() as (acquired, reason):
+        if not acquired:
+            if reason == "busy":
+                return _busy_result(
+                    only,
+                    "уже идёт обновление (другой процесс держит update.lock) — "
+                    "повторный запуск отклонён",
+                    busy=True,
+                )
+            return _busy_result(only, f"обновление не запущено: {reason}", busy=False)
+        return _cmd_update_locked(only)
+
+
+def _cmd_update_locked(only: str) -> dict:
     _cleanup_old_temps()
     bundle = RepoBundle()
     messages: list[str] = []
@@ -880,6 +1194,7 @@ def cmd_update(only: str) -> dict:
     deferred = False
     restart = False
     ok = True
+    manual = False
     detail: dict = {}
 
     try:
@@ -966,11 +1281,18 @@ def cmd_update(only: str) -> dict:
                     messages.append(str(result.get("message") or ""))
                 else:
                     ok = False
+                    manual = manual or bool(result.get("manual"))
                     messages.append(f"виджет: {result.get('error')}")
                 detail["widget"] = result
     finally:
         bundle.cleanup()
 
+    # Частичный отказ не должен приводить к перезапуску оболочки: сначала
+    # человек/следующий прогон устраняет ошибку. restart_required=true при
+    # ok=false Panel.qml воспринимал как разрешение перезапуститься.
+    if restart and not ok:
+        messages.append("оболочка не перезапускается: обновление завершилось не полностью")
+        restart = False
     messages = [m for m in messages if m]
     text = "; ".join(messages) or "обновлять нечего"
     # В журнал — только то, что действительно изменило систему (или сорвалось):
@@ -979,7 +1301,8 @@ def cmd_update(only: str) -> dict:
         log_action("update", f"{only}: {text}")
 
     return {"ok": ok, "only": only, "updated": updated, "deferred": deferred,
-            "restart_required": restart, "messages": messages or ["обновлять нечего"],
+            "restart_required": restart, "manual": manual,
+            "messages": messages or ["обновлять нечего"],
             "detail": detail}
 
 
@@ -1013,27 +1336,63 @@ class JsonParser(argparse.ArgumentParser):
 
 
 def cmd_auto() -> dict:
+    """Автообновление под тем же замком, что и ``--update-json``."""
+    with _update_lock() as (acquired, reason):
+        if not acquired:
+            if reason == "busy":
+                result = _busy_result(
+                    "all",
+                    "уже идёт обновление (другой процесс держит update.lock) — "
+                    "автопрогон отклонён",
+                    busy=True,
+                )
+            else:
+                result = _busy_result("all", f"обновление не запущено: {reason}",
+                                      busy=False)
+            result["components"] = {}
+            result["widget"] = {}
+            return result
+        return _cmd_auto_locked()
+
+
+def _cmd_auto_locked() -> dict:
     """Автообновление: компоненты + виджет. Оболочку перезапускаем только если
-    виджет реально обновился. Для systemd-таймера (без терминала)."""
-    comp = cmd_update("components")
-    wid = cmd_update("widget")
-    restart = bool(wid.get("restart_required"))
+    виджет реально обновился и весь прогон успешен. Для systemd-таймера (без
+    терминала): частичный отказ не должен выглядеть успехом и не должен
+    дёргать оболочку."""
+    comp = cmd_update("components", _locked=True)
+    wid = cmd_update("widget", _locked=True)
     notes = list(comp.get("messages") or []) + list(wid.get("messages") or [])
-    if restart:
-        shell = shutil.which("omarchy-restart-shell")
-        if shell:
-            run([shell], timeout=30)
-            notes.append("оболочка перезапущена")
-        elif shutil.which("omarchy"):
-            run(["omarchy", "restart", "shell"], timeout=30)
-            notes.append("оболочка перезапущена (omarchy)")
     wid_ok = bool(wid.get("ok"))
     # Пропуск из-за защиты от отката — не ошибка, таймер не должен «падать».
     stale = any("откат" in str(m) for m in (wid.get("messages") or []))
     ok = bool(comp.get("ok")) and (wid_ok or stale)
+    manual = bool(comp.get("manual")) or bool(wid.get("manual"))
+    # Решение о перезапуске — только после расчёта ok. Раньше shell
+    # перезапускался до проверки, и отказ компонентов не отменял его.
+    restart = bool(wid.get("restart_required")) and ok and wid_ok
+    if restart:
+        restarted = False
+        commands = []
+        shell = shutil.which("omarchy-restart-shell")
+        if shell:
+            commands.append([shell])
+        if shutil.which("omarchy"):
+            commands.append(["omarchy", "restart", "shell"])
+        for command in commands:
+            code, _ = run(command, timeout=30)
+            if code == 0:
+                restarted = True
+                notes.append("оболочка перезапущена")
+                break
+        if not restarted:
+            notes.append("оболочка не перезапущена: команда завершилась ошибкой")
+    elif wid.get("restart_required"):
+        notes.append("оболочка не перезапущена: обновление завершилось не полностью")
     return {"ok": ok,
             "updated": bool(comp.get("updated")) or bool(wid.get("updated")),
             "restart_required": restart,
+            "manual": manual,
             "messages": [m for m in notes if m] or ["обновлять нечего"],
             "components": comp, "widget": wid}
 
@@ -1074,6 +1433,8 @@ def main(argv: list[str]) -> int:
         return 1
 
     emit(result)
+    if result.get("busy"):
+        return EXIT_BUSY
     return 0 if result.get("ok") else 1
 
 

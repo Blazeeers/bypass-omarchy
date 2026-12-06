@@ -35,9 +35,15 @@ import tempfile
 import time
 import urllib.request
 import zipfile
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 from urllib.parse import urlsplit
+
+try:  # POSIX; без fcntl обновление работает без защиты от параллельного запуска
+    import fcntl
+except ImportError:  # pragma: no cover - Windows/нестандартная сборка
+    fcntl = None
 
 from . import __version__ as APP_VERSION
 from . import config, paths, store
@@ -70,6 +76,17 @@ PROGRAM = {
     "label": "omavpn",
     "repo": "Blazeeers/bypass-omarchy",
 }
+
+#: Агент не обновляет tg-ws-proxy сам. Установщик компонента пишет в
+#: ``$HOME/.local/bin/tg-ws-proxy`` (tgwsproxy/install.sh, drop-in юнита), а
+#: прежний updater ставил в ``share/bin`` и проверял там же — «успех» при
+#: нетронутом рабочем бинаре. Надёжного контракта всех целей/версии/rollback
+#: нет, поэтому безопаснее явный manual-отказ до загрузки артефакта.
+TGWS_MANUAL_REASON = (
+    "обновление tg-ws-proxy из агента отключено: путь установки компонента "
+    "($HOME/.local/bin/tg-ws-proxy) не совпадает с прежним местом записи "
+    "агента; обновляйте через bypass-status/install.sh вручную"
+)
 
 _GITHUB_LATEST = "https://api.github.com/repos/{repo}/releases/latest"
 _USER_AGENT = "omavpn-agent"
@@ -476,21 +493,89 @@ def _safe_members_zip(archive: zipfile.ZipFile, dest: Path) -> None:
 
 
 def _safe_extract_tar(archive: tarfile.TarFile, dest: Path) -> None:
+    """Распаковать tar без выхода за каталог и без спецфайлов.
+
+    Проверки пути мало: симлинк/жёсткая ссылка внутри архива может указывать
+    наружу, а запись через неё проходит уже после проверки. Поэтому ссылки и
+    устройства отклоняем целиком, а распаковку отдаём ``filter="data"``
+    (Python 3.11.4+): он дополнительно чистит права и владельцев.
+    """
     root = dest.resolve()
     for member in archive.getmembers():
+        if member.issym() or member.islnk() or member.ischr() or member.isblk() \
+                or member.isfifo():
+            raise UpdateError(f"спецфайл в архиве: {member.name}")
         target = (dest / member.name).resolve()
         if root not in target.parents and target != root:
             raise UpdateError(f"небезопасный путь в архиве: {member.name}")
-    archive.extractall(dest)
+    if hasattr(tarfile, "data_filter"):
+        archive.extractall(dest, filter="data")
+    else:
+        archive.extractall(dest)
+
+
+def _update_lock_path(root: str | os.PathLike[str] | None) -> Path:
+    """Единый замок API/CLI: ``<cache>/omavpn/update.lock``."""
+    return paths.ensure_dir(paths.cache_dir(root)) / "update.lock"
+
+
+@contextmanager
+def _update_lock(
+    root: str | os.PathLike[str] | None,
+) -> Iterator[tuple[bool, str]]:
+    """Неблокирующий общий замок на изменяющие прогоны обновления.
+
+    Тот же файл, что и у CLI ``bin/omavpn-updater``: иначе API-обновление
+    компонента и CLI-прогон делали бы бэкапы/замены одного ``share``
+    параллельно. Один замок на все имена (а не ``update-<name>.lock``), чтобы
+    ``updates.update_all`` и ``updates.update_component`` не могли идти
+    одновременно. Вложенный захват запрещён: ``_outer_locked`` у
+    :func:`update_component` означает, что вызывающий уже держит замок.
+    """
+    if fcntl is None:
+        yield True, ""
+        return
+    try:
+        lock_path = _update_lock_path(root)
+        handle = lock_path.open("a+")
+    except OSError as exc:
+        yield False, f"замок обновления: {exc}"
+        return
+    acquired = False
+    try:
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            acquired = True
+        except OSError:
+            acquired = False
+        yield acquired, "" if acquired else "busy"
+    finally:
+        if acquired:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        handle.close()
 
 
 def _install_file(source: Path, target: Path) -> None:
+    """Поставить файл атомарно: старый бинарь не пропадает до успешной копии."""
     target.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(source, target)
+    fd, tmp = tempfile.mkstemp(prefix=f".{target.name}.", dir=str(target.parent))
+    os.close(fd)
     try:
-        os.chmod(target, 0o755)
+        shutil.copy2(source, tmp)
+        try:
+            os.chmod(tmp, 0o755)
+        except OSError:
+            pass
+        os.replace(tmp, target)
     except OSError:
-        pass
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def _default_installer(
@@ -505,8 +590,10 @@ def _default_installer(
     """
     share = _share_dir(root)
     if name == "tgws":
-        _install_file(artifact, share / "bin" / "tg-ws-proxy")
-        return {"ok": True, "version": ""}
+        # Прямой вызов установщика тоже не должен молча писать в share/bin:
+        # рабочий бинарь живёт в ~/.local/bin/tg-ws-proxy. Без проверенного
+        # контракта — manual-отказ, а не вторая реализация обновления.
+        raise UpdateError(TGWS_MANUAL_REASON)
     if name == "xray-core":
         staging = Path(tempfile.mkdtemp(prefix="omavpn-xray-", dir=str(_work_dir(root))))
         try:
@@ -521,7 +608,9 @@ def _default_installer(
         return {"ok": True, "version": ""}
     if name == "zapret":
         target = share / "zapret"
+        target.parent.mkdir(parents=True, exist_ok=True)
         staging = Path(tempfile.mkdtemp(prefix="omavpn-zapret-", dir=str(_work_dir(root))))
+        final: Path | None = None
         try:
             if zipfile.is_zipfile(artifact):
                 with zipfile.ZipFile(artifact) as archive:
@@ -529,11 +618,21 @@ def _default_installer(
             else:
                 with tarfile.open(artifact) as archive:
                     _safe_extract_tar(archive, staging)
-            if target.exists():
-                shutil.rmtree(target)
-            shutil.copytree(staging, target)
+            # Собираем готовый каталог на том же fs, что target, и только потом
+            # подменяем: сбой копирования не оставляет полупустой zapret.
+            final = Path(tempfile.mkdtemp(prefix=".omavpn-zapret-final-",
+                                          dir=str(target.parent)))
+            shutil.copytree(staging, final, dirs_exist_ok=True, symlinks=True)
+            try:
+                os.chmod(final, staging.stat().st_mode & 0o777)
+            except OSError:
+                pass
+            _swap_staged(final, target)
+            final = None
         finally:
             shutil.rmtree(staging, ignore_errors=True)
+            if final is not None:
+                shutil.rmtree(final, ignore_errors=True)
         return {"ok": True, "version": ""}
     if name == "program":
         return _run_project_installer(root)
@@ -548,7 +647,17 @@ def _project_root() -> Path:
 def _run_project_installer(root: str | os.PathLike[str] | None) -> dict[str, Any]:
     script = _project_root() / "install.sh"
     if not script.is_file():
-        raise UpdateError(f"установщик не найден: {script}")
+        # Из установленного пакета (~/.local/lib/omavpn_core) исходников и
+        # install.sh рядом нет. Запускать вместо него произвольный сценарий
+        # нельзя, поэтому честно просим ручное обновление: это не успех.
+        return {
+            "ok": False,
+            "manual": True,
+            "error": (
+                "обновление программы из установленной копии недоступно: "
+                f"нет {script}. Запустите install.sh из свежего репозитория вручную"
+            ),
+        }
     env = dict(os.environ)
     if root is not None:
         env["HOME"] = str(paths.root(root))
@@ -578,8 +687,10 @@ def _default_verify(
         binary = share / "bin" / "xray"
         return _binary_answers(binary, ["version"])
     if name == "tgws":
-        binary = share / "bin" / "tg-ws-proxy"
-        return binary.is_file() and os.access(binary, os.X_OK)
+        # Проверять share/bin бессмысленно: рабочий путь другой. Агент этот
+        # компонент не обновляет (TGWS_MANUAL_REASON), поэтому «успех» здесь
+        # запрещён даже для прямого вызова verify.
+        return False
     if name == "zapret":
         return (share / "zapret").exists()
     if name == "program":
@@ -613,14 +724,178 @@ def _binary_answers(binary: Path, args: list[str]) -> bool:
     return done.returncode == 0
 
 
-def _default_backup(name: str, root: str | os.PathLike[str] | None) -> Path | None:
-    """Копия рабочего каталога перед установкой; нет каталога — бэкапа нет."""
-    source = _share_dir(root)
-    if not source.is_dir():
-        return None
-    target = _work_dir(root) / f"backup-{name}-{int(time.time())}"
-    shutil.copytree(source, target)
-    return target
+def _component_targets(
+    name: str,
+    root: str | os.PathLike[str] | None,
+) -> list[Path]:
+    """Что именно мутирует установщик компонента — только эти пути.
+
+    Никакого «всего share»: иначе откат одного компонента затирал бы чужие
+    файлы и компоненты, которых установка не касалась.
+    """
+    home = paths.root(root)
+    share = _share_dir(root)
+    if name == "tgws":
+        return [share / "bin" / "tg-ws-proxy"]
+    if name == "xray-core":
+        return [share / "bin" / "xray"]
+    if name == "zapret":
+        return [share / "zapret"]
+    if name == "program":
+        # install.sh сам транзакционен для runtime; здесь — только те же
+        # файлы, которые он меняет в рамках своей транзакции. Юнит/плагин не
+        # трогаем: пользовательский юнит и QML живут отдельной жизнью.
+        return [
+            home / ".local" / "lib" / "omavpn_core",
+            home / ".local" / "bin" / "omavpn-agent",
+            home / ".local" / "bin" / "omavpnctl",
+        ]
+    raise UpdateError(f"нет набора целей для компонента {name!r}")
+
+
+def _unique_sibling(path: Path, prefix: str) -> Path:
+    """Свободное имя рядом с ``path`` (тот же fs)."""
+    n = 1
+    candidate = path.parent / f"{prefix}{os.getpid()}-{int(time.time())}"
+    while os.path.lexists(candidate):
+        candidate = path.parent / f"{prefix}{os.getpid()}-{int(time.time())}-{n}"
+        n += 1
+    return candidate
+
+
+def _path_within(path: Path, base: Path) -> bool:
+    """Лексическая проверка: цель не выходит за ``base`` (без symlink-resolve)."""
+    root = os.path.abspath(str(base))
+    target = os.path.abspath(str(path))
+    return target == root or target.startswith(root + os.sep)
+
+
+def _remove_path(path: Path) -> None:
+    if os.path.islink(path) or os.path.isfile(path):
+        os.unlink(path)
+    elif os.path.isdir(path):
+        shutil.rmtree(path)
+
+
+def _swap_staged(staged: Path, target: Path) -> None:
+    """Атомарно поставить ``staged`` на место ``target``, сохранив старый до успеха."""
+    old: Path | None = None
+    if os.path.lexists(target):
+        old = _unique_sibling(target, ".omavpn-restore-old-")
+        os.replace(target, old)
+    try:
+        os.replace(staged, target)
+    except OSError:
+        if old is not None:
+            try:
+                os.replace(old, target)
+            except OSError:
+                pass
+        raise
+    if old is not None:
+        try:
+            _remove_path(old)
+        except OSError:
+            # Новая цель уже на месте; старую копию уберём best-effort.
+            pass
+
+
+def _restore_file(source: Path, target: Path) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{target.name}.restore-", dir=str(target.parent))
+    os.close(fd)
+    temp = Path(tmp)
+    try:
+        shutil.copy2(source, temp)
+        try:
+            os.chmod(temp, source.stat().st_mode & 0o777)
+        except OSError:
+            pass
+        _swap_staged(temp, target)
+    except OSError:
+        try:
+            os.unlink(temp)
+        except OSError:
+            pass
+        raise
+
+
+def _restore_dir(source: Path, target: Path) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    stage = Path(tempfile.mkdtemp(prefix=".omavpn-restore-", dir=str(target.parent)))
+    try:
+        shutil.copytree(source, stage, dirs_exist_ok=True, symlinks=True)
+        try:
+            os.chmod(stage, source.stat().st_mode & 0o777)
+        except OSError:
+            pass
+        _swap_staged(stage, target)
+    except (OSError, shutil.Error):
+        shutil.rmtree(stage, ignore_errors=True)
+        raise
+
+
+def _restore_link(link: str, target: Path) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temp = _unique_sibling(target, ".omavpn-restore-link-")
+    os.symlink(link, temp)
+    try:
+        _swap_staged(temp, target)
+    except OSError:
+        try:
+            os.unlink(temp)
+        except OSError:
+            pass
+        raise
+
+
+def _default_backup(name: str, root: str | os.PathLike[str] | None) -> Path:
+    """Узкий бэкап целей компонента; отсутствие цели — тоже состояние.
+
+    Возвращается каталог с ``manifest.json`` всегда, даже если целей ещё нет:
+    тогда откат знает, что новый файл надо удалить, а не «бэкапа не было».
+    Неудачное копирование — исключение до установки; рабочие файлы не тронуты.
+    """
+    targets = _component_targets(name, root)
+    base = _work_dir(root) / f"backup-{name}-{int(time.time())}-{os.getpid()}"
+    n = 1
+    while base.exists():
+        base = _work_dir(root) / f"backup-{name}-{int(time.time())}-{os.getpid()}-{n}"
+        n += 1
+    files = base / "files"
+    files.mkdir(parents=True, exist_ok=False)
+    manifest: dict[str, Any] = {"name": name, "targets": []}
+    try:
+        for index, target in enumerate(targets):
+            entry: dict[str, Any] = {
+                "path": str(target),
+                "index": index,
+                "existed": False,
+                "kind": "",
+                "link": "",
+            }
+            if os.path.islink(target):
+                entry.update(existed=True, kind="symlink",
+                             link=os.readlink(target))
+            elif os.path.isdir(target):
+                entry.update(existed=True, kind="dir")
+                shutil.copytree(target, files / str(index), symlinks=True)
+            elif os.path.isfile(target):
+                entry.update(existed=True, kind="file")
+                shutil.copy2(target, files / str(index))
+            elif os.path.lexists(target):
+                raise UpdateError(
+                    f"бэкап {target}: неподдерживаемый тип (не файл/каталог/симлинк)"
+                )
+            manifest["targets"].append(entry)
+        (base / "manifest.json").write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+    except Exception:
+        shutil.rmtree(base, ignore_errors=True)
+        raise
+    return base
 
 
 def _default_restore(
@@ -628,13 +903,51 @@ def _default_restore(
     backup: Path | None,
     root: str | os.PathLike[str] | None,
 ) -> bool:
-    if backup is None or not Path(backup).is_dir():
+    """Вернуть только цели из manifest; backup при сбое не удаляется."""
+    if backup is None:
         return False
-    target = _share_dir(root)
-    if target.exists():
-        shutil.rmtree(target)
-    shutil.copytree(backup, target)
-    return True
+    base = Path(backup)
+    try:
+        manifest = json.loads((base / "manifest.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    entries = manifest.get("targets") if isinstance(manifest, dict) else None
+    if not isinstance(entries, list):
+        return False
+    root_path = paths.root(root)
+    ok = True
+    for entry in reversed(entries):
+        try:
+            if not isinstance(entry, dict):
+                ok = False
+                continue
+            raw_target = str(entry.get("path") or "")
+            if not raw_target:
+                ok = False
+                continue
+            target = Path(raw_target)
+            if target == root_path or not _path_within(target, root_path):
+                # Ни корень, ни путь наружу: манифест не должен уметь
+                # удалить/перезаписать весь HOME или чужой каталог.
+                ok = False
+                continue
+            if not entry.get("existed"):
+                _remove_path(target)
+                continue
+            index = entry.get("index")
+            source = base / "files" / str(index)
+            kind = str(entry.get("kind") or "")
+            if kind == "file":
+                _restore_file(source, target)
+            elif kind == "dir":
+                _restore_dir(source, target)
+            elif kind == "symlink":
+                _restore_link(str(entry.get("link") or ""), target)
+            else:
+                ok = False
+        except (OSError, shutil.Error):
+            ok = False
+    return ok
 
 
 def _failure(
@@ -643,14 +956,25 @@ def _failure(
     *,
     failed: list[str] | None = None,
     rolled_back: list[str] | None = None,
+    busy: bool = False,
+    manual: bool = False,
 ) -> dict[str, Any]:
-    return {
+    result = {
         "ok": False,
         "updated": [],
         "failed": list(failed or []) + [name],
         "rolled_back": list(rolled_back or []),
         "errors": {name: reason},
     }
+    if busy:
+        # Отдельный признак: это не сбой установки, а честный отказ второму
+        # вызову, пока первый ещё держит замок.
+        result["busy"] = True
+    if manual:
+        # Не «обновлено»: из установленной копии нет доверенного установщика,
+        # нужен ручной запуск install.sh из репозитория.
+        result["manual"] = True
+    return result
 
 
 def update_component(
@@ -664,6 +988,7 @@ def update_component(
     restore: Callable[..., Any] | None = None,
     url: str | None = None,
     sha256: str | None = None,
+    _outer_locked: bool = False,
 ) -> dict[str, Any]:
     """Скачать и поставить один компонент (или ``program``) с откатом.
 
@@ -671,10 +996,78 @@ def update_component(
     ``backup(name, root)``, ``installer(name, artifact, root)``,
     ``verify(name, root)``, ``restore(name, backup, root)``. Возврат callback'ов
     приводится через :func:`_ok`; причина — из ``error``/``reason``/``message``.
+
+    Замок берётся до загрузки и держится через бэкап, установку, проверку и
+    откат: второй вызов получает ``{"ok": false, "busy": true}``, а не
+    начинает второй бэкап поверх чужой установки. ``_outer_locked`` —
+    внутренний флаг для :func:`update_all`, который уже держит общий замок.
     """
     name = str(name or "").strip()
     if name not in COMPONENTS and name != "program":
         return _failure(name or "?", f"неизвестный компонент: {name!r}")
+
+    def run_locked() -> dict[str, Any]:
+        return _update_component_locked(
+            name,
+            root=root,
+            installer=installer,
+            downloader=downloader,
+            verify=verify,
+            backup=backup,
+            restore=restore,
+            url=url,
+            sha256=sha256,
+        )
+
+    if _outer_locked:
+        # Вызывающий (update_all) уже держит общий замок; повторный flock на
+        # том же файле не рекурсивен и привёл бы к самоблокировке.
+        return run_locked()
+    with _update_lock(root) as (acquired, reason):
+        if not acquired:
+            if reason == "busy":
+                return _failure(
+                    name, "уже идёт обновление компонентов (update.lock)",
+                    busy=True,
+                )
+            # Не смогли открыть файл замка (нет прав/диска) — установку не
+            # начинаем: без замка возможен второй установщик поверх бэкапа.
+            return _failure(name, reason)
+        return run_locked()
+
+
+def _update_component_locked(
+    name: str,
+    *,
+    root: str | os.PathLike[str] | None = None,
+    installer: Callable[..., Any] | None = None,
+    downloader: Callable[..., Any] | None = None,
+    verify: Callable[..., Any] | None = None,
+    backup: Callable[..., Any] | None = None,
+    restore: Callable[..., Any] | None = None,
+    url: str | None = None,
+    sha256: str | None = None,
+) -> dict[str, Any]:
+    """Тело установки; вызывающий уже держит замок обновления."""
+    name = str(name or "").strip()
+    if name not in COMPONENTS and name != "program":
+        return _failure(name or "?", f"неизвестный компонент: {name!r}")
+
+    if name == "tgws":
+        # До url/кэша/скачивания/бэкапа/записи: ложный успех недопустим.
+        return _failure(name, TGWS_MANUAL_REASON, manual=True)
+
+    if name == "program" and installer is None:
+        script = _project_root() / "install.sh"
+        if not script.is_file():
+            # Не качаем и не трогаем share: из установленного пакета
+            # доверенного установщика рядом нет.
+            return _failure(
+                name,
+                "обновление программы из установленной копии недоступно: "
+                f"нет {script}. Запустите install.sh из свежего репозитория вручную",
+                manual=True,
+            )
 
     if url is None or sha256 is None:
         snapshot = cached(root)
@@ -723,6 +1116,10 @@ def update_component(
 
     if not _ok(installed):
         reason = _detail(installed) or "установщик вернул ошибку"
+        if isinstance(installed, dict) and installed.get("manual"):
+            # Ничего не меняли — откатывать нечего, и это не успешное
+            # обновление: пользователю нужен ручной install.sh.
+            return _failure(name, reason, manual=True)
         return _rollback(name, reason, backup_path, root, restore)
 
     check_run = verify or _default_verify
@@ -763,7 +1160,9 @@ def _rollback(
         if _ok(restored):
             rolled.append(name)
         else:
-            reason += "; откат не удался"
+            # Не скрываем, что именно осталось: путь к backup помогает
+            # восстановиться вручную, если авто-откат не удался.
+            reason += f"; откат не удался (backup: {backup_path})"
     return _failure(name, reason, rolled_back=rolled)
 
 
@@ -778,12 +1177,54 @@ def update_all(
     restore: Callable[..., Any] | None = None,
     force: bool = False,
 ) -> dict[str, Any]:
-    """Поставить всё устаревшее: компоненты из ``outdated`` и программу.
+    """Поставить всё устаревшее под общим замком.
 
-    Ничего не устарело — пустой успешный отчёт. Нет связи и ни одного
-    известного обновления — ``ok=False`` с текстом ошибки, а не ложное
-    «всё актуально».
+    Второй одновременный вызов (таймер и кнопка панели) сразу получает
+    ``{"ok": false, "busy": true}`` и ничего не скачивает: иначе два прогона
+    чередовали бы бэкапы и откаты одного и того же каталога.
     """
+    with _update_lock(root) as (acquired, reason):
+        if not acquired:
+            if reason == "busy":
+                return {
+                    "ok": False,
+                    "busy": True,
+                    "updated": [],
+                    "failed": [],
+                    "rolled_back": [],
+                    "errors": {"all": "уже идёт обновление компонентов (update.lock)"},
+                }
+            return {
+                "ok": False,
+                "updated": [],
+                "failed": [],
+                "rolled_back": [],
+                "errors": {"lock": reason},
+            }
+        return _update_all_locked(
+            root=root,
+            fetch=fetch,
+            installer=installer,
+            downloader=downloader,
+            verify=verify,
+            backup=backup,
+            restore=restore,
+            force=force,
+        )
+
+
+def _update_all_locked(
+    *,
+    root: str | os.PathLike[str] | None = None,
+    fetch: Callable[[str], Any] | None = None,
+    installer: Callable[..., Any] | None = None,
+    downloader: Callable[..., Any] | None = None,
+    verify: Callable[..., Any] | None = None,
+    backup: Callable[..., Any] | None = None,
+    restore: Callable[..., Any] | None = None,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Тело ``update_all``; общий замок уже удерживается."""
     info = check(root=root, fetch=fetch, force=force)
     names = [str(name) for name in info.get("outdated") or [] if name in COMPONENTS]
     program = info.get("program") if isinstance(info.get("program"), dict) else {}
@@ -812,10 +1253,17 @@ def update_all(
             verify=verify,
             backup=backup,
             restore=restore,
+            _outer_locked=True,
         )
         result["updated"].extend(single.get("updated") or [])
         result["failed"].extend(single.get("failed") or [])
         result["rolled_back"].extend(single.get("rolled_back") or [])
         result["errors"].update(single.get("errors") or {})
-    result["ok"] = not result["failed"]
+        if single.get("manual"):
+            result["manual"] = True
+        if single.get("busy"):
+            # Занятый компонент — не успех и не «нечего обновлять»: второй
+            # прогон должен увидеть явный отказ, а не ok=true без изменений.
+            result["busy"] = True
+    result["ok"] = not result["failed"] and not result.get("busy")
     return result

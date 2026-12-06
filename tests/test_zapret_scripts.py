@@ -153,7 +153,8 @@ def test_merge_replaces_only_same_protocol(tmp_path: Path):
     cfg = _write(tmp_path, "config", DEFAULT_OPT)
     tls_args = ["--filter-tcp=443", "--filter-l7=tls", "--payload=tls_client_hello",
                 "--lua-desync=NEW"]
-    done = _run("merge", str(cfg), *tls_args)
+    # Конфиг ниже — NFQWS2_OPT, поэтому merge обязан читать переменную v2.
+    done = _run("merge", str(cfg), *tls_args, env={"ZAPRET_FORCE_VERSION": "2"})
     assert done.returncode == 0, done.stderr
     body = done.stdout
     assert "--lua-desync=NEW" in body
@@ -166,7 +167,8 @@ def test_merge_replaces_only_same_protocol(tmp_path: Path):
 def test_merge_keeps_tls_default_for_http_strategy(tmp_path: Path):
     cfg = _write(tmp_path, "config", DEFAULT_OPT)
     done = _run("merge", str(cfg), "--filter-tcp=80", "--filter-l7=http",
-                "--payload=http_req", "--lua-desync=NEWHTTP")
+                "--payload=http_req", "--lua-desync=NEWHTTP",
+                env={"ZAPRET_FORCE_VERSION": "2"})
     assert done.returncode == 0, done.stderr
     assert "--lua-desync=NEWHTTP" in done.stdout
     assert "tcp_seq=-10000" in done.stdout

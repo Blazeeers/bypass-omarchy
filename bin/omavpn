@@ -333,6 +333,43 @@ _ctrl_lock = {"depth": 0}
 # Пауза между повторами захвата лока для быстрых операций (`--no-restart`).
 CTRL_LOCK_RETRY_DELAY = 0.2
 
+# Отдельный лок настроек: агент (omavpn_core.store.file_lock) берёт ровно этот
+# файл. ctrl.lock защищает запуск/остановку VPN и не годится для settings.json:
+# `status` и `route set` читают/пишут настройки без управления туннелем.
+SETTINGS_LOCK = CONF / "settings.json.lock"
+_settings_lock_depth = {"depth": 0}
+
+
+@contextlib.contextmanager
+def settings_lock():
+    """Эксклюзивный лок вокруг чтения-изменения-записи settings.json.
+
+    Блокировка только на `save_json` не помогает: два процесса успевают
+    прочитать одну версию, и второй затирает правку первого. Глубина нужна,
+    чтобы вложенный вызов set_settings не ждал собственный flock (flock не
+    рекурсивен).
+    """
+    if _settings_lock_depth["depth"]:
+        _settings_lock_depth["depth"] += 1
+        try:
+            yield
+        finally:
+            _settings_lock_depth["depth"] -= 1
+        return
+    CONF.mkdir(parents=True, exist_ok=True)
+    fd = os.open(SETTINGS_LOCK, os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    _settings_lock_depth["depth"] = 1
+    try:
+        yield
+    finally:
+        _settings_lock_depth["depth"] = 0
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(fd)
+
 
 @contextlib.contextmanager
 def ctrl_lock(retries: int = 0):
@@ -1440,9 +1477,11 @@ def singbox_stack(value) -> str:
 
 
 def set_settings(**kw) -> dict:
-    s = settings()
-    s.update(kw)
-    save_json(SETTINGS, s)
+    # Чтение и запись под одним локом: агент пишет тот же файл.
+    with settings_lock():
+        s = settings()
+        s.update(kw)
+        save_json(SETTINGS, s)
     return s
 
 
@@ -1885,11 +1924,14 @@ def update_sub() -> list:
     if previous != configs:
         save_json(SUBFILE, {"updated": time.time(), "configs": configs})
     # Настройки пересохраняем только при фактическом изменении: новый файл или
-    # недостающие ключи умолчаний — уже изменение, тогда пишем.
-    s = settings()
-    current = load_json(SETTINGS, None)
-    if not isinstance(current, dict) or current != s:
-        save_json(SETTINGS, s)
+    # недостающие ключи умолчаний — уже изменение, тогда пишем. Сравнение и
+    # запись — под межпроцессным локом, иначе агент успевает записать свою
+    # правку между ними, и мы возвращаем старое значение.
+    with settings_lock():
+        s = settings()
+        current = load_json(SETTINGS, None)
+        if not isinstance(current, dict) or current != s:
+            save_json(SETTINGS, s)
     return configs
 
 
@@ -3714,9 +3756,11 @@ def choose(profile_index: int | None = None, node_index: int | None = None,
     except BaseException as exc:
         # Кривой выбор не должен «прилипнуть»: возвращаем настройки как было. Но
         # только если файл всё ещё наш: параллельный процесс (guard, аудит) мог
-        # записать своё, и его решение затирать нельзя.
-        if settings() == written:
-            save_json(SETTINGS, previous)
+        # записать своё, и его решение затирать нельзя. Сравнение и откат — под
+        # одним локом, иначе чужая правка проскочит между ними.
+        with settings_lock():
+            if settings() == written:
+                save_json(SETTINGS, previous)
         # Best-effort возврат туннеля на прежнем выборе. Исходную ошибку не
         # маскируем: она уходит наверх как была, а неудача восстановления — в
         # stderr и в атрибут исключения `restore_failed` (вызывающий может
