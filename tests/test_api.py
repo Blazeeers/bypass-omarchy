@@ -101,6 +101,7 @@ def test_stub_methods_return_not_implemented(agent):
 
 
 def test_service_methods_dispatch_and_validate(agent, monkeypatch):
+    monkeypatch.setenv("OMAVPN_ZAPRET_UNIT", "zapret.service")
     """Ф8: методы отвечают, валидируют params и не зовут реальный systemctl."""
     import subprocess
 
@@ -708,3 +709,21 @@ def test_uninstall_with_settings_keeps_data_when_v4_absent(agent):
 def test_uninstall_validates_with_settings(agent):
     bad = rpc(agent.socket_path, "app.uninstall", {"with_settings": "yes"})
     assert bad["error"]["code"] == -32602
+
+
+def test_wizard_quick_setup_runs_and_tolerates_zapret_failure(tmp_path, monkeypatch):
+    from omavpn_core import actions as actions_mod, vpn as vpn_mod
+
+    monkeypatch.setattr(vpn_mod, "on", lambda **k: {"ok": True})
+    monkeypatch.setattr(actions_mod, "zapret", lambda op: {"ok": False, "error": "needs_privileges"})
+
+    inst = Api(root=tmp_path)
+    res = inst._wizard_quick_setup({"preset": "just"})
+
+    by_id = {s["id"]: s for s in res["steps"]}
+    assert by_id["preset"]["ok"] is True
+    assert by_id["vpn"]["ok"] is True
+    assert by_id["autoconnect"]["ok"] is True
+    assert by_id["zapret"]["ok"] is False          # права недоступны — не фатально
+    assert res["ok"] is True
+    assert res["wizard"]["needed"] is False         # мастер закрыт

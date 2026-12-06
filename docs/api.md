@@ -51,6 +51,7 @@ updates, jobs, net, fsm, netmap, degraded`. Секреты (ссылки `vless:
 ### Сервисы и маршруты
 | Метод | Назначение |
 |---|---|
+| `wizard.quick_setup {subscription?, preset?}` | мастер «в один клик»: подписка → пресет → VPN → обход DPI → автостарт → finish; отчёт по шагам |
 | `zapret.start/stop/restart` | управление юнитом zapret: `zapret2.service` при наличии, иначе `zapret.service` (override — `OMAVPN_ZAPRET_UNIT`); при отказе — `needs_privileges`, без pkexec |
 | `zapret.set {strategy}`, `zapret.rescan` | стратегия / запрос автотюна |
 | `tgws.start/restart` | user-юнит `tg-ws-proxy` |

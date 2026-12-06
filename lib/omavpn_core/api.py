@@ -103,6 +103,7 @@ WIZARD_METHODS = frozenset(
         "wizard.skip",
         "wizard.finish",
         "wizard.reset",
+        "wizard.quick_setup",
     }
 )
 
@@ -391,6 +392,8 @@ class Api:
         перезапуск агента не откатывал шаг.
         """
         current = state.load_state(self.root)
+        if method == "wizard.quick_setup":
+            return self._wizard_quick_setup(params)
         if method == "wizard.status":
             return wizard.status(current)
         if method == "wizard.reset":
@@ -417,6 +420,74 @@ class Api:
             raise RpcError(ERROR_CODES["invalid_params"], str(exc)) from None
         state.save_state(current, self.root)
         return result
+
+    def _wizard_quick_setup(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Мастер «в один клик»: подписка → пресет → VPN → zapret → автостарт.
+
+        Шаги независимы и терпимы к сбоям: что не вышло — пишем в отчёт, но
+        мастер всё равно закрываем, чтобы пользователь не застрял. Права на
+        системы (zapret) агенту могут быть недоступны — это отражается, но не
+        рвёт настройку VPN/маршрутов.
+        """
+        steps: list[dict[str, Any]] = []
+
+        def note(step_id: str, ok: bool, detail: str = "") -> None:
+            steps.append({"id": step_id, "ok": bool(ok), "detail": detail})
+
+        # 1. Подписка (необязательно, если уже задана).
+        sub = params.get("subscription")
+        if isinstance(sub, str) and sub.strip():
+            try:
+                res = vpn.subscription_set(sub.strip(), root=self.root)
+                note("subscription", bool(res.get("ok")),
+                     res.get("error") or ("сохранена" if res.get("ok") else ""))
+            except Exception as exc:  # noqa: BLE001
+                note("subscription", False, f"{type(exc).__name__}: {exc}")
+
+        # 2. Сценарий (пресет) — sane defaults для маршрутов.
+        preset_id = params.get("preset")
+        if not isinstance(preset_id, str) or not preset_id.strip():
+            preset_id = "just"
+        try:
+            settings = config.load_settings(self.root).data
+            applied = presets.apply(settings, preset_id.strip())
+            config.save_settings(settings, self.root)
+            note("preset", True, str(applied.get("title") or preset_id))
+        except Exception as exc:  # noqa: BLE001
+            note("preset", False, f"{type(exc).__name__}: {exc}")
+
+        # 3. Поднять VPN (идемпотентно: если уже идёт — не помешает).
+        try:
+            res = vpn.on(root=self.root)
+            note("vpn", bool(res.get("ok")), str(res.get("error") or ""))
+        except Exception as exc:  # noqa: BLE001
+            note("vpn", False, f"{type(exc).__name__}: {exc}")
+
+        # 4. Обход DPI (нужны права; сбой не фатален для настройки).
+        try:
+            res = actions.zapret("start")
+            note("zapret", bool(res.get("ok")),
+                 str(res.get("error") or res.get("reason") or ""))
+        except Exception as exc:  # noqa: BLE001
+            note("zapret", False, f"{type(exc).__name__}: {exc}")
+
+        # 5. Автозапуск при входе.
+        try:
+            settings = config.load_settings(self.root).data
+            settings["autoconnect"] = True
+            config.save_settings(settings, self.root)
+            note("autoconnect", True, "включён")
+        except Exception as exc:  # noqa: BLE001
+            note("autoconnect", False, f"{type(exc).__name__}: {exc}")
+
+        # 6. Закрыть мастер.
+        current = state.load_state(self.root)
+        report = wizard.finish(current)
+        state.save_state(current, self.root)
+
+        critical = {"preset", "vpn", "autoconnect"}
+        ok = all(s["ok"] for s in steps if s["id"] in critical)
+        return {"ok": ok, "steps": steps, "wizard": report}
 
     # --- службы, маршруты и мастер (Ф8) -----------------------------------
     @staticmethod

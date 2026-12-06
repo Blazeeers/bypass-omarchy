@@ -1,11 +1,8 @@
-// Мастер первого запуска (Ф5b): восемь шагов поверх панели.
+// Мастер «Быстрая настройка»: один экран, который реально настраивает систему
+// для нового пользователя — подписка → сценарий → VPN → обход DPI → автостарт.
 //
-// Состояние и переходы — в lib/omavpn_core/wizard.py; здесь только показ и
-// вызовы wizard.status/next/back/skip/finish/reset. Шаг «Стратегия»
-// пропустить нельзя — кнопка «Пропустить» на нём скрыта.
-//
-// preview: true — демо без invoke: шаги листаются локально, Backend не
-// зовётся, настройки и агент не трогаются.
+// Вся работа — в бэкенде (api.wizard.quick_setup), здесь только ввод и показ
+// отчёта. Это надёжнее, чем цепочка вызовов в QML, и тестируется в Python.
 import QtQuick
 import qs.Commons
 import qs.Commons as Commons
@@ -15,404 +12,243 @@ Item {
 
   property bool opened: false
   property bool preview: false
-  // {ok, step, index, total, steps, done, skipped, needed, finished}
   property var previewModel: null
-
-  property string step: "transfer"
-  property int stepIndex: 0
-  property int total: 8
-  property var steps: ["transfer", "components", "vpn", "telegram",
-                       "profiles", "strategy", "verify", "autostart"]
-  property var doneSteps: []
-  property var skippedSteps: []
-  property bool needed: true
-  property bool finished: false
-  property string errorText: ""
-
   signal closed()
+  // Совместимость с демо/логами: мастер теперь одноэкранный.
+  readonly property string step: "quick"
+  readonly property int stepIndex: 0
+  readonly property int total: 1
 
-  // Заголовки и описания шагов. Идентификаторы — из wizard.STEPS.
-  readonly property var meta: ({
-    transfer: {
-      title: "Перенос настроек",
-      desc: "Вставьте JSON файла переноса из другого профиля или пропустите "
-        + "шаг: текущие настройки останутся как есть."
-    },
-    components: {
-      title: "Компоненты",
-      desc: "Проверим sing-box, zapret и tg-ws-proxy. Недостающее поставим "
-        + "после мастера, ничего не ломая."
-    },
-    vpn: {
-      title: "VPN и подписка",
-      desc: "Импорт подписки и подбор ближайшего сервера. Если уже настроено — "
-        + "пропустите, ничего не изменится."
-    },
-    telegram: {
-      title: "Telegram",
-      desc: "Проверим маршрут Telegram и локальный прокси, без лишних "
-        + "перезапусков канала."
-    },
-    profiles: {
-      title: "Профили",
-      desc: "Включите наборы маршрутов для игр, стримов и загрузок. Сейчас их "
-        + "можно не трогать — добавите позже."
-    },
-    strategy: {
-      title: "Стратегия",
-      desc: "Решите, что идёт через VPN, а что — через обход DPI. Подбор "
-        + "стратегии пропустить нельзя: без него обход не работает."
-    },
-    verify: {
-      title: "Проверки",
-      desc: "Прогоним YouTube, Discord и Telegram и покажем результат по "
-        + "каждому пункту."
-    },
-    autostart: {
-      title: "Автозапуск",
-      desc: "Включите агент при входе в систему — и обход будет подниматься "
-        + "сам. Это последний шаг."
-    }
-  })
-  readonly property var currentMeta: root.meta[String(root.step)]
-    || ({ title: "Мастер настройки", desc: "" })
+  anchors.fill: parent
+  visible: opened
 
-  readonly property bool canBack: !root.finished && root.stepIndex > 0
-  readonly property bool canSkip: !root.finished && root.step !== "strategy"
-  readonly property bool lastStep: root.stepIndex >= root.total - 1
+  // --- состояние формы -------------------------------------------------
+  property string subUrl: ""
+  property string presetId: "just"
+  property bool busy: false
+  property bool done: false
+  property string report: ""
+  property bool reportOk: false
+
+  readonly property var presetsList: [
+    { id: "just", t: "Просто работает" },
+    { id: "games", t: "Игры" },
+    { id: "streams", t: "Стримы" },
+    { id: "max", t: "Максимум" }
+  ]
 
   readonly property string fontFamily: Style.font.family
   readonly property color fg: Commons.Color.foreground
   readonly property color accent: Commons.Color.accent
-  readonly property color muted: Commons.Color.muted
+  readonly property color bg: Commons.Color.background
   readonly property color dim: Qt.darker(root.fg, 1.55)
-  readonly property color hairline: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.14)
+  readonly property color hairline: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.16)
 
-  visible: root.opened
   onOpenedChanged: {
-    if (root.opened) root.refresh()
+    if (root.opened) {
+      root.done = false
+      root.report = ""
+      root.busy = false
+    }
   }
-  Component.onCompleted: root.refresh()
 
-  // --- переходы ---------------------------------------------------------
-  function refresh() {
-    root.errorText = ""
+  // Запуск автоматической настройки (или демо-заглушка в preview).
+  function configure() {
+    if (root.busy) return
     if (root.preview) {
-      root.applyPreview()
+      root.done = true
+      root.reportOk = true
+      root.report = "preview: настроено (демо)"
       return
     }
-    Backend.invoke("wizard.status", {}, function(result, error) {
+    root.busy = true
+    root.report = ""
+    Backend.invoke("wizard.quick_setup",
+                   { subscription: root.subUrl, preset: root.presetId },
+                   function(result, error) {
+      root.busy = false
+      root.done = true
       if (error) {
-        root.errorText = error
+        root.reportOk = false
+        root.report = "Ошибка: " + error
         return
       }
-      if (result && result.ok === false) {
-        root.errorText = String(result.error || "состояние мастера не получено")
-        return
+      var lines = []
+      var steps = (result && result.steps) ? result.steps : []
+      for (var i = 0; i < steps.length; i++) {
+        var s = steps[i]
+        lines.push((s.ok ? "✓ " : "✗ ") + root.stepName(s.id)
+                   + (s.detail ? " — " + s.detail : ""))
       }
-      root.applyReport(result)
+      root.reportOk = (result && result.ok === true)
+      root.report = lines.join("\n")
     })
   }
 
-  function applyReport(report) {
-    if (!report || typeof report !== "object") return
-    if (Array.isArray(report.steps) && report.steps.length > 0) root.steps = report.steps
-    if (report.step !== undefined && report.step !== null) root.step = String(report.step)
-    root.stepIndex = Number(report.index || 0)
-    root.total = Number(report.total || root.steps.length || 8)
-    root.doneSteps = Array.isArray(report.done) ? report.done : []
-    root.skippedSteps = Array.isArray(report.skipped) ? report.skipped : []
-    if (typeof report.needed === "boolean") root.needed = report.needed
-    root.finished = report.finished === true
+  function stepName(id) {
+    if (id === "subscription") return "Подписка"
+    if (id === "preset") return "Сценарий маршрутов"
+    if (id === "vpn") return "Подключение VPN"
+    if (id === "zapret") return "Обход DPI"
+    if (id === "autoconnect") return "Автозапуск"
+    return String(id)
   }
 
-  function applyPreview() {
-    var model = root.previewModel
-    if (!model || typeof model !== "object") return
-    root.applyReport(model)
-    console.log("Wizard preview: step=" + root.step + " " + (root.stepIndex + 1)
-      + "/" + root.total + " done=" + root.doneSteps.length
-      + " skipped=" + root.skippedSteps.length)
-  }
+  function close() { root.closed() }
 
-  function localAdvance() {
-    var list = root.steps
-    var done = root.doneSteps.slice()
-    if (done.indexOf(String(root.step)) < 0) done.push(String(root.step))
-    root.doneSteps = done
-    if (root.stepIndex >= list.length - 1) {
-      root.finished = true
-      root.needed = false
-      root.close()
-      return
-    }
-    root.stepIndex = root.stepIndex + 1
-    root.step = String(list[root.stepIndex])
-  }
-
-  function goNext() {
-    if (root.finished) return
-    root.errorText = ""
-    if (root.preview) {
-      root.localAdvance()
-      return
-    }
-    var current = root.step
-    Backend.invoke("wizard.next", { step: current }, function(result, error) {
-      if (error) {
-        root.errorText = error
-        return
-      }
-      if (result && result.ok === false) {
-        root.errorText = String(result.error || "шаг не принят")
-        return
-      }
-      root.applyReport(result)
-      if (root.finished) root.close()
-    })
-  }
-
-  function goBack() {
-    if (!root.canBack) return
-    root.errorText = ""
-    if (root.preview) {
-      root.stepIndex = root.stepIndex - 1
-      root.step = String(root.steps[root.stepIndex])
-      return
-    }
-    var current = root.step
-    Backend.invoke("wizard.back", { step: current }, function(result, error) {
-      if (error) {
-        root.errorText = error
-        return
-      }
-      if (result && result.ok === false) {
-        root.errorText = String(result.error || "назад нельзя")
-        return
-      }
-      root.applyReport(result)
-    })
-  }
-
-  function doSkip() {
-    if (!root.canSkip) return
-    root.errorText = ""
-    if (root.preview) {
-      var skipped = root.skippedSteps.slice()
-      if (skipped.indexOf(String(root.step)) < 0) skipped.push(String(root.step))
-      root.skippedSteps = skipped
-      root.localAdvance()
-      return
-    }
-    var current = root.step
-    Backend.invoke("wizard.skip", { step: current }, function(result, error) {
-      if (error) {
-        root.errorText = error
-        return
-      }
-      if (result && result.ok === false) {
-        root.errorText = String(result.error || "шаг нельзя пропустить")
-        return
-      }
-      root.applyReport(result)
-      if (root.finished) root.close()
-    })
-  }
-
-  function close() {
-    root.opened = false
-    root.closed()
-  }
-
-  function stepColor(index) {
-    if (index === root.stepIndex) return root.accent
-    var id = String(root.steps[index])
-    if (root.doneSteps.indexOf(id) >= 0) return Qt.rgba(root.accent.r, root.accent.g,
-                                                       root.accent.b, 0.65)
-    if (root.skippedSteps.indexOf(id) >= 0) return root.muted
-    return root.hairline
-  }
-
-  function stepLabel(index) {
-    var item = root.meta[String(root.steps[index])]
-    return item ? String(item.title) : String(root.steps[index])
-  }
-
-  // --- кнопка мастера ---------------------------------------------------
-  component WizardButton: Rectangle {
-    id: button
-    property string label: ""
-    property bool primary: false
-    signal activated()
-
-    implicitWidth: Math.max(Style.space(72), buttonLabel.implicitWidth + Style.space(20))
-    implicitHeight: Style.space(28)
-    width: implicitWidth
-    height: implicitHeight
-    radius: Style.cornerRadius > 0 ? Style.space(7) : 0
-    color: button.primary ? Style.selectedFillFor(Commons.Color.foreground, Commons.Color.accent)
-      : (buttonHover.containsMouse
-         ? Style.hoverFillFor(Commons.Color.foreground, Commons.Color.accent)
-         : "transparent")
-    border.width: button.primary ? 0 : 1
-    border.color: Qt.rgba(Commons.Color.foreground.r, Commons.Color.foreground.g,
-                          Commons.Color.foreground.b, 0.16)
-
-    Behavior on color { ColorAnimation { duration: Style.duration(120) } }
-
-    Text {
-      id: buttonLabel
-      anchors.centerIn: parent
-      text: button.label
-      textFormat: Text.PlainText
-      color: button.primary ? Commons.Color.accent : Commons.Color.foreground
-      font.family: Style.font.family
-      font.pixelSize: Style.font.bodySmall
-      font.bold: button.primary
-    }
-
-    MouseArea {
-      id: buttonHover
-      anchors.fill: parent
-      hoverEnabled: true
-      cursorShape: Qt.PointingHandCursor
-      onClicked: button.activated()
-    }
-  }
-
-  // --- фон и содержимое -------------------------------------------------
+  // --- фон (ловит клики) -------------------------------------------------
   Rectangle {
     anchors.fill: parent
-    color: Commons.Color.background
-    border.width: 0
+    color: Qt.rgba(0, 0, 0, 0.5)
+    MouseArea { anchors.fill: parent }
   }
 
-  Column {
-    id: content
-    anchors.left: parent.left
-    anchors.right: parent.right
-    anchors.top: parent.top
-    anchors.bottom: footer.top
-    anchors.margins: Style.space(16)
-    anchors.bottomMargin: Style.space(10)
-    spacing: Style.space(10)
+  // --- карточка ---------------------------------------------------------
+  Rectangle {
+    anchors.centerIn: parent
+    width: Math.min(Style.space(430), root.width - Style.space(32))
+    height: Math.min(col.implicitHeight + Style.space(40), root.height - Style.space(32))
+    radius: Style.cornerRadius > 0 ? Style.space(14) : 0
+    color: root.bg
+    border.width: 1
+    border.color: root.hairline
 
-    Item {
-      width: parent.width
-      height: Math.max(headerTitle.implicitHeight, headerStep.implicitHeight)
+    Flickable {
+      anchors.fill: parent
+      anchors.margins: Style.space(20)
+      contentWidth: width
+      contentHeight: col.implicitHeight
+      clip: true
+      boundsBehavior: Flickable.StopAtBounds
 
-      Text {
-        id: headerTitle
-        anchors.left: parent.left
-        anchors.verticalCenter: parent.verticalCenter
-        text: "Мастер настройки"
-        textFormat: Text.PlainText
-        color: root.fg
-        font.family: root.fontFamily
-        font.pixelSize: Style.font.title
-        font.bold: true
-      }
+      Column {
+        id: col
+        width: parent.width
+        spacing: Style.space(12)
 
-      Text {
-        id: headerStep
-        anchors.right: parent.right
-        anchors.verticalCenter: parent.verticalCenter
-        text: "шаг " + Math.min(root.stepIndex + 1, root.total) + " из " + root.total
-        textFormat: Text.PlainText
-        color: root.dim
-        font.family: root.fontFamily
-        font.pixelSize: Style.font.caption
-      }
-    }
+        Text { text: "Быстрая настройка"; color: root.fg; font.bold: true
+               font.family: root.fontFamily; font.pixelSize: Style.font.title }
+        Text {
+          width: parent.width
+          text: "Вставь ссылку подписки, выбери сценарий и нажми «Настроить». "
+              + "Мастер сам подключит VPN, включит обход и автозапуск. "
+              + "Всё можно потом поменять во вкладке «Настройки»."
+          color: root.dim; wrapMode: Text.WordWrap
+          font.family: root.fontFamily; font.pixelSize: Style.font.caption
+        }
 
-    Row {
-      spacing: Style.space(5)
+        // Подписка
+        Text { text: "Ссылка подписки (если ещё нет)"; color: root.dim
+               font.family: root.fontFamily; font.pixelSize: Style.font.caption }
+        Rectangle {
+          width: parent.width; height: Style.space(38)
+          radius: Style.cornerRadius > 0 ? Style.space(8) : 0
+          color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.05)
+          border.width: 1; border.color: root.hairline
+          TextInput {
+            id: subInput
+            anchors.fill: parent; anchors.leftMargin: Style.space(10)
+            anchors.rightMargin: Style.space(10)
+            verticalAlignment: TextInput.AlignVCenter
+            color: root.fg; font.family: root.fontFamily
+            font.pixelSize: Style.font.bodySmall
+            selectByMouse: true
+            text: root.subUrl
+            onTextChanged: root.subUrl = text
+            clip: true
+            Text {
+              anchors.verticalCenter: parent.verticalCenter
+              visible: subInput.text.length === 0
+              text: "https://…  (можно пропустить, если подписка уже задана)"
+              color: root.dim; font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+            }
+          }
+        }
 
-      Repeater {
-        model: root.total
+        // Сценарий
+        Text { text: "Сценарий"; color: root.dim
+               font.family: root.fontFamily; font.pixelSize: Style.font.caption }
+        Flow {
+          width: parent.width; spacing: Style.space(8)
+          Repeater {
+            model: root.presetsList
+            delegate: Rectangle {
+              required property var modelData
+              readonly property bool active: root.presetId === modelData.id
+              height: Style.space(30)
+              width: ptext.implicitWidth + Style.space(20)
+              radius: height / 2
+              color: active ? Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.18)
+                            : Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.05)
+              border.width: 1
+              border.color: active ? root.accent : root.hairline
+              Text { id: ptext; anchors.centerIn: parent; text: modelData.t
+                     color: active ? root.accent : root.fg
+                     font.family: root.fontFamily; font.pixelSize: Style.font.caption }
+              MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                          onClicked: if (!root.busy && !root.done) root.presetId = modelData.id }
+            }
+          }
+        }
 
-        delegate: Rectangle {
-          id: dot
-          required property int index
-          width: dot.index === root.stepIndex ? Style.space(18) : Style.space(7)
-          height: Style.space(7)
-          radius: height / 2
-          color: root.stepColor(dot.index)
+        // Отчёт
+        Rectangle {
+          visible: root.done && root.report !== ""
+          width: parent.width
+          height: reportText.implicitHeight + Style.space(16)
+          radius: Style.cornerRadius > 0 ? Style.space(8) : 0
+          color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.04)
+          border.width: 1
+          border.color: root.reportOk ? Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.5)
+                                      : Qt.rgba(0.9, 0.4, 0.4, 0.6)
+          Text {
+            id: reportText
+            anchors.left: parent.left; anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.margins: Style.space(10)
+            text: root.report; color: root.fg; wrapMode: Text.WordWrap
+            font.family: root.fontFamily; font.pixelSize: Style.font.caption
+          }
+        }
 
-          Behavior on width { NumberAnimation { duration: Style.duration(180) } }
-          Behavior on color { ColorAnimation { duration: Style.duration(180) } }
+        // Кнопки
+        Row {
+          width: parent.width; spacing: Style.space(8)
+          Rectangle {
+            height: Style.space(40); width: (col.width - Style.space(8)) / 2
+            radius: Style.cornerRadius > 0 ? Style.space(9) : 0
+            color: root.busy ? Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.10)
+                             : root.accent
+            opacity: root.busy ? 0.7 : 1
+            Text {
+              anchors.centerIn: parent
+              text: root.busy ? "Настраиваю…"
+                  : (root.done ? (root.reportOk ? "Готово" : "Закрыть")
+                               : "Настроить автоматически")
+              color: root.bg; font.bold: true
+              font.family: root.fontFamily; font.pixelSize: Style.font.bodySmall
+            }
+            MouseArea {
+              anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+              enabled: !root.busy
+              onClicked: { if (root.done) root.close(); else root.configure() }
+            }
+          }
+          Rectangle {
+            height: Style.space(40); width: (col.width - Style.space(8)) / 2
+            visible: !root.done
+            radius: Style.cornerRadius > 0 ? Style.space(9) : 0
+            color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.06)
+            border.width: 1; border.color: root.hairline
+            Text { anchors.centerIn: parent; text: "Позже"
+                   color: root.dim; font.family: root.fontFamily
+                   font.pixelSize: Style.font.bodySmall }
+            MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                        enabled: !root.busy; onClicked: root.close() }
+          }
         }
       }
-    }
-
-    Text {
-      width: parent.width
-      text: String(root.currentMeta.title)
-      textFormat: Text.PlainText
-      color: root.accent
-      font.family: root.fontFamily
-      font.pixelSize: Style.font.iconLarge
-      font.bold: true
-    }
-
-    Text {
-      width: parent.width
-      text: String(root.currentMeta.desc)
-      textFormat: Text.PlainText
-      color: root.fg
-      opacity: 0.9
-      font.family: root.fontFamily
-      font.pixelSize: Style.font.bodySmall
-      wrapMode: Text.WordWrap
-    }
-
-    Text {
-      width: parent.width
-      visible: root.step === "strategy"
-      text: "Стратегию нельзя пропустить — выберите сценарий в настройках "
-        + "после мастера."
-      textFormat: Text.PlainText
-      color: root.muted
-      font.family: root.fontFamily
-      font.pixelSize: Style.font.caption
-      wrapMode: Text.WordWrap
-    }
-
-    Text {
-      width: parent.width
-      visible: root.errorText !== ""
-      text: root.errorText
-      textFormat: Text.PlainText
-      color: Commons.Color.urgent
-      font.family: root.fontFamily
-      font.pixelSize: Style.font.caption
-      wrapMode: Text.WordWrap
-    }
-  }
-
-  Row {
-    id: footer
-    anchors.right: parent.right
-    anchors.bottom: parent.bottom
-    anchors.margins: Style.space(16)
-    spacing: Style.space(8)
-
-    WizardButton {
-      label: "Назад"
-      visible: root.canBack
-      onActivated: root.goBack()
-    }
-
-    WizardButton {
-      label: "Пропустить"
-      visible: root.canSkip
-      onActivated: root.doSkip()
-    }
-
-    WizardButton {
-      label: root.lastStep ? "Готово" : "Далее"
-      primary: true
-      onActivated: root.goNext()
     }
   }
 }

@@ -198,6 +198,7 @@ def test_telegram_mode_builds_command(monkeypatch):
 
 
 def test_zapret_needs_privileges_and_no_pkexec(monkeypatch):
+    monkeypatch.setenv("OMAVPN_ZAPRET_UNIT", "zapret.service")
     fake = FakeCommand(
         (
             1,
@@ -217,6 +218,7 @@ def test_zapret_needs_privileges_and_no_pkexec(monkeypatch):
 
 
 def test_zapret_restart_ok(monkeypatch):
+    monkeypatch.setenv("OMAVPN_ZAPRET_UNIT", "zapret.service")
     fake = FakeCommand((0, "", ""))
     monkeypatch.setattr(actions, "_run_command", fake)
 
