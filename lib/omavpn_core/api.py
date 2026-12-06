@@ -14,9 +14,13 @@
 восьми шагов): чтения синхронны, запись — через ``config.save_settings`` и
 ``state.save_state`` под ``root``. Ф6 добавляет ``history.get``,
 ``diagnose.get`` и ``checks.*`` (свои https/tcp-проверки): чтения синхронны,
-``checks.run`` — синхронно с короткими таймаутами. Всё, что относится к Ф7+,
-по-прежнему возвращает честную заглушку ``{"ok": false, "error":
-"not_implemented"}``: агент не должен делать вид, что умеет то, чего ещё нет.
+``checks.run`` — синхронно с короткими таймаутами. Ф7 добавляет
+``updates.*``, ``panic.disable_all`` и сеттеры поведения (``theme.set``,
+``autoconnect.set``, ``autoheal.set``, ``quiet.set``, ``youtube.via_vpn``,
+``discord.via``): сеть и установка инъектируются, тесты работают на фейках.
+Всё, что относится к Ф8+, по-прежнему возвращает честную заглушку
+``{"ok": false, "error": "not_implemented"}``: агент не должен делать вид, что
+умеет то, чего ещё нет.
 """
 
 from __future__ import annotations
@@ -34,11 +38,14 @@ from . import (
     config,
     diagnose,
     history,
+    panic,
     paths,
     presets,
     profiles,
+    secrets,
     state,
     transfer,
+    updater,
     vpn,
     wizard,
 )
@@ -69,10 +76,8 @@ _STUB_RESULT = {"ok": False, "error": "not_implemented"}
 #: Методы будущих фаз. Пока — заглушка, но имя уже занято контрактом.
 STUB_METHODS = frozenset(
     {
-        # чтение (Ф1/Ф6/Ф7)
+        # чтение (Ф1/Ф6)
         "health.get",
-        "updates.get",
-        # VPN (Ф2a) реализован в vpn.py и сюда не входит.
         # сервисы (Ф1/Ф4)
         "zapret.start",
         "zapret.stop",
@@ -89,23 +94,11 @@ STUB_METHODS = frozenset(
         "route.unset",
         "route.audit",
         "route.audit_apply",
-        "youtube.via_vpn",
         "telegram.mode",
         # профили (Ф3) реализованы в profiles.py и сюда не входят.
         # сценарии (Ф5) реализованы в presets.py и сюда не входят.
         # мастер (Ф5) реализован в wizard.py; вне его — только wizard.test.
         "wizard.test",
-        # сервис (Ф7)
-        "theme.set",
-        "autoconnect.set",
-        "autoheal.set",
-        "quiet.set",
-        # обновления (Ф7)
-        "updates.check",
-        "updates.update_all",
-        "updates.update_component",
-        # авария (Ф7)
-        "panic.disable_all",
     }
 )
 
@@ -156,6 +149,12 @@ class Api:
         jobs: JobManager | None = None,
         supervisor: Any = None,
         prober: checks.Prober | None = None,
+        fetch: Any = None,
+        installer: Any = None,
+        downloader: Any = None,
+        verify: Any = None,
+        panic_actions: dict[str, Any] | None = None,
+        probe: Any = None,
     ) -> None:
         self.root = root
         self.bus = bus if bus is not None else EventBus()
@@ -164,6 +163,14 @@ class Api:
         self.supervisor = supervisor
         #: Сетевые проверки ``checks.run``: в тестах подменяется фейком.
         self.prober = prober
+        #: Инъекции Ф7: сеть/установка/аварийное выключение. В тестах — фейки,
+        #: поэтому ни один вызов API не ходит в сеть и не трогает систему.
+        self.fetch = fetch
+        self.installer = installer
+        self.downloader = downloader
+        self.verify = verify
+        self.panic_actions = panic_actions
+        self.probe = probe
 
     # --- данные -----------------------------------------------------------
     def snapshot(self) -> dict[str, Any]:
@@ -174,7 +181,9 @@ class Api:
         current = state.load_state(self.root)
         settings = config.load_settings(self.root).data
         state.merge_intent(current, settings)
-        return current
+        # На границе API секретов быть не должно: ссылки, UUID и ключи
+        # маскируются даже в старом state, записанном до Ф7.
+        return secrets.redact_obj(current)
 
     # --- VPN (Ф2a) --------------------------------------------------------
     def _optional_index(self, params: dict[str, Any], key: str) -> int | None:
@@ -536,6 +545,119 @@ class Api:
                 ERROR_CODES["internal"], f"настройки не записаны: {exc}"
             ) from None
 
+    # --- настройки поведения (Ф7) ----------------------------------------
+    #: ``метод API`` → ключ в ``settings.json``.
+    BOOL_SETTINGS = {
+        "autoconnect.set": "autoconnect",
+        "autoheal.set": "autoheal",
+        "quiet.set": "quiet",
+        "youtube.via_vpn": "youtube_via_vpn",
+    }
+
+    def _bool_value(self, params: dict[str, Any], key: str) -> bool:
+        """Строгий bool: ``{"value": true}`` или ``{"<ключ>": true}``."""
+        if "value" in params:
+            value = params["value"]
+        elif "enabled" in params and key in ("youtube_via_vpn",):
+            value = params["enabled"]
+        else:
+            value = params.get(key)
+        if not isinstance(value, bool):
+            raise RpcError(
+                ERROR_CODES["invalid_params"], f"{key} должно быть true/false"
+            )
+        return value
+
+    def _settings_call(self, method: str, params: dict[str, Any]) -> Any:
+        """Записать одну настройку в ``settings.json`` с валидацией.
+
+        Настройки — декларация намерения; рантайм-состояние не пишется. Ошибка
+        валидации — ``invalid_params``: файл остаётся прежним.
+        """
+        settings = config.load_settings(self.root).data
+        if method == "theme.set":
+            value = params.get("value", params.get("theme"))
+            if value not in config.THEMES:
+                raise RpcError(
+                    ERROR_CODES["invalid_params"],
+                    f"theme={value!r}: нужно одно из {config.THEMES}",
+                )
+            settings["theme"] = value
+        elif method == "discord.via":
+            value = params.get(
+                "value", params.get("via", params.get("discord_via"))
+            )
+            if value not in config.DISCORD_PATHS:
+                raise RpcError(
+                    ERROR_CODES["invalid_params"],
+                    f"discord_via={value!r}: нужно одно из {config.DISCORD_PATHS}",
+                )
+            settings["discord_via"] = value
+        elif method in self.BOOL_SETTINGS:
+            key = self.BOOL_SETTINGS[method]
+            settings[key] = self._bool_value(params, key)
+            value = settings[key]
+        else:
+            raise RpcError(ERROR_CODES["method_not_found"], f"метод не найден: {method}")
+        try:
+            config.save_settings(settings, self.root)
+        except config.SettingsError as exc:
+            raise RpcError(
+                ERROR_CODES["internal"], f"настройки не записаны: {exc}"
+            ) from None
+        key = (
+            "theme"
+            if method == "theme.set"
+            else "discord_via"
+            if method == "discord.via"
+            else self.BOOL_SETTINGS[method]
+        )
+        return {"ok": True, key: value}
+
+    # --- обновления (Ф7) --------------------------------------------------
+    def _updates_call(self, method: str, params: dict[str, Any]) -> Any:
+        """Чтение кэша, проверка и установка — через :mod:`updater`.
+
+        Сеть и установка инъектируются в конструктор: веб-тесты и панель в
+        тестах не ходят в GitHub и ничего не ставят.
+        """
+        if method == "updates.get":
+            return updater.cached(self.root)
+        force = params.get("force", False)
+        if not isinstance(force, bool):
+            raise RpcError(ERROR_CODES["invalid_params"], "force должен быть true/false")
+        callbacks = {
+            "root": self.root,
+            "fetch": self.fetch,
+            "installer": self.installer,
+            "downloader": self.downloader,
+            "verify": self.verify,
+        }
+        if method == "updates.check":
+            return updater.check(
+                root=self.root, fetch=self.fetch, force=force
+            )
+        if method == "updates.update_all":
+            return updater.update_all(force=force, **callbacks)
+        if method == "updates.update_component":
+            name = params.get("name", params.get("id", params.get("component")))
+            if not isinstance(name, str) or not name.strip():
+                raise RpcError(
+                    ERROR_CODES["invalid_params"], "нужен строковый name компонента"
+                )
+            return updater.update_component(name.strip(), **callbacks)
+        raise RpcError(ERROR_CODES["method_not_found"], f"метод не найден: {method}")
+
+    # --- аварийное выключение (Ф7) ----------------------------------------
+    def _panic_call(self, method: str, params: dict[str, Any]) -> Any:
+        """«Отключить всё»: реальные действия только если не подменены."""
+        actions = (
+            self.panic_actions
+            if self.panic_actions is not None
+            else panic.default_actions(self.root)
+        )
+        return panic.disable_all(actions, self.root, probe=self.probe)
+
     # --- вызовы -----------------------------------------------------------
     def call(self, method: Any, params: Any = None) -> Any:
         """Выполнить метод. Ошибки — :class:`RpcError`."""
@@ -587,6 +709,12 @@ class Api:
             return self._diagnose_call(method, params)
         if method.startswith("checks."):
             return self._checks_call(method, params)
+        if method in self.BOOL_SETTINGS or method in ("theme.set", "discord.via"):
+            return self._settings_call(method, params)
+        if method.startswith("updates."):
+            return self._updates_call(method, params)
+        if method == "panic.disable_all":
+            return self._panic_call(method, params)
         if method in STUB_METHODS:
             return not_implemented()
         raise RpcError(ERROR_CODES["method_not_found"], f"метод не найден: {method}")

@@ -33,17 +33,20 @@ import logging
 import os
 import threading
 import time
+from pathlib import Path
 from typing import Any, Callable
 
-from . import activity, config, diagnose, fsm, history, netmap, netmem, state, status, traffic
+from . import activity, config, diagnose, fsm, history, netmap, netmem, secrets, state, status, traffic
 from .events import EventBus, state_event
 
 __all__ = [
     "Supervisor",
     "DEFAULT_REFRESH",
     "STATUS_SECTIONS",
+    "LOG_MAX_BYTES",
     "default_actions",
     "action_ok",
+    "rotate_log",
 ]
 
 log = logging.getLogger("omavpn.supervisor")
@@ -56,6 +59,28 @@ DEFAULT_TRAFFIC_INTERVAL = 1.0
 DEFAULT_HEALTH_INTERVAL = 600.0
 #: Период чтения журнала действий.
 DEFAULT_ACTIVITY_INTERVAL = 30.0
+#: Порог ротации ``agent.log``: 256 КБ (G8). Старый лог уходит в ``.1``.
+LOG_MAX_BYTES = 256 * 1024
+
+
+def rotate_log(path: str | os.PathLike[str], max_bytes: int = LOG_MAX_BYTES) -> bool:
+    """Переименовать разросшийся лог в ``<имя>.1``. ``True`` — ротация была.
+
+    Вызывается до открытия файла на запись: держать два открытых дескриптора
+    на одном логе нельзя, иначе старые строки продолжат писаться в ``.1``.
+    Предыдущий ``.1`` перезаписывается: храним один архив, как в Windows.
+    """
+    target = Path(path)
+    try:
+        if target.stat().st_size <= max(0, int(max_bytes)):
+            return False
+    except OSError:
+        return False
+    try:
+        os.replace(target, target.with_name(target.name + ".1"))
+    except OSError:
+        return False
+    return True
 
 #: Секции, которые приходят из :func:`status.collect_state`.
 STATUS_SECTIONS = (
@@ -136,6 +161,42 @@ def _dedupe(items: list[Any]) -> list[Any]:
         seen.add(key)
         out.append(item)
     return out
+
+
+#: Поля ошибок, в которые может попасть текст команды со ссылкой или UUID.
+_ERROR_FIELDS = ("last_error", "settings_error", "privileges_reason")
+
+
+def _redact_snapshot(snapshot: dict[str, Any]) -> None:
+    """Маскировать секреты в строках ошибок и журнале перед записью state.
+
+    ``state.json`` читает панель и человек; ``vless://``, UUID и ключи REALITY
+    не должны попадать даже в отладочный текст упавшей команды. Полный
+    ``redact_obj`` по снапшоту не нужен: черновик телеграм-конфига и route
+    overrides сюда не кладутся.
+    """
+    vpn = snapshot.get("vpn")
+    if isinstance(vpn, dict):
+        for key in _ERROR_FIELDS:
+            value = vpn.get(key)
+            if isinstance(value, str) and value:
+                vpn[key] = secrets.redact_text(value)
+    fsm_state = snapshot.get("fsm")
+    if isinstance(fsm_state, dict):
+        record = fsm_state.get("last_action")
+        if isinstance(record, dict) and isinstance(record.get("error"), str):
+            record["error"] = secrets.redact_text(record["error"])
+    degraded = snapshot.get("degraded")
+    if isinstance(degraded, list):
+        snapshot["degraded"] = [
+            secrets.redact_text(item) if isinstance(item, str) else item
+            for item in degraded
+        ]
+    activity = snapshot.get("activity")
+    if isinstance(activity, list):
+        for row in activity:
+            if isinstance(row, dict) and isinstance(row.get("text"), str):
+                row["text"] = secrets.redact_text(row["text"])
 
 
 class Supervisor:
@@ -285,6 +346,7 @@ class Supervisor:
         self._sync_jobs(snapshot)
         state.derive(snapshot, settings, now=moment)
         snapshot["degraded"] = _dedupe(degraded)
+        _redact_snapshot(snapshot)
 
         changed = state.save_state(snapshot, self.root)
         if changed:

@@ -27,7 +27,11 @@ if str(LIB) not in sys.path:
 
 from omavpn_core import paths  # noqa: E402
 from omavpn_core.server import AgentServer  # noqa: E402
-from omavpn_core.supervisor import DEFAULT_REFRESH, Supervisor  # noqa: E402
+from omavpn_core.supervisor import (  # noqa: E402
+    DEFAULT_REFRESH,
+    Supervisor,
+    rotate_log,
+)
 
 log = logging.getLogger("omavpn.agent")
 
@@ -90,6 +94,8 @@ def setup_logging(verbose: bool) -> Path:
     """Логи в ``<state>/agent.log``; в stderr — только при ``--verbose``."""
     state_dir = paths.ensure_dir(paths.state_dir())
     log_path = state_dir / "agent.log"
+    # G8: лог не растёт бесконечно — старше 256 КБ уходит в agent.log.1.
+    rotate_log(log_path)
     root = logging.getLogger()
     root.setLevel(logging.DEBUG if verbose else logging.INFO)
     for handler in list(root.handlers):

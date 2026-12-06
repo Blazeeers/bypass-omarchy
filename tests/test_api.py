@@ -89,7 +89,7 @@ def test_unknown_method_is_32601(agent):
 
 def test_stub_methods_return_not_implemented(agent):
     assert "vpn.on" not in STUB_METHODS  # Ф2a: реализован в vpn.py
-    assert "panic.disable_all" in STUB_METHODS
+    assert "panic.disable_all" not in STUB_METHODS  # Ф7a: реализован
     for method in sorted(STUB_METHODS):
         result = rpc(agent.socket_path, method)["result"]
         assert result == {"ok": False, "error": "not_implemented"}, method
@@ -482,3 +482,17 @@ def test_checks_crud_via_api(agent):
     assert deleted["ok"] is True and deleted["checks"] == []
 
     assert rpc(agent.socket_path, "checks.delete", {"id": "nope"})["error"]["code"] == -32602
+
+
+def test_settings_setters_via_api(agent):
+    assert rpc(agent.socket_path, "theme.set", {"value": "dark"})["result"]["theme"] == "dark"
+    assert rpc(agent.socket_path, "autoconnect.set", {"value": True})["result"]["autoconnect"] is True
+    assert rpc(agent.socket_path, "youtube.via_vpn", {"value": False})["result"]["youtube_via_vpn"] is False
+    assert rpc(agent.socket_path, "discord.via", {"value": "vpn"})["result"]["discord_via"] == "vpn"
+
+    saved = config.load_settings().data
+    assert saved["theme"] == "dark"
+    assert saved["discord_via"] == "vpn"
+
+    assert rpc(agent.socket_path, "theme.set", {"value": "neon"})["error"]["code"] == -32602
+    assert rpc(agent.socket_path, "discord.via", {"value": "carrier-pigeon"})["error"]["code"] == -32602

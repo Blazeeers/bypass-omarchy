@@ -24,6 +24,8 @@ import threading
 import time
 from typing import Any, Callable
 
+from . import secrets
+
 __all__ = [
     "EVENT_TYPES",
     "STATE_THROTTLE",
@@ -159,6 +161,9 @@ class EventBus:
         event_type = event.get("type")
         if event_type not in EVENT_TYPES:
             raise ValueError(f"неизвестный тип события: {event_type!r}")
+        # На границе шины секретов быть не должно: payload может содержать
+        # last_error, имя узла или ссылку. Маскируем до дросселя и доставки.
+        event = secrets.redact_obj(event)
 
         with self._lock:
             if self._closed:

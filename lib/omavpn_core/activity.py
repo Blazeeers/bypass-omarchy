@@ -20,7 +20,7 @@ import time
 from pathlib import Path
 from typing import Any, Iterable
 
-from . import paths
+from . import paths, secrets
 
 __all__ = [
     "WINDOW_SECONDS",
@@ -57,7 +57,9 @@ def normalize_entry(entry: Any) -> dict | None:
     if ts <= 0 or not text:
         return None
     kind = str(entry.get("kind", "") or "guard").strip().lower() or "guard"
-    text = " ".join(text.split())[:_MAX_TEXT]
+    # Журнал читает пользователь и может переслать его дальше: ссылки, UUID и
+    # ключи REALITY маскируются прямо при нормализации.
+    text = secrets.redact_text(" ".join(text.split()))[:_MAX_TEXT]
     return {"ts": int(ts), "kind": kind, "text": text}
 
 
