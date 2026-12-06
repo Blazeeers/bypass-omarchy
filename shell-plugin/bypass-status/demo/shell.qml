@@ -32,14 +32,58 @@ ShellRoot {
 
   // Пока агента нет, показываем правдоподобный снимок: демо должно проверять
   // вёрстку, а не ждать systemd-юнит.
+  function mkTraffic() {
+    var series = []
+    var base = 1765000000
+    for (var i = 0; i < 60; i++) {
+      var rx = Math.round(400000 + 900000 * Math.abs(Math.sin(i / 7))
+                          + 250000 * Math.abs(Math.cos(i / 3)))
+      var tx = Math.round(120000 + 300000 * Math.abs(Math.sin(i / 9 + 1)))
+      series.push([base + i, rx, tx])
+    }
+    var last = series[series.length - 1]
+    return {
+      rx: last[1], tx: last[2], rx_total: 987654321, tx_total: 123456789,
+      series: series, iface: "omavpn0", updated: last[0]
+    }
+  }
+
   readonly property var sample: ({
     rev: 1841,
     updated: 1765000000,
     icon: { level: "ok", busy: false },
-    vpn: { installed: true, state: "on", mode: "tun" },
-    health: { checked: 1764999820, stale: false, level: "ok" },
+    vpn: {
+      installed: true, state: "on", mode: "tun", stack: "gvisor",
+      uptime: 4200, profile_name: "Автоматический выбор", node_name: "proxy-11",
+      socks_port: 10808
+    },
+    health: {
+      checked: 1764999820, stale: false, level: "ok", verdict: "ok",
+      summary: "всё работает",
+      items: [
+        { id: "youtube", name: "YouTube", state: "ok", detail: "страница + видео 1.2 МБ", ms: 840 },
+        { id: "discord", name: "Discord", state: "ok", detail: "обход DPI", ms: 120 },
+        { id: "deepseek", name: "DeepSeek", state: "warn", detail: "медленно", ms: 2400 },
+        { id: "telegram", name: "Telegram", state: "ok", detail: "WS 0 ошибок", ms: 60 }
+      ]
+    },
+    netmap: {
+      vpn_on: true, zapret_active: true,
+      targets: [
+        { id: "youtube", label: "YouTube", path: "vpn", reason: "youtube_via_vpn" },
+        { id: "discord", label: "Discord", path: "dpi", reason: "discord_via=zapret" },
+        { id: "telegram", label: "Telegram", path: "direct", reason: "локальный прокси" },
+        { id: "blocked", label: "Заблокированные", path: "vpn", reason: "Re:filter" },
+        { id: "route:max.ru", label: "max.ru", path: "direct", reason: "российский сервис" }
+      ],
+      paths: {}
+    },
+    traffic: root.mkTraffic(),
     updates: { checked: 1764990000, outdated: [] },
-    activity: []
+    activity: [
+      { ts: 1764999700, kind: "heal", text: "поднят tg-ws-proxy" },
+      { ts: 1764999000, kind: "audit", text: "маршрут youtube.com → proxy" }
+    ]
   })
   readonly property bool agentLive: Backend.snapshot !== null && Backend.snapshot !== undefined
     && Number(Backend.snapshot.rev || 0) > 0
