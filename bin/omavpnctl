@@ -1,9 +1,15 @@
 #!/usr/bin/env python3
-"""Клиент агента omavpn: ``status | watch | action | job``.
+"""Клиент агента omavpn: ``status | watch | action | job | report | setup-plan | restart-agent``.
 
 Тонкая обёртка над JSON-RPC на unix-сокете. Никакой бизнес-логики: CLI —
 только транспорт (план 3.1). Если агент не запущен — понятное сообщение и
 код возврата 2.
+
+``report``, ``setup-plan`` и ``restart-agent`` — для сторонних ИИ-агентов:
+``report`` собирает read-only отчёт без агента, ``setup-plan`` печатает
+упорядоченный план установки без выполнения действий, ``restart-agent``
+перезапускает только ``omavpn-agent.service``. Других меняющих команд в
+поддержке нет.
 """
 
 from __future__ import annotations
@@ -20,8 +26,8 @@ LIB = REPO_ROOT / "lib"
 if str(LIB) not in sys.path:
     sys.path.insert(0, str(LIB))
 
+from omavpn_core import setup, support  # noqa: E402
 from omavpn_core.api import default_socket_path  # noqa: E402
-
 _RPC_TIMEOUT = 10.0
 #: Методы, которые законно работают дольше быстрого чтения. Значения
 #: согласованы с таймаутами lib/omavpn_core: vpn.ACTION_TIMEOUT=120 с,
@@ -218,6 +224,63 @@ def cmd_job(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_report(args: argparse.Namespace) -> int:
+    """Read-only отчёт поддержки; работает без запущенного агента."""
+    report = support.build_report(live=bool(args.live))
+    text = json.dumps(report, ensure_ascii=False, indent=2)
+    if args.output:
+        try:
+            Path(args.output).expanduser().write_text(text + "\n", encoding="utf-8")
+        except OSError as exc:
+            raise CtlError(f"не удалось записать отчёт: {exc}") from exc
+        print(
+            "omavpnctl: отчёт записан в {} (state: {})".format(
+                args.output, report["state"]["status"]
+            ),
+            file=sys.stderr,
+        )
+    else:
+        print(text)
+    return support.report_exit_code(report)
+
+
+def cmd_setup_plan(args: argparse.Namespace) -> int:
+    """План установки для текущего состояния: JSON, без выполнения действий."""
+    data = setup.plan()
+    text = json.dumps(data, ensure_ascii=False, indent=2)
+    if args.output:
+        try:
+            Path(args.output).expanduser().write_text(text + "\n", encoding="utf-8")
+        except OSError as exc:
+            raise CtlError(f"не удалось записать план: {exc}") from exc
+        print(
+            "omavpnctl: план записан в {} (следующий шаг: {})".format(
+                args.output, data["next"] or "всё готово"
+            ),
+            file=sys.stderr,
+        )
+    else:
+        print(text)
+    return 0
+
+
+def cmd_restart_agent(_args: argparse.Namespace) -> int:
+    """Единственное разрешённое изменение: restart omavpn-agent.service."""
+    result = support.restart_agent()
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    if result.get("ok"):
+        print(
+            "omavpnctl: агент перезапущен; VPN, zapret и tg-ws-proxy не затрагивались",
+            file=sys.stderr,
+        )
+        return 0
+    print(
+        "omavpnctl: перезапуск агента не удался — смотри stderr в JSON выше",
+        file=sys.stderr,
+    )
+    return 1
+
+
 # --- CLI -------------------------------------------------------------------
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
@@ -260,6 +323,39 @@ def build_parser() -> argparse.ArgumentParser:
     job_cancel = job_sub.add_parser("cancel", help="отменить задачу")
     job_cancel.add_argument("job_id")
     job_cancel.set_defaults(func=cmd_job)
+
+    report = subparsers.add_parser(
+        "report",
+        help="read-only отчёт поддержки (работает без агента)",
+    )
+    report.add_argument(
+        "--live",
+        action="store_true",
+        help="выполнить свои проверки (сеть; по умолчанию выключено)",
+    )
+    report.add_argument(
+        "--output",
+        default=None,
+        help="записать отчёт в файл (по умолчанию — stdout)",
+    )
+    report.set_defaults(func=cmd_report)
+
+    setup_plan = subparsers.add_parser(
+        "setup-plan",
+        help="план установки и настройки для текущего состояния (read-only)",
+    )
+    setup_plan.add_argument(
+        "--output",
+        default=None,
+        help="записать план в файл (по умолчанию — stdout)",
+    )
+    setup_plan.set_defaults(func=cmd_setup_plan)
+
+    restart = subparsers.add_parser(
+        "restart-agent",
+        help="перезапустить только omavpn-agent.service (VPN не затрагивается)",
+    )
+    restart.set_defaults(func=cmd_restart_agent)
 
     return parser
 

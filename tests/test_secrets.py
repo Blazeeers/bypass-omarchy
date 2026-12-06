@@ -86,5 +86,68 @@ def test_redact_ss_and_vmess():
 
 def test_redact_text_leaves_plain_text_and_none():
     assert secrets.redact_text("omnivore.app/direct") == "omnivore.app/direct"
+    assert secrets.redact_text("VPN выключен") == "VPN выключен"
+    assert secrets.redact_text("ошибка: timeout") == "ошибка: timeout"
     assert secrets.redact_text("") == ""
     assert secrets.redact_text(None) is None
+
+
+SUB_URL = (
+    "https://sub.example.com/api/v1/subscribe"
+    f"?token=abc123def456&uuid={UUID}"
+)
+
+
+def test_redact_text_masks_subscription_assignment():
+    out = secrets.redact_text(f"subscription={SUB_URL}")
+
+    assert out.startswith("subscription=")
+    assert "sub.example.com" not in out
+    assert "abc123def456" not in out
+    assert UUID not in out
+    # Префикс ключа сохранён, значение заменено маской, повтор не портит.
+    assert secrets.redact_text(out) == out
+
+
+def test_redact_text_masks_subscription_forms_and_keeps_neighbours():
+    text = (
+        'загрузка subscription_url = "https://x.example/sub/abc123def456"; '
+        "дальше обычный текст"
+    )
+    out = secrets.redact_text(text)
+
+    assert "загрузка" in out
+    assert "дальше обычный текст" in out
+    assert "x.example" not in out
+    assert "abc123def456" not in out
+    assert secrets.MASK in out
+
+
+def test_redact_text_masks_secret_query_and_key_params():
+    text = f"vless://{UUID}@host.example:443?publicKey={PBK}&shortId=ab12cd#Германия"
+    out = secrets.redact_text(text)
+
+    assert UUID not in out
+    assert PBK not in out
+    assert "ab12cd" not in out
+    assert "host.example:443" in out
+    assert "Германия" in out
+
+
+def test_redact_obj_keeps_structure_with_free_text_note():
+    obj = {
+        "note": f"subscription={SUB_URL}",
+        "ok": True,
+        "items": [{"text": "VPN выключен"}, {"path": "omnivore.app/direct"}],
+    }
+
+    out = secrets.redact_obj(obj)
+
+    assert out["note"].startswith("subscription=")
+    assert "abc123def456" not in json.dumps(out, ensure_ascii=False)
+    assert out["ok"] is True
+    assert isinstance(out["items"], list)
+    assert out["items"][0]["text"] == "VPN выключен"
+    assert out["items"][1]["path"] == "omnivore.app/direct"
+    # Исходный объект не испорчен.
+    assert "abc123def456" in obj["note"]

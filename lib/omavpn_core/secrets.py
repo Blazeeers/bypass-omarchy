@@ -41,6 +41,19 @@ _UUID_RE = re.compile(
     r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 )
 
+#: Ссылка подписки в свободном тексте: ``subscription=https://…``,
+#: ``subscription_url = "https://…"``. Маскируется значение целиком, включая
+#: query и fragment (в них живёт персональный токен), префикс ключа остаётся.
+_SUBSCRIPTION_RE = re.compile(
+    r"(?P<key>\bsubscription[-_]?(?:url|link)?\b"
+    r"|\bsub[-_]?(?:url|link)\b)"
+    r"(?P<kq>[\"']?)"
+    r"(?P<sep>\s*[:=]\s*)"
+    r"(?:(?P<q>[\"'])(?P<quoted>[^\"'\n]+)(?P=q)"
+    r"|(?P<plain>[^\s\"'<>`,;)}]+))",
+    re.IGNORECASE,
+)
+
 #: Параметры-секреты вида ``ключ = значение``, ``ключ: значение``,
 #: ``"ключ": "значение"`` вне ссылки. Кавычку ключа (``"password":``) и кавычки
 #: значения сохраняем в выводе: маскируется только само значение.
@@ -290,6 +303,7 @@ def redact_text(text: str) -> str:
     result = _LINK_RE.sub(
         lambda m: redact_link(f"{m.group('scheme')}://{m.group('body')}"), text
     )
+    result = _SUBSCRIPTION_RE.sub(_mask_param, result)
     result = _UUID_RE.sub(MASK, result)
     result = _PARAM_RE.sub(_mask_param, result)
     result = _B64_RE.sub(MASK, result)
