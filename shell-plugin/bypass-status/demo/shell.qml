@@ -313,13 +313,15 @@ ShellRoot {
     SettingsPage { snapshot: root.shown; previewModel: root.settingsPreview }
   }
 
-  FloatingWindow {
+  PanelWindow {
     id: win
     visible: true
-    width: 480
-    height: 800
+    anchors { top: true; bottom: true; left: true; right: true }
     color: "transparent"
-    title: "omavpn v4 — обзор"
+    exclusionMode: ExclusionMode.Ignore
+    WlrLayershell.namespace: "omavpn-v4-demo"
+    WlrLayershell.layer: WlrLayer.Overlay
+    WlrLayershell.keyboardFocus: WlrKeyboardFocus.OnDemand
 
     Item {
       anchors.fill: parent
@@ -330,8 +332,8 @@ ShellRoot {
     // Карточка как в KeyboardPanel: тот же радиус, фон и рамка темы.
     Rectangle {
       id: card
-      width: parent.width - Style.space(24)
-      height: parent.height - Style.space(24)
+      width: Math.min(480, parent.width - Style.space(48))
+      height: parent.height - Style.space(48)
       anchors.centerIn: parent
       radius: Style.cornerRadius > 0 ? Style.space(12) : 0
       color: Commons.Color.background
