@@ -247,37 +247,29 @@ ShellRoot {
     return count
   }
 
-  // Настройки (Ф5b): 4 сценария, активный «Игры» с ручной правкой и мастер
-  // на шаге «Стратегия». SettingsPage в preview ничего не зовёт и не пишет.
+  // Настройки (Ф5b): два сценария и мастер на шаге «Стратегия».
+  // SettingsPage в preview ничего не зовёт и не пишет.
   readonly property var settingsPreview: ({
     presets: [
       { id: "just", title: "Просто работает",
-        hint: "Как настроено по умолчанию: список и YouTube через VPN, Discord — DPI.",
-        values: { routing_mode: "normal", youtube_via_vpn: true,
-                  blocked_list_enabled: true, discord_via: "zapret" } },
-      { id: "games", title: "Игры",
-        hint: "Меньше правил поверх туннеля: список заблокированных выключен.",
-        values: { routing_mode: "normal", youtube_via_vpn: true,
-                  blocked_list_enabled: false, discord_via: "zapret" } },
-      { id: "streams", title: "Стримы",
-        hint: "YouTube идёт через обход DPI, чтобы не занимать VPN.",
+        hint: "Проблемное — через обход DPI и tg-ws, VPN только как резерв. YouTube — через DPI.",
         values: { routing_mode: "normal", youtube_via_vpn: false,
-                  blocked_list_enabled: true, discord_via: "zapret" } },
+                  blocked_list_enabled: true, discord_via: "zapret", strict_route: false } },
       { id: "max", title: "Максимум",
-        hint: "Весь трафик через VPN, Discord тоже. Самый дорогой по трафику.",
+        hint: "Весь трафик через VPN, Discord тоже, строгая маршрутизация (kill switch).",
         values: { routing_mode: "all", youtube_via_vpn: true,
-                  blocked_list_enabled: true, discord_via: "vpn" } }
+                  blocked_list_enabled: true, discord_via: "vpn", strict_route: true } }
     ],
     active: {
-      id: "games", active: true, changed: true,
-      changed_keys: ["blocked_list_enabled"],
-      values: { routing_mode: "normal", youtube_via_vpn: true,
-                blocked_list_enabled: false, discord_via: "zapret" }
+      id: "just", active: true, changed: false,
+      changed_keys: [],
+      values: { routing_mode: "normal", youtube_via_vpn: false,
+                blocked_list_enabled: true, discord_via: "zapret", strict_route: false }
     },
     settings: {
       autoconnect: true, autoheal: true, quiet: false, theme: "auto",
-      youtube_via_vpn: true, discord_via: "zapret",
-      routing_mode: "normal", blocked_list_enabled: false
+      youtube_via_vpn: false, discord_via: "zapret",
+      routing_mode: "normal", blocked_list_enabled: true
     },
     checks: [
       { id: "cf", name: "Cloudflare", kind: "tcp", target: "1.1.1.1:443",

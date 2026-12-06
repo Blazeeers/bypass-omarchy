@@ -55,37 +55,9 @@ PRESETS: tuple[dict[str, Any], ...] = (
     {
         "id": "just",
         "title": "Просто работает",
-        "hint": "Надёжный повседневный: YouTube — через VPN, Discord — через "
-                "обход, заблокированное из списка — через VPN. Маршрут по "
-                "умолчанию — напрямую.",
-        "values": {
-            "routing_mode": "normal",
-            "youtube_via_vpn": True,
-            "blocked_list_enabled": True,
-            "discord_via": "zapret",
-            "strict_route": False,
-        },
-    },
-    {
-        "id": "games",
-        "title": "Игры",
-        "hint": "Для игр: как «Просто», но список заблокированного выключен — "
-                "меньше правил и перестроек маршрутов, ровнее пинг. YouTube "
-                "остаётся через VPN.",
-        "values": {
-            "routing_mode": "normal",
-            "youtube_via_vpn": True,
-            "blocked_list_enabled": False,
-            "discord_via": "zapret",
-            "strict_route": False,
-        },
-    },
-    {
-        "id": "streams",
-        "title": "Стримы",
-        "hint": "Экономит VPN: YouTube и видео идут через обход DPI, а не через "
-                "туннель — видео не забивает VPN. Список заблокированного "
-                "включён.",
+        "hint": "Обычный трафик — напрямую; проблемное — через обход DPI и tg-ws. "
+                "VPN — только когда обход не справляется. YouTube — через DPI, "
+                "не через туннель.",
         "values": {
             "routing_mode": "normal",
             "youtube_via_vpn": False,

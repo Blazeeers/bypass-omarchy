@@ -25,13 +25,11 @@ def _settings() -> dict:
     return settings
 
 
-def test_four_scenarios_in_order():
+def test_two_scenarios_in_order():
     items = presets.presets()
-    assert [item["id"] for item in items] == ["just", "games", "streams", "max"]
+    assert [item["id"] for item in items] == ["just", "max"]
     assert [item["title"] for item in items] == [
         "Просто работает",
-        "Игры",
-        "Стримы",
         "Максимум",
     ]
 
@@ -45,15 +43,17 @@ def test_apply_changes_only_its_keys_and_stores_snapshot():
     settings = _settings()
     before = copy.deepcopy(settings)
 
-    result = presets.apply(settings, "games")
+    result = presets.apply(settings, "max")
 
-    assert result["ok"] is True and result["id"] == "games"
+    assert result["ok"] is True and result["id"] == "max"
     assert set(result["changed"]) <= set(presets.PRESET_KEYS)
     for key, value in before.items():
         if key in presets.PRESET_KEYS or key == "scenario_snapshot":
             continue
         assert settings[key] == value, key
-    assert settings["blocked_list_enabled"] is False
+    assert settings["routing_mode"] == "all"
+    assert settings["youtube_via_vpn"] is True
+    assert settings["strict_route"] is True
     assert settings["scenario_snapshot"] == result["values"]
 
 

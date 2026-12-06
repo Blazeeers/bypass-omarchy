@@ -249,7 +249,7 @@ Item {
   }
 
   function presetTitle(id) {
-    var names = { just: "Просто работает", games: "Игры", streams: "Стримы", max: "Максимум" }
+    var names = { just: "Просто работает", max: "Максимум" }
     var item = root.findPreset(id)
     if (item && item.title) return String(item.title)
     return names[String(id)] || String(id)

@@ -425,18 +425,18 @@ def test_f5_methods_are_not_stubs():
 def test_preset_apply_and_state_via_api(agent):
     initial = rpc(agent.socket_path, "preset.state")["result"]
     assert initial["ok"] is True
-    assert len(initial["presets"]) == 4
+    assert len(initial["presets"]) == 2
     assert initial["active"]["id"] == "" and initial["active"]["active"] is False
 
-    applied = rpc(agent.socket_path, "preset.apply", {"id": "streams"})["result"]
-    assert applied["ok"] is True and applied["id"] == "streams"
+    applied = rpc(agent.socket_path, "preset.apply", {"id": "just"})["result"]
+    assert applied["ok"] is True and applied["id"] == "just"
 
     saved = config.load_settings().data
     assert saved["youtube_via_vpn"] is False
     assert saved["scenario_snapshot"]["youtube_via_vpn"] is False
 
     current = rpc(agent.socket_path, "preset.state")["result"]
-    assert current["active"]["id"] == "streams"
+    assert current["active"]["id"] == "just"
     assert current["active"]["changed"] is False
 
     assert rpc(agent.socket_path, "preset.apply", {"id": "нет"})["error"]["code"] == -32602

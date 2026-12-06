@@ -32,8 +32,6 @@ Item {
 
   readonly property var presetsList: [
     { id: "just", t: "Просто работает" },
-    { id: "games", t: "Игры" },
-    { id: "streams", t: "Стримы" },
     { id: "max", t: "Максимум" }
   ]
 
