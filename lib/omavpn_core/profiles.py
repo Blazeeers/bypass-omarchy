@@ -112,11 +112,12 @@ BUILTIN_TEMPLATES: tuple[dict[str, Any], ...] = (
         "id": "roblox",
         "name": "Roblox",
         "kind": "game",
-        "path": "proxy",
+        "path": "direct",
         "domains": ["robloxlabs.com"],
         "process_only": False,
-        "description": "roblox.com и rbxcdn.com уже приходят из Re:filter — "
-                       "шаблон добавляет только то, чего в списке нет.",
+        "description": "Roblox с 10.06.2026 разблокирован в РФ — маршрут "
+                       "напрямую; профиль оставлен для ручного включения при "
+                       "сбоях.",
     },
     {
         "id": "warframe",
@@ -368,10 +369,11 @@ SEED_MARKER = "profiles_seeded"
 
 
 def _seed_profiles(settings: dict[str, Any]) -> int:
-    """Добавить по профилю на каждый доменный шаблон — **без** сохранения.
+    """Добавить по профилю на каждый туннельный шаблон — **без** сохранения.
 
-    Чистая функция: меняет только переданный ``settings``. Берутся шаблоны
-    с доменами и ``process_only=False`` — процессным включать нечего, их
+    Чистая функция: меняет только переданный ``settings``. Засеваются только
+    ``path="proxy"`` с доменами и ``process_only=False``: direct-профили не
+    нужны (сервис и так идёт напрямую), а процессным нечего включать — их
     доменных маршрутов нет. Профили создаются выключенными: маршруты ставит
     только явный :func:`apply`. Если профили уже есть, список не трогается:
     засев — стартовый набор, а не синхронизация с шаблонами.
@@ -384,6 +386,8 @@ def _seed_profiles(settings: dict[str, Any]) -> int:
         settings["profiles"] = items
     added = 0
     for tpl in BUILTIN_TEMPLATES:
+        if tpl.get("path") != "proxy":
+            continue
         if tpl.get("process_only") or not tpl.get("domains"):
             continue
         items.append(

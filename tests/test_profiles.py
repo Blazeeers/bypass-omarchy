@@ -122,7 +122,7 @@ def test_template_lookup_returns_copy():
 def test_seed_profiles_fills_domain_templates():
     settings: dict = {}
     expected = [tpl for tpl in profiles.BUILTIN_TEMPLATES
-                if not tpl["process_only"] and tpl["domains"]]
+                if tpl["path"] == "proxy" and not tpl["process_only"] and tpl["domains"]]
 
     assert profiles._seed_profiles(settings) == len(expected)
 
@@ -136,6 +136,12 @@ def test_seed_profiles_fills_domain_templates():
         assert item["builtin"] is True
         assert item["process_only"] is False
         assert isinstance(item["created_at"], int)
+
+    # засеваем только то, что уводится через туннель: direct-профилей нет
+    assert {item["path"] for item in seeded} == {"proxy"}
+    ids = {item["id"] for item in seeded}
+    assert not ids & {"dota2", "minecraft", "warframe", "steam-downloads", "roblox"}
+    assert {"twitch", "epic-games", "battlenet", "coinbase"} <= ids
 
     # повторный засев на тех же настройках ничего не добавляет
     assert profiles._seed_profiles(settings) == 0
