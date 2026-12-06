@@ -43,7 +43,7 @@ ICON_DEGRADED_AFTER = 2
 _LEVEL_RANK = {"down": 0, "degraded": 1, "unknown": 2, "ok": 3}
 _HEALTH_ALIASES = {
     "warn": "degraded",
-    "tuning": "degraded",
+    "tuning": "ok",
     "bad": "down",
     "error": "down",
     "idle": "unknown",

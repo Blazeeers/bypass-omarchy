@@ -112,11 +112,23 @@ def default_actions() -> dict[str, Action]:
     """
     from . import vpn
 
+    def switch_server() -> Any:
+        """Смена сервера: ``ok`` только если CLI действительно применил выбор."""
+        result = vpn.best()
+        if isinstance(result, dict) and result.get("ok") and not result.get("applied", False):
+            # Нашли лучшую пару, но настройки/переподключение не применились:
+            # для FSM это неудача, иначе счётчик неудач сбросится впустую.
+            failed = dict(result)
+            failed["ok"] = False
+            failed["error"] = result.get("error") or "лучшая нода не применена"
+            return failed
+        return result
+
     return {
         "start": lambda: vpn.on(),
         "stop": lambda: vpn.off(),
         "heal": lambda: vpn.restart(),
-        "switch_server": lambda: vpn.best(),
+        "switch_server": switch_server,
     }
 
 
@@ -285,6 +297,7 @@ class Supervisor:
         #: Подтверждение down: сколько разных отчётов подряд и какой из них.
         self._health_down_streak = 0
         self._health_down_checked = 0.0
+        self._fsm_bootstrapped = False
 
     # --- один шаг ---------------------------------------------------------
     def tick(self, now: float | None = None) -> bool:
@@ -394,7 +407,11 @@ class Supervisor:
         держать разовый ``down`` дольше, чем ему можно верить.
         """
         health = snapshot.get("health") if isinstance(snapshot.get("health"), dict) else {}
+        verdict = str(health.get("verdict", "") or "").strip().lower()
         level = str(health.get("level", "unknown") or "unknown").strip().lower()
+        if verdict == "tuning":
+            # Autotune zapret — штатный процесс: ни лечить, ни желтить бар.
+            level = "ok"
         if level not in fsm.HEALTH_LEVELS:
             level = "unknown"
         checked = _as_float(health.get("checked"), 0.0)
@@ -447,6 +464,16 @@ class Supervisor:
         desired = "off" if str(intent.get("desired", "on")) == "off" else "on"
         self.fsm.set_heal_enabled(bool(intent.get("autoheal", True)))
 
+        if not self._fsm_bootstrapped:
+            self._fsm_bootstrapped = True
+            vpn_section = snapshot.get("vpn")
+            vpn_state = (
+                str(vpn_section.get("state", "")) if isinstance(vpn_section, dict) else ""
+            )
+            if vpn_state in ("on", "partial"):
+                # Туннель уже поднят: ``omavpn on`` — это off+on, рестарт не нужен.
+                self.fsm.adopt_running(now=moment)
+
         decisions = [
             self.fsm.set_desired(desired, now=moment),
         ]
@@ -493,7 +520,12 @@ class Supervisor:
         snapshot["fsm"] = fsm_state
 
     def _run_action(self, kind: str, moment: float) -> dict[str, Any]:
-        """Вызвать ровно один инъектированный callback и отдать результат FSM."""
+        """Вызвать ровно один инъектированный callback и отдать результат FSM.
+
+        ``moment`` — время решения; результат фиксируем по часам FSM уже после
+        действия: долгий ``switch_server`` не должен «завершаться» в прошлом
+        (иначе backoff начинается раньше, чем закончилась попытка).
+        """
         callback = self.actions.get(kind)
         if callback is None:
             ok = False
@@ -506,11 +538,13 @@ class Supervisor:
                 ok = False
                 error = f"{type(exc).__name__}: {exc}"
                 log.exception("действие %s упало", kind)
-        self.fsm.action_result(kind, ok, now=moment)
+        finished = self.fsm.now()
+        self.fsm.action_result(kind, ok, now=finished)
         record: dict[str, Any] = {
             "kind": kind,
             "ok": bool(ok),
-            "at": float(moment),
+            "at": float(finished),
+            "started": float(moment),
         }
         if error:
             record["error"] = error[:300]

@@ -173,3 +173,30 @@ def test_broken_day_file_is_ignored(tmp_path):
     assert point["day_date"] == "2026-12-06"
     assert point["day_rx"] == 0
     assert json.loads(day_file.read_text(encoding="utf-8"))["base_rx"] == 700
+
+
+def test_missing_interface_does_not_inflate_totals(tmp_path):
+    """Пропажа интерфейса — не трафик: счётчики не подменяются на (0,0)."""
+    day_file = tmp_path / "traffic_day.json"
+    sampler = TrafficSampler(
+        "omavpn0",
+        reader=lambda _iface: None,
+        day_file=day_file,
+        day_of=lambda _m: "2026-12-06",
+    )
+    sampler.sample((10_000, 1_000), now=1.0)
+
+    gone = sampler.sample(now=2.0)           # VPN выключили — счётчиков нет
+    assert gone["rx_total"] == 0
+    assert gone["day_rx"] == 0 and gone["session_rx"] == 0
+
+    # Счётчики вернулись: для сеанса это новая база (простой — не трафик),
+    # а расход дня честно считает прирост от базы, без скачка до всех 10 500.
+    back = sampler.sample((10_500, 1_050), now=3.0)
+    assert back["day_rx"] == 500
+    assert back["session_rx"] == 0
+
+    grown = sampler.sample((11_000, 1_100), now=4.0)
+    assert grown["session_rx"] == 500
+    assert grown["session_tx"] == 50
+    assert grown["day_rx"] == 1_000

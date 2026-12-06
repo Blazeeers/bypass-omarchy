@@ -469,6 +469,61 @@ def test_invalid_desired_rejected():
         machine.set_desired("auto")
 
 
+# -- уже поднятый туннель и подставные часы от нуля ------------------------
+
+
+def test_adopt_running_goes_on_without_start_action():
+    clock = Clock(now=0.0)
+    machine = GuardFSM(desired="on", clock=clock)
+
+    decision = machine.adopt_running()
+
+    assert decision.kind is None
+    assert machine.state == ON
+    assert machine.connects == 0
+    # Повтор ничего не ломает и второе усыновление не нужно.
+    assert machine.adopt_running().kind is None
+    assert machine.state == ON
+
+
+def test_heal_gap_uses_attempt_counter_not_timestamp_sentinel():
+    """Метка last_heal_at=0 (часы от нуля) не должна отключать gap после heal."""
+    clock = Clock(now=0.0)
+    machine = _ready(clock)
+    machine.health_checked_at = 1.0      # отчёт есть и свежий
+    machine.health_level = "down"
+    machine.last_heal_at = 0.0
+    machine.heal_attempts = 1            # heal уже был
+
+    decision = machine._maybe_heal(0.0)
+
+    assert decision.kind is None
+    assert "heal не чаще" in decision.reason
+    assert machine.state == ON
+
+
+def test_switch_cooldown_uses_counter_not_timestamp_sentinel():
+    policy = GuardPolicy(
+        heal_min_gap_bad=0.0,
+        switch_after=1,
+        switch_cooldown=600.0,
+    )
+    clock = Clock(now=0.0)
+    machine = _ready(clock, policy)
+    machine.health_checked_at = 1.0
+    machine.health_level = "down"
+    machine.fail_streak = 1
+    machine.switches = 1
+    machine.last_switch_at = 0.0        # смена сервера была ровно в 0
+
+    decision = machine._maybe_heal(0.0)
+
+    assert decision.kind is None
+    assert "кулдаун" in decision.reason
+
+
+
+
 def test_state_constants_are_complete():
     assert fsm_mod.STATES == (OFF, CONNECTING, ON, DEGRADED, HEALING, STOPPING, FAILED)
     assert set(fsm_mod.DECISION_KINDS) == {

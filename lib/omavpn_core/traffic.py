@@ -117,6 +117,8 @@ class TrafficSampler:
         self._session_tx = 0
         self._sess_base_rx: int | None = None
         self._sess_base_tx: int | None = None
+        #: Интерфейс пропадал: первый замер после возврата — новая база, не трафик.
+        self._resync = False
         self._load_day()
 
     # --- публичный API ----------------------------------------------------
@@ -134,21 +136,39 @@ class TrafficSampler:
         ``now`` подменяется в тестах, чтобы не зависеть от реального времени.
         """
         moment = self._clock() if now is None else float(now)
-        if counters is None:
+        present = counters is not None
+        if not present:
             counters = self._reader(self.iface)
-        if counters is None:
+            present = counters is not None
+        if not present:
             counters = (0, 0)
         rx_total = max(0, int(counters[0]))
         tx_total = max(0, int(counters[1]))
 
         with self._lock:
-            rx_rate, tx_rate = self._rates(rx_total, tx_total, moment)
+            if present:
+                if self._resync:
+                    # Счётчики вернулись после пропажи интерфейса: принимаем их
+                    # за новую базу, чтобы простой не превратился в «трафик».
+                    rx_rate = tx_rate = 0.0
+                    self._last_rx = rx_total
+                    self._last_tx = tx_total
+                    self._sess_base_rx = rx_total
+                    self._sess_base_tx = tx_total
+                    self._resync = False
+                else:
+                    rx_rate, tx_rate = self._rates(rx_total, tx_total, moment)
+                self._last_at = moment
+                self._last_rx = rx_total
+                self._last_tx = tx_total
+                self._update_totals(rx_total, tx_total, moment)
+            else:
+                # Интерфейса нет: нулевая скорость, но базы расходов не трогаем.
+                rx_rate = tx_rate = 0.0
+                self._last_at = moment
+                self._resync = True
             self._ewma_rx = self._ewma(self._ewma_rx, rx_rate)
             self._ewma_tx = self._ewma(self._ewma_tx, tx_rate)
-            self._last_at = moment
-            self._last_rx = rx_total
-            self._last_tx = tx_total
-            self._update_totals(rx_total, tx_total, moment)
             point = [int(moment), int(round(self._ewma_rx)), int(round(self._ewma_tx))]
             self._series.append(point)
             if len(self._series) > self.capacity:

@@ -201,3 +201,132 @@ def test_down_forces_earlier_health_recheck(tmp_path):
     sup._maybe_start_health({}, NOW, "ok")
     assert calls == [True]
 
+
+# --- старт агента, tuning, долгие действия, switch_server ------------------
+
+
+def test_existing_tunnel_is_adopted_without_start_action(tmp_path):
+    _seed_health(tmp_path, "ok", NOW, vpn_state="on")
+    calls = []
+    sup = _sup(
+        tmp_path,
+        dry_run=False,
+        actions={
+            "start": lambda: calls.append("start") or True,
+            "heal": lambda: calls.append("heal") or True,
+        },
+    )
+
+    sup.tick(NOW)
+
+    assert calls == []                 # работающий туннель не перезапускаем
+    assert sup.fsm.state == fsm.ON
+
+
+def test_desired_off_stops_already_running_tunnel(tmp_path):
+    from omavpn_core import config
+
+    _seed_health(tmp_path, "down", NOW, vpn_state="on", desired="off")
+    # Настройки — источник намерения: state.merge_intent берёт desired оттуда.
+    settings = config.default_settings()
+    settings["desired_mode"] = "off"
+    config.save_settings(settings, tmp_path)
+
+    calls = []
+    sup = _sup(
+        tmp_path,
+        dry_run=False,
+        actions={
+            "start": lambda: calls.append("start") or True,
+            "stop": lambda: calls.append("stop") or True,
+            "heal": lambda: calls.append("heal") or True,
+        },
+    )
+
+    sup.tick(NOW)
+
+    # Туннель был поднят, но намерение off: STOPPING → OFF, никакого heal.
+    assert calls == ["stop"]
+    assert sup.fsm.state == fsm.OFF
+    assert sup.fsm.desired == "off"
+
+
+def test_tuning_verdict_is_not_healed_and_not_degraded(tmp_path):
+    st = _seed_health(tmp_path, "degraded", NOW)
+    st["health"]["verdict"] = "tuning"
+    state.save_state(st, tmp_path)
+    calls = []
+    sup = _sup(
+        tmp_path,
+        dry_run=False,
+        fsm_instance=_on_guard(),
+        actions={"heal": lambda: calls.append("heal") or True},
+    )
+
+    sup.tick(NOW)
+
+    assert calls == []
+    assert sup.fsm.state == fsm.ON
+    assert sup._health_view(state.load_state(tmp_path), NOW)[0] == "ok"
+
+
+def test_long_action_result_uses_finish_time_not_start(tmp_path):
+    class MovingClock:
+        def __init__(self, now):
+            self.now = float(now)
+
+        def __call__(self):
+            return self.now
+
+        def advance(self, seconds):
+            self.now += float(seconds)
+
+    clock = MovingClock(NOW)
+    guard = fsm.GuardFSM(desired="on", clock=clock)
+    guard.set_desired("on", now=NOW)
+    guard.action_result("start", True, now=NOW)
+    guard.update_health("down", checked_at=NOW, now=NOW)
+    assert guard.pending_action == "heal"
+
+    def slow_heal():
+        clock.advance(120.0)
+        return False
+
+    sup = _sup(
+        tmp_path,
+        dry_run=False,
+        fsm_instance=guard,
+        clock=clock,
+        actions={"heal": slow_heal},
+    )
+    record = sup._run_action("heal", NOW)
+
+    finished = clock.now
+    assert finished == NOW + 120.0
+    assert guard.backoff_until == finished + guard.policy.backoff_delay(1)
+    assert record["at"] == finished
+    assert record["started"] == NOW
+
+
+def test_switch_server_found_but_not_applied_is_failure(monkeypatch, tmp_path):
+    from omavpn_core import vpn as vpn_mod
+
+    monkeypatch.setattr(
+        vpn_mod,
+        "best",
+        lambda **kw: {"ok": True, "applied": False, "best": {"node_index": 2}},
+    )
+    actions = supervisor.default_actions()
+
+    result = actions["switch_server"]()
+    assert result["ok"] is False
+    assert result["error"]
+
+    monkeypatch.setattr(
+        vpn_mod,
+        "best",
+        lambda **kw: {"ok": True, "applied": True, "best": {"node_index": 2}},
+    )
+    assert actions["switch_server"]()["ok"] is True
+
+

@@ -131,8 +131,9 @@ def health_level(verdict: Any) -> str:
     """Вердикт health → уровень иконки. Неизвестное — ``unknown``."""
     return {
         "ok": "ok",
+        # tuning — штатный autotune zapret: это не деградация и не повод лечить.
+        "tuning": "ok",
         "warn": "degraded",
-        "tuning": "degraded",
         "bad": "down",
         "error": "down",
     }.get(str(verdict or "").lower(), "unknown")

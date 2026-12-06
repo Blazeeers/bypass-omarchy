@@ -83,7 +83,8 @@ DECISION_KINDS = (None, *ACTION_KINDS, "needs_privileges")
 
 _HEALTH_ALIASES = {
     "warn": "degraded",
-    "tuning": "degraded",
+    # Штатный подбор стратегии zapret — не болезнь: лечить нечего, бар не желтеет.
+    "tuning": "ok",
     "bad": "down",
     "error": "down",
     "fail": "down",
@@ -224,6 +225,10 @@ class GuardFSM:
 
     # -- служебное --------------------------------------------------------
 
+    def now(self) -> float:
+        """Текущее время по часам FSM (для супервизора после долгого действия)."""
+        return float(self._clock())
+
     def _now(self, now: float | None) -> float:
         return float(now) if now is not None else float(self._clock())
 
@@ -295,7 +300,11 @@ class GuardFSM:
             return self._say(None, f"пауза после неудач: ещё {left:.0f} с")
 
         gap = self.policy.heal_gap(self.health_level)
-        if self.last_heal_at > 0 and (now - self.last_heal_at) < gap:
+        # Флаг «heal уже был» — счётчики, а не `last_heal_at > 0`: на подставных
+        # часах, начинающихся с нуля, метка 0 не должна отключать gap.
+        if (self.heal_attempts > 0 or self.switches > 0) and (
+            now - self.last_heal_at
+        ) < gap:
             left = gap - (now - self.last_heal_at)
             return self._say(None, f"heal не чаще раза в {gap:.0f} с: ещё {left:.0f} с")
 
@@ -307,10 +316,9 @@ class GuardFSM:
             )
 
         if self.fail_streak >= self.policy.switch_after and self.switch_enabled:
-            if (
-                self.last_switch_at > 0
-                and (now - self.last_switch_at) < self.policy.switch_cooldown
-            ):
+            if self.switches > 0 and (
+                now - self.last_switch_at
+            ) < self.policy.switch_cooldown:
                 left = self.policy.switch_cooldown - (now - self.last_switch_at)
                 return self._say(None, f"кулдаун смены сервера: ещё {left:.0f} с")
             # Метку ставим в момент решения: даже неудачная попытка не должна
@@ -358,6 +366,20 @@ class GuardFSM:
         if self.state == FAILED and now >= self.backoff_until:
             return self._start_connect(now)
         return self._say(None, "намерение включить уже учтено")
+
+    def adopt_running(self, now: float | None = None) -> Decision:
+        """Признать уже поднятый туннель: ``OFF`` → ``ON`` без действия.
+
+        Нужно при старте агента: ``omavpn on`` всегда делает ``off`` + ``on``,
+        поэтому выдавать ``start`` поверх работающего туннеля нельзя — это
+        лишний обрыв. Состояние меняем только из ``OFF``; всё остальное уже
+        отражает реальность или идёт своим ходом.
+        """
+        now = self._now(now)
+        if self.state != OFF:
+            return self._say(None, "состояние уже не OFF — усыновление не нужно")
+        self._enter(ON, now)
+        return self._say(None, "туннель уже работает — беру под надзор без рестарта")
 
     def update_health(
         self,
