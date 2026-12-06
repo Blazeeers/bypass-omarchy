@@ -365,3 +365,19 @@ def test_refilter_unknown_mode_not_run(monkeypatch, mode):
     assert actions.refilter(mode)["ok"] is True
     assert actions.refilter("reset")["ok"] is False
     assert len(fake.calls) == 1
+
+
+def test_zapret_uses_zapret2_unit_via_env(monkeypatch):
+    fake = FakeCommand((0, "", ""))
+    monkeypatch.setattr(actions, "_run_command", fake)
+    monkeypatch.setenv("OMAVPN_ZAPRET_UNIT", "zapret2.service")
+    result = actions.zapret("start")
+    assert result["unit"] == "zapret2.service"
+    assert fake.calls == [["systemctl", "start", "zapret2.service"]]
+
+
+def test_zapret_unit_falls_back_to_zapret1(monkeypatch):
+    monkeypatch.delenv("OMAVPN_ZAPRET_UNIT", raising=False)
+    # в тестовом окружении юнита zapret2 нет — откат на zapret1
+    monkeypatch.setattr(actions.os.path, "exists", lambda p: False)
+    assert actions._zapret_unit() == "zapret.service"

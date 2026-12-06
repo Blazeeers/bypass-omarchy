@@ -56,7 +56,31 @@ TELEGRAM_PATHS = ("auto", "direct", "proxy")
 #: Юнит tg-ws-proxy: новый и старое имя (fallback).
 TGWS_UNITS = ("tg-ws-proxy.service", "TgWsProxy.service")
 #: Системная служба zapret; без прав — ``needs_privileges``, не pkexec.
+#: Целевая версия — zapret2 (bol-van/zapret2, ядро nfqws2): при наличии
+#: ``zapret2.service`` используем его, иначе откатываемся на zapret1.
 ZAPRET_UNIT = "zapret.service"
+ZAPRET2_UNIT = "zapret2.service"
+_ZAPRET_UNIT_DIRS = (
+    "/etc/systemd/system",
+    "/usr/lib/systemd/system",
+    "/lib/systemd/system",
+    "/run/systemd/system",
+)
+
+
+def _zapret_unit() -> str:
+    """Какой юнит zapret дёргать: zapret2 при наличии, иначе zapret1.
+
+    ``OMAVPN_ZAPRET_UNIT`` переопределяет выбор (тесты/ручная настройка).
+    Проверка — по файлам юнитов, без вызова systemctl на каждом действии.
+    """
+    override = os.environ.get("OMAVPN_ZAPRET_UNIT", "").strip()
+    if override:
+        return override
+    for base in _ZAPRET_UNIT_DIRS:
+        if os.path.exists(os.path.join(base, ZAPRET2_UNIT)):
+            return ZAPRET2_UNIT
+    return ZAPRET_UNIT
 
 #: Обновление списков Re:filter качает файлы из сети.
 REFILTER_TIMEOUT = 300.0
@@ -318,9 +342,10 @@ def zapret(op: str) -> dict[str, Any]:
     """``zapret.start|stop|restart``: системная служба; без прав — отказ."""
     if op not in ("start", "stop", "restart"):
         return _bad("zapret: допустимо start, stop или restart")
-    result = _systemctl(["systemctl", op, ZAPRET_UNIT])
+    unit = _zapret_unit()
+    result = _systemctl(["systemctl", op, unit])
     result["action"] = op
-    result["unit"] = ZAPRET_UNIT
+    result["unit"] = unit
     return result
 
 

@@ -51,7 +51,7 @@ updates, jobs, net, fsm, netmap, degraded`. Секреты (ссылки `vless:
 ### Сервисы и маршруты
 | Метод | Назначение |
 |---|---|
-| `zapret.start/stop/restart` | управление `zapret.service` (при отказе — `needs_privileges`, без pkexec) |
+| `zapret.start/stop/restart` | управление юнитом zapret: `zapret2.service` при наличии, иначе `zapret.service` (override — `OMAVPN_ZAPRET_UNIT`); при отказе — `needs_privileges`, без pkexec |
 | `zapret.set {strategy}`, `zapret.rescan` | стратегия / запрос автотюна |
 | `tgws.start/restart` | user-юнит `tg-ws-proxy` |
 | `refilter.on/off/update` | Re:filter (заблокированное через VPN) |
