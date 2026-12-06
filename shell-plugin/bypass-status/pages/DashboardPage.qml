@@ -12,6 +12,8 @@ Item {
   id: root
 
   property var snapshot: ({})
+  // Демо: правдоподобные профили/серверы вместо запросов к агенту.
+  property var vpnPreview: null
 
   // Наружу: странице пока нечем управлять, сигналы готовы для Ф2/Ф7.
   signal action(string id)
@@ -45,33 +47,6 @@ Item {
 
   readonly property string rev: root.hasAgent ? String(root.snap.rev) : "—"
   readonly property string level: String(root.iconState.level || "unknown")
-
-  readonly property string vpnStateText: {
-    var state = String(root.vpn.state || "")
-    if (state === "on") return "подключено"
-    if (state === "connecting") return "подключается"
-    if (state === "stopping") return "отключается"
-    if (state === "degraded" || state === "partial") return "с проблемами"
-    if (root.vpn.installed === false) return "не установлен"
-    if (state === "off" || state === "" || state === "unknown") return "выключено"
-    return state
-  }
-  readonly property string vpnMode: String(root.vpn.mode || "—")
-  readonly property string vpnServer: {
-    var value = String(root.vpn.node_name || root.vpn.server || root.vpn.profile_name || "")
-    return value !== "" ? value : "не выбран"
-  }
-  readonly property string vpnUptime: root.formatUptime(root.vpn.uptime)
-
-  function formatUptime(seconds) {
-    var total = Number(seconds || 0)
-    if (!(total > 0)) return ""
-    var hours = Math.floor(total / 3600)
-    var minutes = Math.floor((total % 3600) / 60)
-    if (hours > 0) return hours + " ч" + (minutes > 0 ? " " + minutes + " мин" : "")
-    if (minutes > 0) return minutes + " мин"
-    return Math.floor(total) + " с"
-  }
 
   implicitHeight: column.implicitHeight
 
@@ -113,65 +88,16 @@ Item {
     }
 
     // --- VPN ------------------------------------------------------------
-    Card {
+    VpnCard {
       width: parent.width
       visible: root.hasAgent
-      title: "VPN"
-      icon: "◆"
+      vpn: root.vpn
+      previewModel: root.vpnPreview
       foreground: root.fg
       accent: root.accent
       urgent: root.urgent
-
-      Text {
-        width: parent.width
-        text: root.vpnStateText + " · режим " + root.vpnMode
-          + (root.vpnUptime !== "" ? " · " + root.vpnUptime : "")
-        textFormat: Text.PlainText
-        color: root.vpnStateText === "выключено" ? root.dim : root.fg
-        font.family: root.fontFamily
-        font.pixelSize: Style.font.bodySmall
-        wrapMode: Text.WordWrap
-      }
-
-      Text {
-        width: parent.width
-        text: "Сервер: " + root.vpnServer
-        textFormat: Text.PlainText
-        color: root.dim
-        font.family: root.fontFamily
-        font.pixelSize: Style.font.caption
-        elide: Text.ElideRight
-      }
-
-      // Кнопки-заглушки: команды появятся в Ф2.
-      Row {
-        width: parent.width
-        spacing: Style.space(8)
-
-        Repeater {
-          model: ["Подключить", "Лучший сервер", "Проверить"]
-
-          delegate: Rectangle {
-            required property string modelData
-            width: stubLabel.implicitWidth + Style.space(18)
-            height: Style.space(24)
-            radius: Style.cornerRadius > 0 ? Style.space(7) : 0
-            color: "transparent"
-            border.width: 1
-            border.color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.18)
-
-            Text {
-              id: stubLabel
-              anchors.centerIn: parent
-              text: modelData
-              textFormat: Text.PlainText
-              color: root.dim
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.caption
-            }
-          }
-        }
-      }
+      warning: Commons.Color.warning
+      muted: Commons.Color.muted
     }
 
     // --- Сетевая карта ---------------------------------------------------

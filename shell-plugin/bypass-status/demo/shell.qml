@@ -54,8 +54,9 @@ ShellRoot {
     icon: { level: "ok", busy: false },
     vpn: {
       installed: true, state: "on", mode: "tun", stack: "gvisor",
-      uptime: 4200, profile_name: "Автоматический выбор", node_name: "proxy-11",
-      socks_port: 10808
+      uptime: 4200, profile_index: 0, profile_name: "Автоматический выбор",
+      node_index: 2, node_name: "proxy-11",
+      socks_port: 10808, http_port: 10809, caps_ok: true, last_error: ""
     },
     health: {
       checked: 1764999820, stale: false, level: "ok", verdict: "ok",
@@ -89,9 +90,30 @@ ShellRoot {
     && Number(Backend.snapshot.rev || 0) > 0
   readonly property var shown: root.agentLive ? Backend.snapshot : root.sample
 
+  // Демо-данные VPN: VpnCard в режиме previewModel не зовёт Backend, поэтому
+  // раскрытие «Регионы и серверы» и клики работают без агента и без VPN.
+  readonly property var vpnPreviewModel: ({
+    profiles: [
+      { index: 0, name: "Автовыбор", servers: 6 },
+      { index: 1, name: "Нидерланды", servers: 4 },
+      { index: 2, name: "США", servers: 3 }
+    ],
+    nodes: [
+      { index: 0, name: "proxy-04", delay: 214, alive: true },
+      { index: 1, name: "proxy-07", delay: 486, alive: true },
+      { index: 2, name: "proxy-11", delay: 92, alive: true },
+      { index: 3, name: "proxy-13", delay: 1120, alive: true },
+      { index: 4, name: "proxy-14", delay: 0, alive: false }
+    ],
+    best: { profile_index: 0, node_index: 2, name: "proxy-11", delay: 92 }
+  })
+
   readonly property var pages: [root.dashboardPage, root.settingsPage]
   readonly property Component dashboardPage: Component {
-    DashboardPage { snapshot: root.shown }
+    DashboardPage {
+      snapshot: root.shown
+      vpnPreview: root.vpnPreviewModel
+    }
   }
   readonly property Component settingsPage: Component {
     SettingsPage { snapshot: root.shown }
@@ -204,6 +226,8 @@ ShellRoot {
           rev: root.shown.rev,
           level: root.shown.icon.level,
           tabs: strip.model.length,
+          profiles: root.vpnPreviewModel.profiles.length,
+          servers: root.vpnPreviewModel.nodes.length,
           connected: Backend.connected
         }))
       }
