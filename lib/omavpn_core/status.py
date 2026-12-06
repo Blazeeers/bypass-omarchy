@@ -30,6 +30,8 @@ import time
 from pathlib import Path
 from typing import Any, Mapping
 
+from . import updater
+
 __all__ = [
     "DEFAULT_TIMEOUT",
     "DEFAULT_HEALTH_TIMEOUT",
@@ -417,6 +419,69 @@ def _updates_section(raw: dict) -> dict:
     }
 
 
+def _compat_updates(raw: Any) -> dict:
+    """Привести секцию обновлений к форме, понятной старой и новой панели.
+
+    v4 пишет ``outdated``, прежние кэши — ``update``; оставляем оба ключа.
+    ``checked`` может отсутствовать или быть строкой, ``program`` — отсутствовать.
+    """
+    raw = _dict(raw)
+    components: dict[str, dict] = {}
+    for name, value in _dict(raw.get("components")).items():
+        item = _dict(value)
+        if not item:
+            continue
+        installed = _str(item.get("installed", ""))
+        latest = _str(item.get("latest", ""))
+        stale = bool(item.get("outdated", item.get("update", False)))
+        if not installed or not latest:
+            stale = False
+        entry = {
+            "installed": installed,
+            "latest": latest,
+            "outdated": stale,
+            "update": stale,
+        }
+        if item.get("error"):
+            entry["error"] = _str(item["error"])
+        components[str(name)] = entry
+    program: dict | None = None
+    program_raw = _dict(raw.get("program"))
+    if program_raw:
+        installed = _str(program_raw.get("installed", ""))
+        latest = _str(program_raw.get("latest", ""))
+        stale = bool(program_raw.get("outdated", program_raw.get("update", False)))
+        if not installed or not latest:
+            stale = False
+        program = {
+            "installed": installed,
+            "latest": latest,
+            "outdated": stale,
+            "update": stale,
+        }
+        for key in ("label", "error"):
+            if program_raw.get(key):
+                program[key] = _str(program_raw[key])
+    outdated_raw = raw.get("outdated")
+    outdated = [str(name) for name in outdated_raw] if isinstance(outdated_raw, list) else []
+    if not outdated:
+        outdated = [name for name, entry in components.items() if entry["outdated"]]
+        if program and program["outdated"]:
+            outdated.append("program")
+    result: dict[str, Any] = {
+        "checked": _num(raw.get("checked", 0)),
+        "components": components,
+        "outdated": outdated,
+    }
+    if program is not None:
+        result["program"] = program
+    if raw.get("error"):
+        result["error"] = _str(raw["error"])
+    if raw.get("cached"):
+        result["cached"] = True
+    return result
+
+
 # --------------------------------------------------------------------------- #
 # Публичный вход
 # --------------------------------------------------------------------------- #
@@ -470,6 +535,20 @@ def collect_state(
         # Оба источника молчат — vpn остаётся безопасными умолчаниями.
         vpn = _vpn_section({}, {}, settings_dict, moment)
 
+    # Обновления: таймер пишет кэш CLI, панель читает снапшот. Если проверка
+    # уже была (checked > 0), отдаём v4-контракт (outdated/program); иначе —
+    # легаси-секцию из bypass-status, чтобы не терять старые установки.
+    updates_section = _updates_section(_dict(bypass.get("updates")))
+    try:
+        fresh_updates = updater.cached(root)
+    except OSError:
+        fresh_updates = {}
+    if _num(fresh_updates.get("checked", 0)) > 0:
+        updates_section = fresh_updates
+    # Панель бывает старой и новой: отдаём оба ключа (update/outdated) и
+    # терпим отсутствующий program/checked.
+    updates_section = _compat_updates(updates_section)
+
     result: dict[str, Any] = {
         "vpn": vpn,
         "zapret": _zapret_section(_dict(bypass.get("zapret"))),
@@ -478,7 +557,7 @@ def collect_state(
         "route_audit": _route_audit_section(_dict(bypass.get("route_audit"))),
         "routes": _routes_section(routes_raw, status),
         "refilter": _refilter_section(refilter_raw, settings_dict),
-        "updates": _updates_section(_dict(bypass.get("updates"))),
+        "updates": updates_section,
         "direct": {
             "file": _str(_dict(bypass.get("direct")).get("file", "")),
             "count": _int(_dict(bypass.get("direct")).get("count", 0)),

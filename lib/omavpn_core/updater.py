@@ -94,6 +94,11 @@ _DEFAULT_HOURS = 24
 #: Сбой проверки (GitHub не ответил) держим в кэше 10 минут, а не сутки.
 PARTIAL_TTL = 600
 _DOWNLOAD_TIMEOUT = 60
+#: Верхний предел артефакта: компоненты весят единицы-десятки МБ, 200 МБ —
+#: заведомо больше любого законного релиза. Защита от бесконечного/чужого
+#: ответа, который иначе заполнит диск.
+_DOWNLOAD_MAX_BYTES = 200 * 1024 * 1024
+_DOWNLOAD_CHUNK = 64 * 1024
 _INSTALL_TIMEOUT = 900
 _VERIFY_TIMEOUT = 30
 
@@ -211,6 +216,82 @@ def cache_path(root: str | os.PathLike[str] | None = None) -> Path:
     return paths.state_dir(root) / "updates.json"
 
 
+def _cli_cache_path(root: str | os.PathLike[str] | None = None) -> Path:
+    """Кэш CLI/таймера ``<cache>/updater.json`` (bin/omavpn-updater).
+
+    Таймер ``omavpn-autoupdate`` запускает CLI, а CLI пишет свой кэш в cache,
+    не в state. Панель читала state и не видела найденное обновление.
+    """
+    return paths.cache_dir(root) / "updater.json"
+
+
+#: Ключи CLI-кэша → ключи контракта API/панели.
+_CLI_COMPONENTS = {
+    "zapret": "zapret",
+    "tgwsproxy": "tgws",
+    "xray": "xray-core",
+}
+
+
+def _from_cli_cache(data: Any) -> dict[str, Any] | None:
+    """Перевести кэш CLI в форму контракта ``updates.*``.
+
+    Формат CLI не меняем (его пишет отдельный исполняемый файл), читаем оба
+    ключа: ``update`` → ``outdated``. ``widget`` — это программа (плагин).
+    """
+    if not isinstance(data, dict):
+        return None
+    updates = data.get("updates")
+    if not isinstance(updates, dict):
+        return None
+    components: dict[str, dict[str, Any]] = {}
+    outdated: list[str] = []
+    for cli_name, name in _CLI_COMPONENTS.items():
+        item = updates.get(cli_name)
+        if not isinstance(item, dict):
+            continue
+        installed = str(item.get("installed") or "").strip()
+        latest = str(item.get("latest") or "").strip()
+        stale = bool(item.get("update")) and bool(installed) and bool(latest)
+        entry: dict[str, Any] = {
+            "installed": installed,
+            "latest": latest,
+            "outdated": stale,
+            # Старый ключ панели/старых сборок: оба поля означают одно и то же.
+            "update": stale,
+        }
+        if item.get("error"):
+            entry["error"] = str(item["error"])
+        components[name] = entry
+        if stale:
+            outdated.append(name)
+    widget = updates.get("widget")
+    widget = widget if isinstance(widget, dict) else {}
+    installed = str(widget.get("installed") or "").strip()
+    latest = str(widget.get("latest") or "").strip()
+    program = {
+        "installed": installed,
+        "latest": latest,
+        "outdated": bool(widget.get("update")) and bool(installed) and bool(latest),
+    }
+    program["update"] = program["outdated"]
+    if widget.get("error"):
+        program["error"] = str(widget["error"])
+    result = {
+        "checked": data.get("checked", 0),
+        "outdated": outdated,
+        "components": components,
+        "program": program,
+        "error": "",
+        "cached": True,
+        "source": "cli-cache",
+    }
+    if data.get("partial"):
+        result["partial"] = True
+    return result
+
+
+
 def empty_updates() -> dict[str, Any]:
     """Ответ «ещё не проверялось» в форме контракта."""
     return {
@@ -223,19 +304,32 @@ def empty_updates() -> dict[str, Any]:
     }
 
 
-def _read_cache(root: str | os.PathLike[str] | None = None) -> dict[str, Any] | None:
+def _read_cache(
+    root: str | os.PathLike[str] | None = None,
+    *,
+    allow_cli: bool = False,
+) -> dict[str, Any] | None:
     loaded = store.load_json(cache_path(root), default=None)
-    if not isinstance(loaded.data, dict):
-        return None
-    data = loaded.data
-    if not isinstance(data.get("components"), dict):
-        return None
-    return data
+    data = loaded.data if isinstance(loaded.data, dict) else None
+    if data is not None and isinstance(data.get("components"), dict):
+        return data
+    if allow_cli:
+        # Канонического кэша нет/он битый — читаем кэш CLI-таймера. Для check()
+        # это не годится (в нём нет url/sha256), поэтому fallback только для
+        # чтения панелью/API.
+        cli = store.load_json(_cli_cache_path(root), default=None)
+        return _from_cli_cache(cli.data)
+    return None
 
 
 def cached(root: str | os.PathLike[str] | None = None) -> dict[str, Any]:
-    """Последняя проверка с диска без сети; пустой кэш — «не проверялось»."""
-    data = _read_cache(root)
+    """Последняя проверка с диска без сети; клиентский кэш — как fallback.
+
+    Панель должна видеть то, что нашёл таймер (CLI пишет в ``<cache>/updater.json``).
+    Сначала читаем канонический ``<state>/updates.json``, затем переводим
+    CLI-кэш в тот же контракт.
+    """
+    data = _read_cache(root, allow_cli=True)
     if data is None:
         return empty_updates()
     result = copy.deepcopy(data)
@@ -393,6 +487,8 @@ def check(
             "installed": have,
             "latest": info["tag"],
             "outdated": stale,
+            # Совместимость: старые панели/снапшоты читают ключ update.
+            "update": stale,
         }
         if info["url"]:
             entry["url"] = info["url"]
@@ -412,6 +508,7 @@ def check(
         "latest": program_info["tag"],
         "outdated": bool(have) and _is_outdated(have, program_info["tag"]),
     }
+    program["update"] = program["outdated"]
     if program_info["url"]:
         program["url"] = program_info["url"]
     if program_info["sha256"]:
@@ -477,9 +574,41 @@ def _detail(value: Any) -> str:
 def _default_download(url: str, dest: Path) -> Path:
     dest.parent.mkdir(parents=True, exist_ok=True)
     request = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT})
-    with urllib.request.urlopen(request, timeout=_DOWNLOAD_TIMEOUT) as response:
-        with dest.open("wb") as handle:
-            shutil.copyfileobj(response, handle)
+
+    def too_big(size: int) -> UpdateError:
+        return UpdateError(
+            f"артефакт больше лимита {_DOWNLOAD_MAX_BYTES // (1024 * 1024)} МБ "
+            f"(получено {size} байт) — загрузка отменена"
+        )
+
+    try:
+        with urllib.request.urlopen(request, timeout=_DOWNLOAD_TIMEOUT) as response:
+            declared = response.headers.get("Content-Length") if response.headers else None
+            if declared is not None:
+                try:
+                    declared_size = int(declared)
+                except (TypeError, ValueError):
+                    declared_size = 0
+                if declared_size > _DOWNLOAD_MAX_BYTES:
+                    raise too_big(declared_size)
+            written = 0
+            with dest.open("wb") as handle:
+                while True:
+                    chunk = response.read(_DOWNLOAD_CHUNK)
+                    if not chunk:
+                        break
+                    written += len(chunk)
+                    if written > _DOWNLOAD_MAX_BYTES:
+                        raise too_big(written)
+                    handle.write(chunk)
+    except Exception:
+        # Частичный файл не должен оставаться: иначе следующий шаг примет
+        # обрезанный артефакт за скачанный.
+        try:
+            dest.unlink()
+        except OSError:
+            pass
+        raise
     return dest
 
 
@@ -1081,6 +1210,16 @@ def _update_component_locked(
             sha256 = str(source.get("sha256") or "")
     if not url:
         return _failure(name, "нет адреса загрузки: сначала выполните проверку обновлений")
+    if not str(sha256 or "").strip():
+        # Fail-closed: без digest нельзя убедиться, что скачано именно то, что
+        # проверено. Раньше проверка молча пропускалась и ставился любой
+        # артефакт по URL. Ничего не скачиваем и не трогаем share.
+        return _failure(
+            name,
+            "нет sha256 артефакта — установка отменена (fail-closed); "
+            "повторите проверку обновлений, чтобы получить digest",
+            manual=True,
+        )
 
     suffix = Path(urlsplit(url).path).suffix or ".bin"
     artifact = _work_dir(root) / f"{name}{suffix}"

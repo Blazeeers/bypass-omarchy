@@ -775,6 +775,20 @@ def test_updates_auto_without_cli_is_error(tmp_path, monkeypatch):
     assert "не найден" in res["error"]
 
 
+def test_updates_update_component_does_not_pass_fetch(tmp_path):
+    """RPC обновления компонента не должен падать TypeError из-за fetch.
+
+    update_component в updater.py не принимает fetch; раньше он попадал туда
+    из общего callbacks и RPC отвечал -32603. tgws — безопасный manual-отказ
+    без сети и установки, но сигнатура проверяется до тела.
+    """
+    res = Api(root=tmp_path).call("updates.update_component", {"name": "tgws"})
+
+    assert res["ok"] is False
+    assert res.get("manual") is True
+    assert "TypeError" not in " ".join(str(v) for v in res.get("errors", {}).values())
+
+
 
 def _write_tgws_config(root: Path, secret: str, port: int = 1443) -> None:
     tgws_dir = root / ".config" / "TgWsProxy"

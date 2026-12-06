@@ -815,7 +815,13 @@ class Api:
                 raise RpcError(
                     ERROR_CODES["invalid_params"], "нужен строковый name компонента"
                 )
-            return updater.update_component(name.strip(), **callbacks)
+            # update_component не ходит в сеть и не принимает fetch: передача
+            # его в **callbacks давала TypeError -32603. Сеть нужна только
+            # update_all/check, там fetch остаётся.
+            component_callbacks = {
+                key: value for key, value in callbacks.items() if key != "fetch"
+            }
+            return updater.update_component(name.strip(), **component_callbacks)
         if method == "updates.auto":
             return self._auto_update()
         raise RpcError(ERROR_CODES["method_not_found"], f"метод не найден: {method}")

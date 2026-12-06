@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 
+import pytest
+
 from omavpn_core import updater
 
 COMPS = list(updater.COMPONENTS)
@@ -83,6 +85,34 @@ def test_verify_failure_rolls_back(tmp_path):
     assert seen.get("restore") is True
 
 
+def test_missing_digest_fails_closed_before_download(tmp_path):
+    """Нет sha256 — установка отменяется, downloader/installer не вызываются."""
+    called = {"download": False, "install": False}
+
+    def downloader(url, dest):
+        called["download"] = True
+        raise AssertionError("скачивание при пустом digest")
+
+    def installer(name, path, root):
+        called["install"] = True
+        raise AssertionError("установка при пустом digest")
+
+    result = updater.update_component(
+        "zapret",
+        root=tmp_path,
+        url="https://example/zapret.tar.gz",
+        sha256="",
+        downloader=downloader,
+        installer=installer,
+    )
+
+    assert result["ok"] is False
+    assert result["manual"] is True
+    assert "sha256" in result["errors"]["zapret"]
+    assert called == {"download": False, "install": False}
+    assert not (tmp_path / ".local" / "share" / "omavpn" / "zapret").exists()
+
+
 def test_pick_asset_skips_sha_and_openwrt():
     assets = [
         {"name": "sha256sum.txt", "content_type": "text/plain",
@@ -121,3 +151,50 @@ def test_pick_asset_ignores_non_archives_when_no_archive():
                "browser_download_url": "https://e/readme.txt"}]
     url, _ = updater._pick_asset(assets)
     assert url == "https://e/readme.txt"
+
+
+class _FakeResponse:
+    """Мини-ответ urlopen: заголовки и куски тела без сети."""
+
+    def __init__(self, chunks, headers):
+        self._chunks = list(chunks)
+        self.headers = headers
+
+    def read(self, _size=-1):
+        return self._chunks.pop(0) if self._chunks else b""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def test_download_rejects_declared_oversize(tmp_path, monkeypatch):
+    """Content-Length больше лимита — отказ до записи файла."""
+    monkeypatch.setattr(updater, "_DOWNLOAD_MAX_BYTES", 1000)
+    response = _FakeResponse([b"x"], {"Content-Length": "2000"})
+    monkeypatch.setattr(
+        updater.urllib.request, "urlopen", lambda *a, **k: response
+    )
+    dest = tmp_path / "artifact.bin"
+
+    with pytest.raises(updater.UpdateError, match="лимит"):
+        updater._default_download("https://example/artifact", dest)
+
+    assert not dest.exists(), "файл не должен появляться при превышении"
+
+
+def test_download_stops_when_stream_exceeds_limit(tmp_path, monkeypatch):
+    """Без Content-Length считаем прочитанное; превысили — файл удалён."""
+    monkeypatch.setattr(updater, "_DOWNLOAD_MAX_BYTES", 1000)
+    response = _FakeResponse([b"a" * 600, b"b" * 600], {})
+    monkeypatch.setattr(
+        updater.urllib.request, "urlopen", lambda *a, **k: response
+    )
+    dest = tmp_path / "artifact.bin"
+
+    with pytest.raises(updater.UpdateError, match="лимит"):
+        updater._default_download("https://example/artifact", dest)
+
+    assert not dest.exists(), "частичный файл должен быть удалён"

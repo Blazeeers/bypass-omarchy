@@ -24,6 +24,98 @@ SB_URL="https://github.com/SagerNet/sing-box/releases/download/v${SB_VER}/sing-b
 say() { printf '\033[1;36m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m[!]\033[0m %s\n' "$*"; }
 
+# Готовность агента — это ответ по RPC, а не «юнит active». У юнита Type=simple
+# active выставляется до открытия сокета, поэтому одна проверка status через
+# фиксированную паузу давала ложный отказ на медленном старте. Ждём ограниченно
+# по общему дедлайну; status.get — только чтение, VPN не поднимает.
+agent_status() {
+  timeout 5 "$LOCAL_BIN/omavpnctl" status >/dev/null 2>&1
+}
+wait_agent_ready() { # $1 — общий дедлайн в секундах (по умолчанию 20)
+  local deadline=$((SECONDS + ${1:-20}))
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    if [ -x "$LOCAL_BIN/omavpnctl" ] && agent_status; then
+      return 0
+    fi
+    sleep 0.5
+  done
+  return 1
+}
+
+# Установка QML-плагина. Раньше ошибки rescan/enable/move подавлялись `|| true`,
+# и установщик говорил «Готово» даже когда виджет не встал. Теперь причина
+# складывается в PANEL_FAIL (глобальная: по ней итог и блокировка таймеров).
+PANEL_FAIL=""
+install_panel_plugin() {
+  local src="$HERE/shell-plugin/bypass-status" out
+  PANEL_FAIL=""
+  if [ ! -d "$src" ]; then
+    PANEL_FAIL="каталог shell-plugin/bypass-status не найден"
+    return 1
+  fi
+  say "Устанавливаю плагин панели ($PLUGIN_ID — виджет «Обходы»)…"
+  if ! mkdir -p "$PLUGIN_DIR/icons" "$PLUGIN_DIR/components" "$PLUGIN_DIR/pages"; then
+    PANEL_FAIL="не удалось создать $PLUGIN_DIR"
+    return 1
+  fi
+  # Полный набор v4: вход PanelV4 -> AppPanel -> components/pages + иконки.
+  local files=(
+    "$src/PanelV4.qml"
+    "$src/components/." "$src/pages/."
+  )
+  local file
+  for file in "${files[@]}"; do
+    if [ ! -e "$file" ]; then
+      PANEL_FAIL="в плагине нет $file"
+      return 1
+    fi
+  done
+  if ! cp -f "$src/PanelV4.qml" "$PLUGIN_DIR/" \
+     || ! cp -rf "$src/components/." "$PLUGIN_DIR/components/" \
+     || ! cp -rf "$src/pages/." "$PLUGIN_DIR/pages/"; then
+    PANEL_FAIL="не удалось скопировать файлы плагина в $PLUGIN_DIR"
+    return 1
+  fi
+  shopt -s nullglob
+  local icons=("$src/icons/"*.png)
+  shopt -u nullglob
+  if [ ${#icons[@]} -gt 0 ] && ! cp -f "${icons[@]}" "$PLUGIN_DIR/icons/"; then
+    PANEL_FAIL="не удалось скопировать иконки плагина"
+    return 1
+  fi
+  if [ -f "$HERE/manifest.json" ]; then
+    # Корневой манифест указывает entryPoints.barWidget = PanelV4.qml.
+    if ! cp -f "$HERE/manifest.json" "$PLUGIN_DIR/manifest.json"; then
+      PANEL_FAIL="не удалось поставить manifest.json плагина"
+      return 1
+    fi
+  else
+    PANEL_FAIL="в корне проекта нет manifest.json"
+    return 1
+  fi
+  if ! command -v omarchy-shell >/dev/null 2>&1; then
+    PANEL_FAIL="omarchy-shell не найден — плагин не включён"
+    return 1
+  fi
+  if ! out="$(omarchy-shell shell rescanPlugins 2>&1)"; then
+    PANEL_FAIL="omarchy-shell shell rescanPlugins: ${out:-ошибка без текста}"
+    return 1
+  fi
+  if ! command -v omarchy >/dev/null 2>&1; then
+    PANEL_FAIL="omarchy не найден — плагин не включён"
+    return 1
+  fi
+  if ! out="$(omarchy plugin enable "$PLUGIN_ID" 2>&1)"; then
+    PANEL_FAIL="omarchy plugin enable $PLUGIN_ID: ${out:-ошибка без текста}"
+    return 1
+  fi
+  if ! out="$(omarchy bar move "$PLUGIN_ID" --section right 2>&1)"; then
+    PANEL_FAIL="omarchy bar move $PLUGIN_ID: ${out:-ошибка без текста}"
+    return 1
+  fi
+  return 0
+}
+
 # Юнит systemd пишем только если содержимое изменилось: раньше `cat >` каждый
 # раз затирал файл, и правки пользователя (интервал в таймере, Environment=)
 # пропадали молча. Изменённый юнит сохраняем рядом как .bak — так видно, что
@@ -390,31 +482,28 @@ if [ -f "$HERE/bin/omavpn-agent" ] && [ -d "$HERE/lib/omavpn_core" ] \
     # Ранний гейт уже отклонил активный агент. Повторная проверка — только
     # чтобы не перезапускать процесс, который подняли параллельно.
     if systemctl --user is-active --quiet "$AGENT_UNIT_NAME"; then
-      warn "Агент стал активен во время установки — не перезапускаю его."
+      # «Активен» ≠ «готов»: у Type=simple сокет открывается позже, а старый
+      # процесс мог остаться без нового кода. Проверяем ответ по RPC.
+      if wait_agent_ready 10; then
+        warn "Агент стал активен во время установки — status отвечает, не перезапускаю."
+      else
+        AGENT_FAIL="агент был активен во время установки, но omavpnctl status не ответил за 10 с"
+      fi
       warn "Новые файлы на диске; перезапустите вручную в окно обслуживания:"
       warn "  systemctl --user restart $AGENT_UNIT_NAME"
     elif [ "$UNIT_ACTION" = "skip" ] || [ ! -f "$AGENT_UNIT" ]; then
       AGENT_FAIL="юнит $AGENT_UNIT не установлен — агенту неоткуда стартовать"
     elif ! systemctl --user enable --now "$AGENT_UNIT_NAME" >/dev/null 2>&1; then
       AGENT_FAIL="systemctl --user enable --now $AGENT_UNIT_NAME завершился ошибкой"
-    else
-      # Агент после старта открывает сокет не мгновенно, но «Подключено» до
-      # первого ответа было бы ложью. Ждём ограниченно; статус спрашиваем
-      # только чтением (status.get), VPN не поднимаем.
-      agent_ready=0
-      for _ in $(seq 1 15); do
-        if systemctl --user is-active --quiet "$AGENT_UNIT_NAME"; then
-          agent_ready=1
-          break
-        fi
-        sleep 1
-      done
-      if [ "$agent_ready" != 1 ]; then
-        AGENT_FAIL="агент не стал active за 15 с после запуска"
+    elif ! wait_agent_ready 20; then
+      # Причина отказа — по факту: не поднялся процесс, нет клиента или не
+      # ответил RPC. «Готово» без ответа не бывает.
+      if ! systemctl --user is-active --quiet "$AGENT_UNIT_NAME"; then
+        AGENT_FAIL="агент не стал active за 20 с после запуска"
       elif [ ! -x "$LOCAL_BIN/omavpnctl" ]; then
         AGENT_FAIL="не найден $LOCAL_BIN/omavpnctl — проверить готовность нельзя"
-      elif ! timeout 20 "$LOCAL_BIN/omavpnctl" status >/dev/null 2>&1; then
-        AGENT_FAIL="агент active, но omavpnctl status не ответил (status.get — только чтение)"
+      else
+        AGENT_FAIL="агент active, но omavpnctl status не ответил за 20 с (status.get — только чтение)"
       fi
     fi
   else
@@ -469,29 +558,27 @@ else
 fi
 
 # --- Плагин панели -----------------------------------------------------------
-if [ -d "$HERE/shell-plugin/bypass-status" ]; then
-  say "Устанавливаю плагин панели ($PLUGIN_ID — виджет «Обходы»)…"
-  mkdir -p "$PLUGIN_DIR/icons" "$PLUGIN_DIR/components" "$PLUGIN_DIR/pages"
-  # Полный набор v4: вход PanelV4 -> AppPanel -> components/pages + иконки.
-  cp -f "$HERE/shell-plugin/bypass-status/PanelV4.qml" "$PLUGIN_DIR/"
-  cp -f "$HERE/shell-plugin/bypass-status/Panel.qml" "$PLUGIN_DIR/" 2>/dev/null || true
-  cp -rf "$HERE/shell-plugin/bypass-status/components/." "$PLUGIN_DIR/components/"
-  cp -rf "$HERE/shell-plugin/bypass-status/pages/." "$PLUGIN_DIR/pages/"
-  cp -f "$HERE/shell-plugin/bypass-status/icons/"*.png "$PLUGIN_DIR/icons/" 2>/dev/null || true
-  # Корневой манифест уже указывает entryPoints.barWidget = PanelV4.qml.
-  cp -f "$HERE/manifest.json" "$PLUGIN_DIR/manifest.json"
-  if command -v omarchy-shell >/dev/null; then
-    omarchy-shell shell rescanPlugins >/dev/null 2>&1 || true
-    if command -v omarchy >/dev/null; then
-      omarchy plugin enable "$PLUGIN_ID" >/dev/null 2>&1 || true
-      omarchy bar move "$PLUGIN_ID" --section right >/dev/null 2>&1 || true
-    fi
-  else
-    warn "omarchy-shell не найден в PATH — включите виджет вручную: omarchy plugin enable $PLUGIN_ID"
-  fi
-else
-  warn "Каталог shell-plugin/bypass-status не найден — виджет не установлен"
+if ! install_panel_plugin; then
+  warn "Плагин панели не готов: $PANEL_FAIL"
 fi
+
+# Готовность разделена: VPN-таймеры (guard, route-audit, refilter, updates)
+# работают через CLI и не зависят от панели/агентского сокета. Их отсутствие
+# оставило бы VPN без надзора, если панель не встала (например, rescan в TTY
+# без живой оболочки). Автозапуск и всё, что требует агента, — отдельный гейт.
+RUNTIME_OK=1     # сюда дошли только после успешной раскладки runtime v4
+readiness() {    # $1 — AGENT_FAIL, $2 — PANEL_FAIL
+  AGENT_OK=1
+  if [ -n "$1" ]; then AGENT_OK=0; fi
+  PANEL_OK=1
+  if [ -n "$2" ]; then PANEL_OK=0; fi
+  TIMERS_OK=$RUNTIME_OK
+  AUTOSTART_ENABLED=0
+}
+readiness "$AGENT_FAIL" "$PANEL_FAIL"
+vpn_timers_ready() { [ "$TIMERS_OK" = 1 ]; }
+autostart_ready() { [ "$AGENT_OK" = 1 ] && [ "$PANEL_OK" = 1 ]; }
+install_result_code() { [ "$AGENT_OK" = 1 ] && [ "$PANEL_OK" = 1 ]; }
 
 # --- CLI виджета «Обходы» --------------------------------------------------
 if [ -f "$HERE/bin/bypass-status" ]; then
@@ -579,9 +666,23 @@ WantedBy=graphical-session.target
 EOF
 
   systemctl --user daemon-reload >/dev/null 2>&1 || true
-  systemctl --user enable --now omavpn-guard.timer >/dev/null 2>&1 || \
-    warn "Не удалось включить omavpn-guard.timer — включи вручную: systemctl --user enable --now omavpn-guard.timer"
-  systemctl --user enable omavpn-autostart.service >/dev/null 2>&1 || true
+  if vpn_timers_ready; then
+    systemctl --user enable --now omavpn-guard.timer >/dev/null 2>&1 || \
+      warn "Не удалось включить omavpn-guard.timer — включи вручную: systemctl --user enable --now omavpn-guard.timer"
+  else
+    warn "Runtime не готов — omavpn-guard.timer НЕ включён."
+  fi
+  # Автозапуск требует готового агента и панели: без них он поднимал бы VPN
+  # для неработающей панели.
+  if autostart_ready; then
+    if systemctl --user enable omavpn-autostart.service >/dev/null 2>&1; then
+      AUTOSTART_ENABLED=1
+    else
+      warn "Не удалось включить omavpn-autostart.service — включи вручную: systemctl --user enable omavpn-autostart.service"
+    fi
+  else
+    warn "Агент/панель не готовы — omavpn-autostart.service НЕ включён."
+  fi
 fi
 
 # --- Аудит маршрутов --------------------------------------------------------
@@ -675,15 +776,19 @@ WantedBy=timers.target
 EOF
 
     systemctl --user daemon-reload >/dev/null 2>&1 || true
-    systemctl --user enable --now omavpn-route-audit.timer >/dev/null 2>&1 || \
-      warn "Не удалось включить omavpn-route-audit.timer — включи вручную: systemctl --user enable --now omavpn-route-audit.timer"
-    systemctl --user enable --now omavpn-route-recheck.timer >/dev/null 2>&1 || \
-      warn "Не удалось включить omavpn-route-recheck.timer — включи вручную: systemctl --user enable --now omavpn-route-recheck.timer"
-    # Однократный запуск без блокировки: OnUnitActiveSec отсчитывается от
-    # последнего запуска сервиса, и первый прогон должен случиться сразу, а не
-    # ждать OnActiveSec/OnBootSec.
-    systemctl --user start --no-block omavpn-route-audit.service >/dev/null 2>&1 || true
-    systemctl --user start --no-block omavpn-route-recheck.service >/dev/null 2>&1 || true
+    if vpn_timers_ready; then
+      systemctl --user enable --now omavpn-route-audit.timer >/dev/null 2>&1 || \
+        warn "Не удалось включить omavpn-route-audit.timer — включи вручную: systemctl --user enable --now omavpn-route-audit.timer"
+      systemctl --user enable --now omavpn-route-recheck.timer >/dev/null 2>&1 || \
+        warn "Не удалось включить omavpn-route-recheck.timer — включи вручную: systemctl --user enable --now omavpn-route-recheck.timer"
+      # Однократный запуск без блокировки: OnUnitActiveSec отсчитывается от
+      # последнего запуска сервиса, и первый прогон должен случиться сразу, а не
+      # ждать OnActiveSec/OnBootSec.
+      systemctl --user start --no-block omavpn-route-audit.service >/dev/null 2>&1 || true
+      systemctl --user start --no-block omavpn-route-recheck.service >/dev/null 2>&1 || true
+    else
+      warn "Runtime не готов — таймеры аудита маршрутов НЕ включены."
+    fi
   else
     warn "systemctl не найден — таймеры аудита маршрутов не поставлены (bypass-status --route-audit можно запускать вручную)"
   fi
@@ -714,7 +819,12 @@ Persistent=true
 WantedBy=timers.target
 EOF
   systemctl --user daemon-reload >/dev/null 2>&1 || true
-  systemctl --user enable --now omavpn-updates.timer >/dev/null 2>&1 || true
+  if vpn_timers_ready; then
+    systemctl --user enable --now omavpn-updates.timer >/dev/null 2>&1 || \
+      warn "Не удалось включить omavpn-updates.timer — включи вручную: systemctl --user enable --now omavpn-updates.timer"
+  else
+    warn "Runtime не готов — omavpn-updates.timer и omavpn-autoupdate.timer НЕ включены."
+  fi
 
   # --- Проверка обновлений по таймеру (без установки кода) -----------------
   # Раньше этот таймер сам применял обновления виджета и компонентов и
@@ -747,7 +857,10 @@ Persistent=true
 WantedBy=timers.target
 EOF
   systemctl --user daemon-reload >/dev/null 2>&1 || true
-  systemctl --user enable --now omavpn-autoupdate.timer >/dev/null 2>&1 || true
+  if vpn_timers_ready; then
+    systemctl --user enable --now omavpn-autoupdate.timer >/dev/null 2>&1 || \
+      warn "Не удалось включить omavpn-autoupdate.timer — включи вручную: systemctl --user enable --now omavpn-autoupdate.timer"
+  fi
 fi
 
 # --- Re:filter: списки заблокированного в РФ -------------------------------
@@ -789,8 +902,12 @@ WantedBy=timers.target
 EOF
 
 systemctl --user daemon-reload >/dev/null 2>&1 || true
-systemctl --user enable --now omavpn-refilter.timer >/dev/null 2>&1 || \
-  warn "Не удалось включить omavpn-refilter.timer — включи вручную: systemctl --user enable --now omavpn-refilter.timer"
+if vpn_timers_ready; then
+  systemctl --user enable --now omavpn-refilter.timer >/dev/null 2>&1 || \
+    warn "Не удалось включить omavpn-refilter.timer — включи вручную: systemctl --user enable --now omavpn-refilter.timer"
+else
+  warn "Runtime не готов — omavpn-refilter.timer НЕ включён."
+fi
 
 # --- Подписка ---------------------------------------------------------------
 SUB_FILE="$HOME_DIR/.config/omavpn/subscription"
@@ -847,15 +964,25 @@ fi
 # «Готово» без работающего агента — ровно та ошибка, из-за которой панель на
 # чистой установке оставалась без данных. Если агент не поднялся или статус не
 # отвечает, возвращаем причину и ненулевой код.
-if [ -n "$AGENT_FAIL" ]; then
+if ! install_result_code; then
   cat >&2 <<EOF
 
-Установка НЕ завершена: $AGENT_FAIL
+Установка НЕ завершена полностью.
+  Агент:  ${AGENT_FAIL:-готов}
+  Панель: ${PANEL_FAIL:-готова}
 
-Файлы, хуки и виджет на месте, но панель не получит состояние VPN.
+Файлы и хуки на месте; VPN-таймеры (guard, route-audit, refilter, updates) включены:
+  $TIMERS_OK (1 — включены).
+Автозапуск агента: $AUTOSTART_ENABLED (1 — включён).
+
+Панель не получит состояние VPN или виджет не включён.
 Проверить: systemctl --user status $AGENT_UNIT_NAME
            journalctl --user -u $AGENT_UNIT_NAME -n 50
+
 Затем:     systemctl --user start $AGENT_UNIT_NAME
+           omarchy plugin enable $PLUGIN_ID
+           omarchy bar move $PLUGIN_ID --section right
+           systemctl --user enable omavpn-autostart.service
 EOF
   exit 1
 fi
