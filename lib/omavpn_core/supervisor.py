@@ -35,7 +35,7 @@ import threading
 import time
 from typing import Any, Callable
 
-from . import activity, config, fsm, netmap, netmem, state, status, traffic
+from . import activity, config, diagnose, fsm, history, netmap, netmem, state, status, traffic
 from .events import EventBus, state_event
 
 __all__ = [
@@ -266,6 +266,8 @@ class Supervisor:
         # --- FSM надзора и память сети (Ф4b) -----------------------------
         self._apply_fsm(snapshot, moment)
         self._apply_net(snapshot, moment)
+        self._apply_history(snapshot, moment)
+        self._apply_diagnose(snapshot, settings)
 
         # --- журнал действий ---------------------------------------------
         activity_changed = False
@@ -411,6 +413,26 @@ class Supervisor:
         current = snapshot.get("net")
         if _net_signature(fresh) != _net_signature(current):
             snapshot["net"] = fresh
+
+    # --- история и диагностика (Ф6) --------------------------------------
+    def _apply_history(self, snapshot: dict[str, Any], moment: float) -> None:
+        """Записать строку истории (дедуп по подписи) и обновить сводку."""
+        try:
+            history.append(snapshot, now=moment, root=self.root)
+            snapshot["history_summary"] = history.summary(
+                activity=snapshot.get("activity"),
+                root=self.root,
+                now=moment,
+            )
+        except Exception:
+            log.exception("не удалось обновить историю")
+
+    def _apply_diagnose(self, snapshot: dict[str, Any], settings: dict[str, Any]) -> None:
+        """Список проблем по фактам снапшота; сеть не трогается."""
+        try:
+            snapshot["diagnose"] = diagnose.diagnose(snapshot, settings)
+        except Exception:
+            log.exception("не удалось построить диагноз")
 
     # --- цикл -------------------------------------------------------------
     def start(self) -> None:
