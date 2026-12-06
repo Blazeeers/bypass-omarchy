@@ -142,6 +142,8 @@ def test_seed_profiles_fills_domain_templates():
     ids = {item["id"] for item in seeded}
     assert not ids & {"dota2", "minecraft", "warframe", "steam-downloads", "roblox"}
     assert {"twitch", "epic-games", "battlenet", "coinbase"} <= ids
+    # API-эндпоинты LLM тоже туннельные — попадают в засев
+    assert {"openai-api", "gemini-api"} <= ids
 
     # повторный засев на тех же настройках ничего не добавляет
     assert profiles._seed_profiles(settings) == 0

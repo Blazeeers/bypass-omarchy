@@ -75,12 +75,19 @@ Item {
     { id: "voice", label: "голос", glyph: "◎" },
     { id: "video", label: "видео", glyph: "▣" },
     { id: "launcher", label: "лаунчер", glyph: "⌷" },
-    { id: "service", label: "сервис", glyph: "⬡" }
+    { id: "service", label: "сервис", glyph: "⬡" },
+    { id: "api", label: "API", glyph: "⟨⟩" }
   ]
   readonly property var paths: [
     { id: "direct", label: "напрямую" },
     { id: "proxy", label: "через VPN" }
   ]
+
+  // Фильтр списка по категории; "all" — показывать всё.
+  property string categoryFilter: "all"
+  // Кнопки категорий: только те виды, что реально есть среди профилей.
+  readonly property var categories: root.buildCategories()
+  readonly property var filteredProfiles: root.buildFiltered()
 
   readonly property bool preview: root.previewModel !== null
     && root.previewModel !== undefined && typeof root.previewModel === "object"
@@ -209,6 +216,48 @@ Item {
       if (root.profiles[i] && root.profiles[i].enabled === true) count += 1
     }
     return count
+  }
+
+  // Заголовочная форма вида: «Игры», «Лаунчеры», «Нейросети»…
+  function categoryLabel(kind) {
+    if (kind === "game") return "Игры"
+    if (kind === "launcher") return "Лаунчеры"
+    if (kind === "api") return "API"
+    if (kind === "service") return "Сервисы"
+    if (kind === "stream") return "Стримы"
+    if (kind === "voice") return "Голос"
+    if (kind === "video") return "Видео"
+    return String(kind)
+  }
+
+  // Кнопки категорий: «Все» плюс по видам, которые есть среди профилей.
+  function buildCategories() {
+    var order = ["game", "launcher", "api", "service", "stream", "voice", "video"]
+    var counts = {}
+    for (let i = 0; i < root.profiles.length; i++) {
+      const kind = String(root.profiles[i].kind || "")
+      if (kind === "") continue
+      counts[kind] = (counts[kind] || 0) + 1
+    }
+    var list = [{ id: "all", label: "Все", count: root.profiles.length }]
+    for (let k = 0; k < order.length; k++) {
+      if (counts[order[k]] !== undefined)
+        list.push({ id: order[k], label: root.categoryLabel(order[k]), count: counts[order[k]] })
+    }
+    for (const extra in counts) {
+      if (order.indexOf(extra) < 0)
+        list.push({ id: extra, label: root.categoryLabel(extra), count: counts[extra] })
+    }
+    return list
+  }
+
+  function buildFiltered() {
+    if (root.categoryFilter === "all") return root.profiles
+    var list = []
+    for (let i = 0; i < root.profiles.length; i++) {
+      if (String(root.profiles[i].kind || "") === root.categoryFilter) list.push(root.profiles[i])
+    }
+    return list
   }
 
   function findProfile(id) {
@@ -1267,6 +1316,35 @@ Item {
       }
     }
 
+    // --- категории: кнопки-фильтры --------------------------------------
+    Flow {
+      width: parent.width
+      spacing: Style.space(5)
+      visible: root.profiles.length > 0
+
+      Repeater {
+        model: root.categories
+
+        delegate: ActionButton {
+          required property var modelData
+          label: modelData.label + (modelData.count > 0 ? " · " + modelData.count : "")
+          primary: root.categoryFilter === modelData.id
+          onActivated: root.categoryFilter = modelData.id
+        }
+      }
+    }
+
+    Text {
+      width: parent.width
+      visible: root.profiles.length > 0 && root.filteredProfiles.length === 0
+      text: "в категории «" + root.categoryLabel(root.categoryFilter) + "» пока пусто"
+      textFormat: Text.PlainText
+      color: root.dim
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.caption
+      wrapMode: Text.WordWrap
+    }
+
     // --- пустое состояние -----------------------------------------------
     Card {
       width: parent.width
@@ -1291,7 +1369,7 @@ Item {
     }
 
     Repeater {
-      model: root.profiles
+      model: root.filteredProfiles
 
       delegate: ProfileCard {
         required property var modelData

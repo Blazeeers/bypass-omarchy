@@ -62,8 +62,9 @@ __all__ = [
 ]
 
 #: Виды профилей (SPEC 2.5, как в Windows-версии) плюс ``service`` —
-#: веб-сервисы, доступные только через туннель (ИИ, соцсети, биржи).
-KINDS = ("game", "stream", "voice", "video", "launcher", "service")
+#: веб-сервисы, доступные только через туннель (соцсети, биржи), и ``api`` —
+#: API-эндпоинты LLM, к которым подключаются агенты (OpenAI, Anthropic…).
+KINDS = ("game", "stream", "voice", "video", "launcher", "service", "api")
 #: Куда уводить домены профиля: прямо или через туннель.
 PATHS = ("direct", "proxy")
 #: Причина, которой помечаются записи профиля в ``route_overrides.json``.
@@ -291,6 +292,48 @@ BUILTIN_TEMPLATES: tuple[dict[str, Any], ...] = (
         "process_only": False,
         "description": "Coinbase ограничивает вход из РФ (санкции) — доступ "
                        "через туннель.",
+    },
+    # --- API-эндпоинты LLM для агентов ---------------------------------------
+    {
+        "id": "openai-api",
+        "name": "OpenAI API",
+        "kind": "api",
+        "path": "proxy",
+        "domains": ["api.openai.com"],
+        "process_only": False,
+        "description": "API OpenAI для агентов — недоступен из РФ (гео/сеть). "
+                       "Домен уже в Re:filter; профиль — явный переключатель "
+                       "туннеля.",
+    },
+    {
+        "id": "anthropic-api",
+        "name": "Anthropic API",
+        "kind": "api",
+        "path": "proxy",
+        "domains": ["api.anthropic.com"],
+        "process_only": False,
+        "description": "API Anthropic/Claude для агентов; недоступен из РФ. "
+                       "Домен в Re:filter; профиль для туннеля.",
+    },
+    {
+        "id": "gemini-api",
+        "name": "Google Gemini API",
+        "kind": "api",
+        "path": "proxy",
+        "domains": ["generativelanguage.googleapis.com"],
+        "process_only": False,
+        "description": "API Gemini (generativelanguage) для агентов; из РФ "
+                       "недоступен. Домен не в Re:filter — через туннель.",
+    },
+    {
+        "id": "xai-api",
+        "name": "xAI Grok API",
+        "kind": "api",
+        "path": "proxy",
+        "domains": ["api.x.ai"],
+        "process_only": False,
+        "description": "API xAI/Grok для агентов; недоступен из РФ. Домен в "
+                       "Re:filter; профиль для туннеля.",
     },
 
 )

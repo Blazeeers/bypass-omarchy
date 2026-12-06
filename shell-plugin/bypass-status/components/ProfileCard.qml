@@ -86,6 +86,7 @@ Item {
     if (value === "video") return root.mixColor(root.accent, root.urgent, 0.35)
     if (value === "launcher") return root.muted
     if (value === "service") return root.mixColor(root.accent, root.foreground, 0.5)
+    if (value === "api") return root.mixColor(root.accent, root.warning, 0.5)
     return root.accent
   }
 
@@ -101,6 +102,7 @@ Item {
     if (value === "video") return "▣"
     if (value === "launcher") return "⌷"
     if (value === "service") return "⬡"
+    if (value === "api") return "⟨⟩"
     return "◇"
   }
 
@@ -111,6 +113,7 @@ Item {
     if (value === "video") return "видео"
     if (value === "launcher") return "лаунчер"
     if (value === "service") return "сервис"
+    if (value === "api") return "API"
     return value !== "" ? value : "профиль"
   }
 
