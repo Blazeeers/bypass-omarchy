@@ -4,6 +4,17 @@
 Формат — [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 версии — [SemVer](https://semver.org/lang/ru/).
 
+## [Unreleased]
+
+### Исправлено
+- **Discord не работал при `discord_via=vpn`:** настройка влияла только на
+  диагностику, а сборка sing-box держала `gateway.discord.gg`,
+  `cdn.discordapp.com` и остальные домены клиента в direct-правиле — при живом
+  API приложение висело на «подключение» (SYN-таймаут к шлюзу и CDN). Теперь
+  при `discord_via=vpn` весь набор `DISCORD_DOMAINS` идёт в proxy-правило
+  (`route list` показывает источник `setting`), и `direct_domains.txt`/умолчания
+  его не перебивают. Оверрайд `route set <домен> direct` по-прежнему сильнее.
+
 ## [4.0.0-rc.2] — 2026-12-06
 
 Второй релиз-кандидат: аудит 4.0.0-rc.1 по итогам внешних правок — отказ от
