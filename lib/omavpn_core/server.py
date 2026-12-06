@@ -30,6 +30,8 @@ class AgentServer:
         status_enabled: bool = True,
         health_enabled: bool = True,
         traffic_enabled: bool = True,
+        dry_run: bool = True,
+        actions: dict | None = None,
     ) -> None:
         self.root = root
         self.bus = EventBus()
@@ -42,8 +44,10 @@ class AgentServer:
             status_enabled=status_enabled,
             health_enabled=health_enabled,
             traffic_enabled=traffic_enabled,
+            dry_run=dry_run,
+            actions=actions,
         )
-        self.api = Api(root, bus=self.bus, jobs=self.jobs)
+        self.api = Api(root, bus=self.bus, jobs=self.jobs, supervisor=self.supervisor)
         self.socket_path = (
             Path(socket_path) if socket_path is not None else default_socket_path(root)
         )

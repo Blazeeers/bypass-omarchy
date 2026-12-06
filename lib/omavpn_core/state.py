@@ -92,6 +92,7 @@ def initial_state() -> dict[str, Any]:
             "caps_ok": False,
             "last_error": "",
             "settings_error": "",
+            "needs_privileges": False,
         },
         "zapret": {
             "installed": False,
@@ -147,7 +148,25 @@ def initial_state() -> dict[str, Any]:
         "wizard": {"needed": True, "step": "transfer", "done_at": 0},
         "updates": {"checked": 0, "components": {}, "outdated": []},
         "jobs": [],
-        "net": {"key": "", "iface": "", "ssid": "", "strategy": "", "updated": 0},
+        "net": {
+            "key": "",
+            "iface": "",
+            "ssid": "",
+            "strategy": "",
+            "source": "none",
+            "age": None,
+            "updated": 0,
+        },
+        "fsm": {
+            "state": "OFF",
+            "desired": "on",
+            "since": now,
+            "fail_streak": 0,
+            "needs_privileges": False,
+            "heal_enabled": True,
+            "decision": None,
+            "dry_run": True,
+        },
     }
 
 

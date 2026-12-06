@@ -182,6 +182,7 @@ class GuardFSM:
         policy: GuardPolicy | None = None,
         clock: Callable[[], float] | None = None,
         switch_enabled: bool = True,
+        heal_enabled: bool = True,
     ) -> None:
         want = str(desired or "").strip().lower()
         if want not in _DESIRED:
@@ -213,6 +214,8 @@ class GuardFSM:
         self.switches = 0
 
         self.switch_enabled = bool(switch_enabled)
+        #: `settings.autoheal=false` выключает только heal/switch, не start/stop.
+        self.heal_enabled = bool(heal_enabled)
         self.needs_privileges = False
         self.privileges_reason = ""
 
@@ -278,6 +281,8 @@ class GuardFSM:
 
     def _maybe_heal(self, now: float) -> Decision:
         """Решить, можно ли лечить сейчас, и чем именно (heal/switch)."""
+        if not self.heal_enabled:
+            return self._say(None, "автолечение выключено в настройках")
         if not self._fresh(now):
             return self._say(None, "отчёт устарел — heal не запускается")
 
@@ -453,6 +458,10 @@ class GuardFSM:
         self.needs_privileges = bool(required)
         self.privileges_reason = str(reason or "") if required else ""
 
+    def set_heal_enabled(self, enabled: bool) -> None:
+        """Включить/выключить heal-решения (``settings.autoheal``)."""
+        self.heal_enabled = bool(enabled)
+
     def tick(self, now: float | None = None) -> Decision:
         """Проверить дедлайны и выдать следующее действие, если пора."""
         now = self._now(now)
@@ -541,6 +550,7 @@ class GuardFSM:
                 "heal_failures": int(self.heal_failures),
                 "switches": int(self.switches),
             },
+            "heal_enabled": bool(self.heal_enabled),
             "needs_privileges": bool(self.needs_privileges),
             "reason": self.last_reason,
             "error": self.last_error,

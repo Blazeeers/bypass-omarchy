@@ -11,12 +11,20 @@
 * health — только если ``health_enabled`` и прошёл ``health_interval``
   (по умолчанию 600 с). Тяжёлая проба идёт в фоне, чтобы не блокировать цикл;
 * журнал действий — раз в ``activity_interval`` (30 с);
+* FSM надзора (Ф4b) — на каждом тике: намерение из ``settings``, свежий
+  ``health`` и ``tick`` дают :class:`~omavpn_core.fsm.Decision`. Действия
+  выполняются **только** через инъектируемый словарь ``actions`` и только при
+  ``dry_run=False``; по умолчанию ``dry_run=True`` — решение попадает в
+  ``state.fsm.decision``, но система не трогается. ``needs_privileges`` —
+  флаг в состоянии, никакого ``pkexec`` из цикла;
+* память сети (Ф4b) — только чтение ``zapret-autotune`` через :mod:`netmem`;
 * ``state.json`` пишется только при реальной смене содержимого, ``rev``
   растёт только тогда же; события ``state``/``health``/``activity`` — по
   факту изменения.
 
-**Ни одного действия** над VPN/сервисами здесь нет: только чтение статусов,
-запись снапшота под ``OMAVPN_ROOT`` и события. Действия — Ф2+ и FSM.
+Старых отдельных heal-путей здесь нет и не должно появляться: единственный
+владелец действий — FSM (``actions``). Health-проба идёт с
+``--health-json`` (``heal_vpn=False``), поэтому чтение статуса ничего не лечит.
 """
 
 from __future__ import annotations
@@ -27,10 +35,16 @@ import threading
 import time
 from typing import Any, Callable
 
-from . import activity, config, netmap, state, status, traffic
+from . import activity, config, fsm, netmap, netmem, state, status, traffic
 from .events import EventBus, state_event
 
-__all__ = ["Supervisor", "DEFAULT_REFRESH", "STATUS_SECTIONS"]
+__all__ = [
+    "Supervisor",
+    "DEFAULT_REFRESH",
+    "STATUS_SECTIONS",
+    "default_actions",
+    "action_ok",
+]
 
 log = logging.getLogger("omavpn.supervisor")
 
@@ -57,6 +71,59 @@ STATUS_SECTIONS = (
 )
 
 Collector = Callable[..., dict]
+Action = Callable[[], Any]
+
+
+def default_actions() -> dict[str, Action]:
+    """Реальные действия агента. Вызываются только при ``dry_run=False``.
+
+    Импорт :mod:`vpn` ленивый: при ``dry_run=True`` (умолчание) модуль не нужен
+    и ни один процесс не запускается. ``switch_server`` — подбор лучшей пары;
+    это долгая операция, поэтому включать её стоит осознанно.
+    """
+    from . import vpn
+
+    return {
+        "start": lambda: vpn.on(),
+        "stop": lambda: vpn.off(),
+        "heal": lambda: vpn.restart(),
+        "switch_server": lambda: vpn.best(),
+    }
+
+
+def action_ok(result: Any) -> bool:
+    """Привести ответ действия к ``bool``. ``None`` — «выполнено без ошибки».
+
+    Действия :mod:`vpn` возвращают ``{"ok": bool, ...}``; тестовые фейки могут
+    вернуть ``True``/``False`` или ``None``. Исключение обрабатывает
+    вызывающий и превращает в ``ok=False``.
+    """
+    if isinstance(result, dict):
+        return bool(result.get("ok", False))
+    if result is None:
+        return True
+    return bool(result)
+
+
+def _as_float(value: Any, default: float = 0.0) -> float:
+    if isinstance(value, bool):
+        return default
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _net_signature(net: Any) -> tuple[Any, ...] | None:
+    """Поля сети, из-за которых стоит писать state (без ``age``)."""
+    if not isinstance(net, dict):
+        return None
+    return (
+        net.get("key", ""),
+        net.get("iface", ""),
+        net.get("strategy", ""),
+        net.get("source", ""),
+    )
 
 
 def _dedupe(items: list[Any]) -> list[Any]:
@@ -91,6 +158,14 @@ class Supervisor:
         collector: Collector | None = None,
         sampler: Any = None,
         journal: Any = None,
+        fsm_instance: fsm.GuardFSM | None = None,
+        fsm_policy: fsm.GuardPolicy | None = None,
+        clock: Callable[[], float] | None = None,
+        actions: dict[str, Action] | None = None,
+        dry_run: bool = True,
+        privileges: bool = False,
+        privileges_reason: str = "",
+        net_snapshot: Callable[..., dict] | None = None,
     ) -> None:
         self.root = root
         self.bus = bus if bus is not None else EventBus()
@@ -110,6 +185,25 @@ class Supervisor:
             self._sampler = traffic.TrafficSampler()
         self._journal = journal if journal is not None else activity.ActivityJournal(root)
 
+        # --- FSM надзора (Ф4b) ------------------------------------------
+        self.dry_run = bool(dry_run)
+        self.fsm = (
+            fsm_instance
+            if fsm_instance is not None
+            else fsm.GuardFSM(desired="on", policy=fsm_policy, clock=clock)
+        )
+        if privileges:
+            self.fsm.set_privileges_required(True, privileges_reason)
+        if actions is not None:
+            self.actions: dict[str, Action] = dict(actions)
+        elif self.dry_run:
+            self.actions = {}
+        else:
+            self.actions = default_actions()
+        self.last_action: dict[str, Any] | None = None
+        self._net_snapshot = net_snapshot or netmem.snapshot
+        self._tick_lock = threading.Lock()
+
         self.last_error = ""
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -123,7 +217,15 @@ class Supervisor:
 
     # --- один шаг ---------------------------------------------------------
     def tick(self, now: float | None = None) -> bool:
-        """Один цикл. ``True`` — снапшот изменился и записан."""
+        """Один цикл. ``True`` — снапшот изменился и записан.
+
+        Блокировка не даёт ручному ``guard.tick`` из API и фоновому циклу
+        выполнить действия одновременно (один владелец — FSM).
+        """
+        with self._tick_lock:
+            return self._tick(now)
+
+    def _tick(self, now: float | None = None) -> bool:
         moment = time.time() if now is None else float(now)
         loaded = config.load_settings(self.root)
         settings = loaded.data
@@ -160,6 +262,10 @@ class Supervisor:
         if pending is not None:
             health_changed = pending != snapshot.get("health")
             snapshot["health"] = pending
+
+        # --- FSM надзора и память сети (Ф4b) -----------------------------
+        self._apply_fsm(snapshot, moment)
+        self._apply_net(snapshot, moment)
 
         # --- журнал действий ---------------------------------------------
         activity_changed = False
@@ -199,6 +305,112 @@ class Supervisor:
 
         self._maybe_start_health(settings, moment)
         return changed
+
+    # --- FSM надзора ------------------------------------------------------
+    def set_privileges(self, required: bool, reason: str = "") -> None:
+        """Отметить нехватку прав без вызова ``pkexec`` (кнопка у человека)."""
+        self.fsm.set_privileges_required(required, reason)
+
+    def _apply_fsm(self, snapshot: dict[str, Any], moment: float) -> None:
+        """Скормить FSM намерение и свежий health, выполнить его решение.
+
+        Порядок важен: ``set_desired`` может выдать start/stop, ``update_health``
+        — heal, ``tick`` — дедлайн/повтор. Действий за тик не больше одного:
+        FSM после выдачи действия находится в CONNECTING/HEALING/STOPPING и
+        второго не отдаст.
+        """
+        intent = snapshot.get("intent") if isinstance(snapshot.get("intent"), dict) else {}
+        desired = "off" if str(intent.get("desired", "on")) == "off" else "on"
+        self.fsm.set_heal_enabled(bool(intent.get("autoheal", True)))
+
+        decisions = [
+            self.fsm.set_desired(desired, now=moment),
+        ]
+
+        health = snapshot.get("health") if isinstance(snapshot.get("health"), dict) else {}
+        level = str(health.get("level", "unknown") or "unknown")
+        checked = _as_float(health.get("checked"), 0.0)
+        decisions.append(
+            self.fsm.update_health(level, checked_at=checked, now=moment)
+        )
+        decisions.append(self.fsm.tick(moment))
+
+        decision = next((item for item in decisions if item.kind), decisions[-1])
+        # Все три вызова пишут last_reason; в состоянии оставляем то решение,
+        # которое реально выбрано.
+        self.fsm.last_reason = decision.reason
+
+        if decision.kind in fsm.ACTION_KINDS:
+            if not self.dry_run:
+                self.last_action = self._run_action(decision.kind, moment)
+            # dry_run: решение видно в state.fsm.decision, действий нет.
+        elif decision.kind == "needs_privileges":
+            vpn_section = snapshot.setdefault("vpn", {})
+            if isinstance(vpn_section, dict):
+                vpn_section["needs_privileges"] = True
+                vpn_section["privileges_reason"] = decision.reason
+        elif not self.fsm.needs_privileges:
+            vpn_section = snapshot.get("vpn")
+            if isinstance(vpn_section, dict):
+                vpn_section["needs_privileges"] = False
+                vpn_section.pop("privileges_reason", None)
+
+        fsm_state = self.fsm.to_state_dict(now=moment)
+        fsm_state["decision"] = {
+            "kind": decision.kind,
+            "reason": decision.reason,
+            "deadline": decision.deadline,
+        }
+        fsm_state["dry_run"] = self.dry_run
+        fsm_state["last_action"] = self.last_action
+        snapshot["fsm"] = fsm_state
+
+    def _run_action(self, kind: str, moment: float) -> dict[str, Any]:
+        """Вызвать ровно один инъектированный callback и отдать результат FSM."""
+        callback = self.actions.get(kind)
+        if callback is None:
+            ok = False
+            error = f"нет callback для действия {kind}"
+        else:
+            error = ""
+            try:
+                ok = action_ok(callback())
+            except Exception as exc:  # действие не должно ронять цикл
+                ok = False
+                error = f"{type(exc).__name__}: {exc}"
+                log.exception("действие %s упало", kind)
+        self.fsm.action_result(kind, ok, now=moment)
+        record: dict[str, Any] = {
+            "kind": kind,
+            "ok": bool(ok),
+            "at": float(moment),
+        }
+        if error:
+            record["error"] = error[:300]
+        log.info("действие %s: %s", kind, "ok" if ok else f"ошибка ({error})")
+        return record
+
+    # --- память сети ------------------------------------------------------
+    def _apply_net(self, snapshot: dict[str, Any], moment: float) -> None:
+        """Обновить ``state.net``, не двигая ``rev`` из-за одного ``age``."""
+        zapret = snapshot.get("zapret") if isinstance(snapshot.get("zapret"), dict) else {}
+        key = str(zapret.get("net_key", "") or "").strip()
+        iface = str(zapret.get("iface", "") or "").strip()
+        try:
+            fresh = self._net_snapshot(
+                root=self.root,
+                key=key or None,
+                iface=iface or None,
+                now=moment,
+            )
+        except Exception:
+            log.exception("не удалось прочитать память сети")
+            return
+        if not isinstance(fresh, dict):
+            return
+        current = snapshot.get("net")
+        if _net_signature(fresh) != _net_signature(current):
+            snapshot["net"] = fresh
 
     # --- цикл -------------------------------------------------------------
     def start(self) -> None:

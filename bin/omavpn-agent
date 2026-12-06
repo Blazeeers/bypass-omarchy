@@ -69,6 +69,20 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="не запускать сэмплер трафика",
     )
+    parser.add_argument(
+        "--dry-run",
+        "--no-actions",
+        dest="dry_run",
+        action="store_true",
+        default=True,
+        help="FSM только решает, действия не выполняются (по умолчанию)",
+    )
+    parser.add_argument(
+        "--enable-actions",
+        dest="dry_run",
+        action="store_false",
+        help="разрешить реальные действия FSM (осторожно: трогает VPN)",
+    )
     return parser
 
 
@@ -104,10 +118,11 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     log_path = setup_logging(args.verbose)
     log.info(
-        "старт агента: root=%s сокет=%s once=%s",
+        "старт агента: root=%s сокет=%s once=%s dry_run=%s",
         paths.root(),
         args.socket or "<по умолчанию>",
         args.once,
+        args.dry_run,
     )
 
     if args.once:
@@ -116,6 +131,7 @@ def main(argv: list[str] | None = None) -> int:
             status_enabled=not args.no_status,
             health_enabled=not args.no_health,
             traffic_enabled=not args.no_traffic,
+            dry_run=args.dry_run,
         )
         try:
             changed = supervisor.tick()
@@ -140,6 +156,7 @@ def main(argv: list[str] | None = None) -> int:
         status_enabled=not args.no_status,
         health_enabled=not args.no_health,
         traffic_enabled=not args.no_traffic,
+        dry_run=args.dry_run,
     )
     try:
         server.start()

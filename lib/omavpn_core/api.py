@@ -134,10 +134,13 @@ class Api:
         *,
         bus: EventBus | None = None,
         jobs: JobManager | None = None,
+        supervisor: Any = None,
     ) -> None:
         self.root = root
         self.bus = bus if bus is not None else EventBus()
         self.jobs = jobs if jobs is not None else JobManager(self.bus)
+        #: Нужен только для ручного ``guard.tick``; чтение состояния — из файла.
+        self.supervisor = supervisor
 
     # --- данные -----------------------------------------------------------
     def snapshot(self) -> dict[str, Any]:
@@ -315,6 +318,17 @@ class Api:
                     raise RpcError(ERROR_CODES["invalid_params"], f"неизвестная задача: {job_id}")
                 return job
             return {"ok": True, "cancel_requested": self.jobs.cancel(job_id)}
+        if method == "guard.tick":
+            if self.supervisor is None:
+                return {"ok": False, "error": "supervisor недоступен"}
+            changed = self.supervisor.tick()
+            current = self.snapshot()
+            return {
+                "ok": True,
+                "changed": bool(changed),
+                "fsm": current.get("fsm"),
+                "net": current.get("net"),
+            }
         if method.startswith("vpn."):
             return self._vpn_call(method, params)
         if method.startswith("profile."):
