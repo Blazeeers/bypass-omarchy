@@ -150,7 +150,8 @@ def build_map(
                 return "direct"
             return "dpi" if zapret_active else "direct"
         if path == "dpi" and not zapret_active:
-            return "direct"
+            # Обход DPI недоступен — пробуем туннель, иначе напрямую.
+            return "vpn" if vpn_on else "direct"
         return path
 
     def add(target_id: str, label: str, path: str, reason: str, domain: str = "") -> None:

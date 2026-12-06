@@ -97,7 +97,8 @@ Item {
     if (id === "telegram") return root.tgwsOn ? "tgws" : "direct"
     if (intended === "vpn" && !root.vpnOn)
       return id === "blocked" ? "direct" : (root.zapretOn ? "dpi" : "direct")
-    if (intended === "dpi" && !root.zapretOn) return "direct"
+    if (intended === "dpi" && !root.zapretOn)
+      return root.vpnOn ? "vpn" : "direct"
     return intended
   }
 

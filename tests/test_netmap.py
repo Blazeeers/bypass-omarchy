@@ -176,8 +176,15 @@ def test_blocked_falls_back_to_direct_when_vpn_off():
     assert blocked["path"] == "direct"
 
 
-def test_discord_falls_back_to_direct_when_zapret_off():
+def test_discord_falls_back_to_vpn_when_zapret_off():
     state = _state(zapret={"active": False, "strategy": ""})
+    discord = _target(build_map(state, {"discord_via": "zapret"}), "discord")
+    assert discord["intended"] == "dpi"
+    assert discord["path"] == "vpn"
+
+
+def test_discord_falls_back_to_direct_when_zapret_and_vpn_off():
+    state = _state_vpn_off(zapret={"active": False, "strategy": ""})
     discord = _target(build_map(state, {"discord_via": "zapret"}), "discord")
     assert discord["path"] == "direct"
 
