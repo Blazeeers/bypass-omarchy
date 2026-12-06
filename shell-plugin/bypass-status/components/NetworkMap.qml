@@ -7,13 +7,16 @@
 //     интерфейс omavpn0 на VPN-сервер (это и есть TUN), в режиме «proxy» —
 //     через локальный SOCKS. TUN показан ВНУТРИ ветки, а не отдельным хопом;
 //   • «tg-ws-proxy» — локальный мост для Telegram.
+// Активные профили — это наборы доменных маршрутов; они показываются блоками
+// прямо в ветке, рядом с обычными сайтами (профиль «Steam» → в «Напрямую»,
+// профиль через proxy → в «VPN»). Отдельного футера профилей нет.
 // Утверждений вроде «TUN выключает zapret» здесь нет: в Linux-ядре omavpn
 // TUN и zapret независимы, а в Windows-версии «VPN и zapret вместе — норма».
 //
-// Раскладка детерминированная (база 640, масштаб по width) — без наложений.
-// Активные ветки цветные, неактивные — серые. Вдоль активных дорожек бегут
-// точки. Клик по тумблеру включает/выключает ветку, клик по адресату листает
-// его путь; в preview действия только логируются.
+// Раскладка: слева источник, справа столбец веток; высота ветки — по числу
+// адресатов/профилей. Активные ветки цветные, неактивные — серые; вдоль
+// активных дорожек бегут точки. Клик по тумблеру включает/выключает ветку,
+// клик по сайту листает путь, по профилю — показывает его домены.
 import QtQuick
 import Quickshell
 import qs.Commons
@@ -48,37 +51,22 @@ Item {
   readonly property string vpnServer: String((root.netmap && root.netmap.vpn_server) || "")
   readonly property string tunIface: String((root.netmap && root.netmap.tun_iface) || "omavpn0")
 
+  readonly property var profilesList: {
+    if (root.profilesOverride !== null && root.profilesOverride !== undefined)
+      return root.profilesOverride
+    return (root.netmap && root.netmap.profiles) ? root.netmap.profiles : []
+  }
+
   function laneActive(i) {
     if (i === 0) return true
     if (i === 1) return root.zapretOn
     if (i === 2) return root.vpnOn
     return root.tgwsOn
   }
-  function byPath(name, skipTgws) {
-    var out = []
-    for (var i = 0; i < root.targets.length; i++) {
-      var t = root.targets[i]
-      if (skipTgws && t.id === "telegram") continue
-      if (String(t.path || "direct") === name) out.push(t)
-    }
-    return out
-  }
   function targetById(id) {
     for (var i = 0; i < root.targets.length; i++)
       if (root.targets[i].id === id) return root.targets[i]
     return null
-  }
-  readonly property var directList: root.byPath("direct", true)
-  readonly property var dpiList: root.byPath("dpi", false)
-  readonly property var vpnList: root.byPath("vpn", false)
-  readonly property var tgwsList: {
-    var tg = root.targetById("telegram")
-    return tg ? [tg] : []
-  }
-  function countOf(list) {
-    var n = 0
-    for (var i = 0; i < list.length; i++) n += Number(list[i].count || 1)
-    return n
   }
   function fmtRate(v) {
     var n = Number(v || 0)
@@ -86,17 +74,10 @@ Item {
     if (n >= 1048576) return (n / 1048576).toFixed(1) + " МиБ/с"
     return Math.round(n / 1024) + " КиБ/с"
   }
-  // Механизм VPN-ветки: в чём именно едет трафик и куда он ведёт.
   readonly property string vpnMech: {
     var srv = root.vpnServer ? root.vpnServer : "VPN-сервер"
     if (root.vpnMode === "tun") return "TUN " + root.tunIface + " → " + srv
     return "SOCKS-прокси → " + srv
-  }
-
-  readonly property var profilesList: {
-    if (root.profilesOverride !== null && root.profilesOverride !== undefined)
-      return root.profilesOverride
-    return (root.netmap && root.netmap.profiles) ? root.netmap.profiles : []
   }
 
   function pathColor(p, active) {
@@ -109,7 +90,6 @@ Item {
 
   readonly property real baseW: 640
   readonly property real s: width / baseW
-  implicitHeight: footer.y + footer.implicitHeight + 8 * root.s
 
   // --- действия --------------------------------------------------------
   property string note: ""
@@ -130,75 +110,49 @@ Item {
   function toggleTgws() { root.invoke(root.tgwsOn ? "tgws.stop" : "tgws.start") }
 
   // --- геометрия -------------------------------------------------------
-  readonly property real rowH: 62
-  readonly property real rowGap: 8
-  readonly property real laneTop: 8
-  function rowCenter(i) { return (root.laneTop + i * (root.rowH + root.rowGap) + root.rowH / 2) }
   readonly property real srcRight: 140
   readonly property real chipLeft: 168
   readonly property real chipRight: 284
   readonly property real nodeLeft: 304
   readonly property real nodeRight: 454
   readonly property real destLeft: 470
+  readonly property real minLaneH: 58
+  readonly property real itemH: 16
+  readonly property real itemGap: 3
+  readonly property real lanePad: 7
 
-  // --- связи (Canvas) --------------------------------------------------
-  Canvas {
-    id: edges
-    anchors.fill: parent
-    onPaint: {
-      var ctx = getContext("2d"); ctx.reset(); var s = root.s
-      function dash(x0, y0, x1, y1, col) {
-        ctx.strokeStyle = col; ctx.lineWidth = 1.3 * s; ctx.setLineDash([4 * s, 4 * s])
-        ctx.beginPath(); ctx.moveTo(x0 * s, y0 * s); ctx.lineTo(x1 * s, y1 * s); ctx.stroke()
-        ctx.setLineDash([])
-      }
-      function arrow(x0, y0, x1, y1, col) {
-        ctx.strokeStyle = col; ctx.lineWidth = 1.5 * s; ctx.beginPath()
-        ctx.moveTo(x0 * s, y0 * s); ctx.lineTo(x1 * s, y1 * s); ctx.stroke()
-        var ang = Math.atan2(y1 - y0, x1 - x0), a = 6
-        ctx.fillStyle = col; ctx.beginPath()
-        ctx.moveTo(x1 * s, y1 * s)
-        ctx.lineTo((x1 - Math.cos(ang - 0.5) * a) * s, (y1 - Math.sin(ang - 0.5) * a) * s)
-        ctx.lineTo((x1 - Math.cos(ang + 0.5) * a) * s, (y1 - Math.sin(ang + 0.5) * a) * s)
-        ctx.closePath(); ctx.fill()
-      }
-      for (var i = 0; i < 4; i++) {
-        var rc = root.rowCenter(i)
-        var col = i === 0 ? root.pathColor("direct", true)
-                : i === 1 ? root.pathColor("dpi", root.zapretOn)
-                : i === 2 ? root.pathColor("vpn", root.vpnOn)
-                : root.pathColor("tgws", root.tgwsOn)
-        // устройство -> тумблер (пунктир), тумблер -> узел, узел -> адресаты
-        dash(root.srcRight, rc, root.chipLeft, rc, col)
-        if (i > 0 && !root.laneActive(i)) continue
-        arrow(root.chipRight, rc, root.nodeLeft, rc, col)
-        arrow(root.nodeRight, rc, root.destLeft, rc, col)
-      }
-    }
-  }
-  Connections { target: root; function onWidthChanged() { edges.requestPaint() } }
-  Connections { target: root; function onNetmapChanged() { edges.requestPaint() } }
-  Component.onCompleted: edges.requestPaint()
+  // --- ветки -----------------------------------------------------------
+  Column {
+    id: lanesColumn
+    x: 0; y: 8 * root.s
+    width: root.width
+    spacing: 8 * root.s
 
-  // --- бегущая точка по дорожке ---------------------------------------
-  component Mover: Item {
-    id: mv
-    property real x0: 0; property real y0: 0; property real x1: 0; property real y1: 0
-    property color col: root.accent; property real dur: 1400
-    width: 10; height: 10
-    Rectangle { anchors.centerIn: parent; width: 6 * root.s; height: 6 * root.s
-                radius: width / 2; color: mv.col }
-    property real t: 0
-    x: (mv.x0 + (mv.x1 - mv.x0) * mv.t) * root.s - width / 2
-    y: (mv.y0 + (mv.y1 - mv.y0) * mv.t) * root.s - height / 2
-    NumberAnimation on t { from: 0; to: 1; duration: mv.dur; loops: Animation.Infinite; running: mv.visible }
+    Lane { idx: 0; pathName: "direct"; title: "Напрямую"; chipLabel: "Прямой путь"
+           chipEnabled: false; tone: root.directColor; on: true
+           sub: "↓ " + root.fmtRate(root.traffic.rx) + "  ↑ " + root.fmtRate(root.traffic.tx) }
+    Lane { idx: 1; pathName: "dpi"; title: "Через обход DPI"
+           chipLabel: root.zapretOn ? "Выключить обход" : "Включить обход"
+           tone: root.warning; on: root.zapretOn
+           sub: root.zapretOn ? "обход DPI включён" : "выключен"
+           onChipTapped: root.toggleZapret() }
+    Lane { idx: 2; pathName: "vpn"; title: "Через VPN"
+           chipLabel: root.vpnOn ? "Отключить VPN" : "Подключить VPN"
+           tone: root.accent; on: root.vpnOn
+           sub: root.vpnOn ? root.vpnMech : "не подключён"
+           onChipTapped: root.toggleVpn() }
+    Lane { idx: 3; pathName: "tgws"; title: "tg-ws-proxy"
+           chipLabel: root.tgwsOn ? "Отключить мост" : "Включить tg-ws-proxy"
+           tone: root.tgwsColor; on: root.tgwsOn
+           sub: root.tgwsOn ? "локальный мост Telegram" : "выключен"
+           onChipTapped: root.toggleTgws() }
   }
 
-  // --- колонка источіка -------------------------------------------------
+  // --- источник --------------------------------------------------------
   Rectangle {
     id: source
-    x: 8 * root.s; y: 8 * root.s
-    width: (root.srcRight - 8) * root.s; height: (root.rowH * 4 + root.rowGap * 3) * root.s
+    x: 8 * root.s; y: lanesColumn.y
+    width: (root.srcRight - 8) * root.s; height: lanesColumn.height
     radius: Style.cornerRadius > 0 ? Style.space(10) : 0
     color: root.boxFill; border.width: 1
     border.color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.22)
@@ -222,25 +176,139 @@ Item {
     }
   }
 
-  // --- полоса маршрута -------------------------------------------------
+  // --- легенда и пояснение --------------------------------------------
+  Column {
+    id: footer
+    x: 8 * root.s
+    y: lanesColumn.y + lanesColumn.height + 12 * root.s
+    width: (root.baseW - 16) * root.s
+    spacing: 7 * root.s
+
+    Row {
+      spacing: 12 * root.s
+      Repeater {
+        model: [ { p: "direct", t: "напрямую" }, { p: "dpi", t: "обход DPI" },
+                 { p: "vpn", t: "VPN" }, { p: "tgws", t: "tg-ws" } ]
+        delegate: Row {
+          required property var modelData
+          spacing: 5 * root.s
+          Rectangle { width: 8 * root.s; height: 8 * root.s; radius: width / 2
+                      anchors.verticalCenter: parent.verticalCenter
+                      color: root.pathColor(modelData.p, true) }
+          Text { text: modelData.t; color: root.dim; font.family: root.fontFamily
+                 font.pixelSize: Style.font.caption; anchors.verticalCenter: parent.verticalCenter }
+        }
+      }
+    }
+    Text {
+      width: parent.width
+      text: "Обычный трафик идёт напрямую; обход DPI, VPN и tg-ws — только для проблемных ресурсов. "
+          + "TUN — интерфейс VPN-ветки (" + root.tunIface + "): в нём трафик уходит на VPN-сервер. "
+          + "▣ — активный профиль (набор доменов) в своей ветке."
+      color: root.dim; font.family: root.fontFamily; font.pixelSize: Style.font.caption
+      wrapMode: Text.WordWrap
+    }
+    Text { width: parent.width; text: root.note; color: root.dim; visible: text !== ""
+           font.family: root.fontFamily; font.pixelSize: Style.font.caption; wrapMode: Text.WordWrap }
+  }
+
+  implicitHeight: footer.y + footer.implicitHeight + 6 * root.s
+
+  // --- компонент ветки -------------------------------------------------
   component Lane: Item {
     id: lane
     property int idx: 0
+    property string pathName: "direct"
     property string chipLabel: ""
     property string title: ""
     property string sub: ""
     property color tone: root.foreground
     property bool on: true
     property bool chipEnabled: true
-    property var targetsList: []
     signal chipTapped()
-    y: (root.laneTop + idx * (root.rowH + root.rowGap)) * root.s
-    width: root.width; height: root.rowH * root.s
+    x: 0; width: root.width
+    height: Math.max(root.minLaneH,
+                     root.lanePad * 2 + destItems.length * root.itemH
+                     + Math.max(0, destItems.length - 1) * root.itemGap) * root.s
+
+    // адресаты ветки: обычные сайты + активные профили этого пути
+    readonly property var destItems: {
+      var out = []
+      if (lane.pathName === "tgws") {
+        var tg = root.targetById("telegram")
+        if (tg) out.push({ label: tg.label, count: Number(tg.count || 0),
+                           path: "tgws", isProfile: false, targetRef: tg })
+        return out
+      }
+      for (var i = 0; i < root.targets.length; i++) {
+        var t = root.targets[i]
+        var p = String(t.path || "direct")
+        if (p !== lane.pathName) continue
+        if (lane.pathName === "direct" && t.id === "telegram") continue
+        out.push({ label: String(t.label || t.id || ""), count: Number(t.count || 0),
+                   path: p, isProfile: false, targetRef: t })
+      }
+      for (var j = 0; j < root.profilesList.length; j++) {
+        var pr = root.profilesList[j]
+        if (String(pr.path) !== lane.pathName) continue
+        out.push({ label: String(pr.name || pr.id || ""), count: Number(pr.count || 0),
+                   path: lane.pathName, isProfile: true, domains: pr.domains })
+      }
+      return out
+    }
+
+    // связи ветки (в её локальных координатах)
+    Canvas {
+      id: edges
+      anchors.fill: parent
+      onPaint: {
+        var ctx = getContext("2d"); ctx.reset(); var s = root.s
+        var cy = lane.height / 2
+        var col = root.pathColor(lane.pathName === "tgws" ? "tgws" : lane.pathName, lane.on)
+        function dash(x0, x1) {
+          ctx.strokeStyle = col; ctx.lineWidth = 1.3 * s; ctx.setLineDash([4 * s, 4 * s])
+          ctx.beginPath(); ctx.moveTo(x0 * s, cy); ctx.lineTo(x1 * s, cy); ctx.stroke()
+          ctx.setLineDash([])
+        }
+        function arrow(x0, x1) {
+          ctx.strokeStyle = col; ctx.lineWidth = 1.5 * s; ctx.beginPath()
+          ctx.moveTo(x0 * s, cy); ctx.lineTo(x1 * s, cy); ctx.stroke()
+          var a = 6
+          ctx.fillStyle = col; ctx.beginPath()
+          ctx.moveTo(x1 * s, cy)
+          ctx.lineTo((x1 - a) * s, cy - a * s)
+          ctx.lineTo((x1 - a) * s, cy + a * s)
+          ctx.closePath(); ctx.fill()
+        }
+        dash(root.srcRight, root.chipLeft)
+        if (lane.idx > 0 && !lane.on) return
+        arrow(root.chipRight, root.nodeLeft)
+        arrow(root.nodeRight, root.destLeft)
+      }
+    }
+    Connections { target: lane; function onHeightChanged() { edges.requestPaint() } }
+    Connections { target: lane; function onOnChanged() { edges.requestPaint() } }
+    Connections { target: root; function onWidthChanged() { edges.requestPaint() } }
+
+    // бегущая точка вдоль дорожки
+    Item {
+      id: mover
+      width: 10; height: 10
+      y: lane.height / 2 - height / 2
+      visible: lane.on && lane.destItems.length > 0
+      property real t: 0
+      x: (root.srcRight + (root.destLeft - root.srcRight) * mover.t) * root.s - width / 2
+      Rectangle { anchors.centerIn: parent; width: 6 * root.s; height: 6 * root.s
+                  radius: width / 2
+                  color: root.pathColor(lane.pathName === "tgws" ? "tgws" : lane.pathName, lane.on) }
+      NumberAnimation on t { from: 0; to: 1; duration: 1400; loops: Animation.Infinite
+                             running: mover.visible }
+    }
 
     // тумблер
     Rectangle {
       id: chip
-      x: root.chipLeft * root.s; y: (root.rowH * root.s - height) / 2
+      x: root.chipLeft * root.s; y: (lane.height - height) / 2
       width: (root.chipRight - root.chipLeft) * root.s; height: 30 * root.s
       radius: height / 2
       color: lane.on ? Qt.rgba(lane.tone.r, lane.tone.g, lane.tone.b, 0.16)
@@ -258,7 +326,7 @@ Item {
     // узел маршрута
     Rectangle {
       x: root.nodeLeft * root.s; y: 0
-      width: (root.nodeRight - root.nodeLeft) * root.s; height: root.rowH * root.s
+      width: (root.nodeRight - root.nodeLeft) * root.s; height: lane.height
       radius: Style.cornerRadius > 0 ? Style.space(9) : 0
       color: root.boxFill
       border.width: 1
@@ -282,10 +350,10 @@ Item {
       }
     }
 
-    // адресаты
+    // адресаты + профили ветки
     Rectangle {
       x: root.destLeft * root.s; y: 0
-      width: (root.baseW - root.destLeft - 8) * root.s; height: root.rowH * root.s
+      width: (root.baseW - root.destLeft - 8) * root.s; height: lane.height
       radius: Style.cornerRadius > 0 ? Style.space(9) : 0
       color: root.boxFill
       border.width: 1
@@ -293,136 +361,47 @@ Item {
       Column {
         anchors.left: parent.left; anchors.right: parent.right
         anchors.verticalCenter: parent.verticalCenter
-        anchors.margins: Style.space(9); spacing: Style.space(2)
+        anchors.leftMargin: Style.space(9); anchors.rightMargin: Style.space(6)
+        spacing: root.itemGap * root.s
         Repeater {
-          model: lane.targetsList
-          delegate: Row {
+          model: lane.destItems
+          delegate: Item {
             required property var modelData
-            spacing: Style.space(6)
-            Rectangle { width: 7 * root.s; height: 7 * root.s; radius: width / 2
-                        anchors.verticalCenter: parent.verticalCenter
-                        color: root.pathColor(String(modelData.path || "direct"), lane.on) }
-            Text { text: String(modelData.label || modelData.id || "")
-                     + (Number(modelData.count || 0) > 0 ? " · " + Number(modelData.count) : "")
-                   color: lane.on ? root.foreground : root.dim; font.family: root.fontFamily
-                   font.pixelSize: Style.font.caption
-                   anchors.verticalCenter: parent.verticalCenter
-                   elide: Text.ElideRight; width: (root.baseW - root.destLeft - 30) * root.s }
+            width: parent ? parent.width : 0
+            height: root.itemH * root.s
+            Row {
+              anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
+              spacing: 6 * root.s
+              Rectangle { visible: !modelData.isProfile
+                          width: 7 * root.s; height: 7 * root.s; radius: width / 2
+                          anchors.verticalCenter: parent.verticalCenter
+                          color: root.pathColor(String(modelData.path || "direct"), lane.on) }
+              Text { visible: modelData.isProfile; text: "▣"
+                     color: root.pathColor(String(modelData.path || "direct"), lane.on)
+                     font.family: root.fontFamily; font.pixelSize: Style.font.caption
+                     anchors.verticalCenter: parent.verticalCenter }
+              Text { text: String(modelData.label || "")
+                       + (Number(modelData.count || 0) > 0 ? " · " + Number(modelData.count) : "")
+                     color: lane.on ? root.foreground : root.dim
+                     font.bold: modelData.isProfile === true
+                     font.family: root.fontFamily; font.pixelSize: Style.font.caption
+                     anchors.verticalCenter: parent.verticalCenter
+                     elide: Text.ElideRight; width: (root.baseW - root.destLeft - 44) * root.s }
+            }
+            MouseArea {
+              anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+              onClicked: {
+                if (modelData.isProfile)
+                  root.note = modelData.label + ": " + (modelData.domains || []).join(", ")
+                else if (modelData.targetRef)
+                  root.cycleTarget(modelData.targetRef)
+              }
+            }
           }
         }
-        Text { visible: lane.targetsList.length === 0; text: "—"; color: root.dim
+        Text { visible: lane.destItems.length === 0; text: "—"; color: root.dim
                font.family: root.fontFamily; font.pixelSize: Style.font.caption }
       }
-      MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor
-                  onClicked: if (lane.targetsList.length) root.cycleTarget(lane.targetsList[0]) }
     }
-  }
-
-  Lane { idx: 0; title: "Напрямую"; chipLabel: "Прямой путь"; chipEnabled: false
-         tone: root.directColor; on: true; targetsList: root.directList
-         sub: "↓ " + root.fmtRate(root.traffic.rx) + "  ↑ " + root.fmtRate(root.traffic.tx) }
-  Lane { idx: 1; title: "Через обход DPI"
-         chipLabel: root.zapretOn ? "Выключить обход" : "Включить обход"
-         tone: root.warning; on: root.zapretOn; targetsList: root.dpiList
-         sub: root.zapretOn ? "доменов: " + root.countOf(root.dpiList) : "выключен"
-         onChipTapped: root.toggleZapret() }
-  Lane { idx: 2; title: "Через VPN"
-         chipLabel: root.vpnOn ? "Отключить VPN" : "Подключить VPN"
-         tone: root.accent; on: root.vpnOn; targetsList: root.vpnList
-         sub: root.vpnOn ? root.vpnMech : "не подключён"
-         onChipTapped: root.toggleVpn() }
-  Lane { idx: 3; title: "tg-ws-proxy"
-         chipLabel: root.tgwsOn ? "Отключить мост" : "Включить tg-ws-proxy"
-         tone: root.tgwsColor; on: root.tgwsOn; targetsList: root.tgwsList
-         sub: root.tgwsOn ? "локальный мост Telegram" : "выключен"
-         onChipTapped: root.toggleTgws() }
-
-  // --- точки поверх дорожек -------------------------------------------
-  Mover { x0: root.srcRight; y0: root.rowCenter(0); x1: root.destLeft + 2; y1: root.rowCenter(0)
-          col: root.pathColor("direct", true); dur: 1300 }
-  Mover { x0: root.srcRight; y0: root.rowCenter(1); x1: root.destLeft + 2; y1: root.rowCenter(1)
-          col: root.pathColor("dpi", root.zapretOn); dur: 1400
-          visible: root.zapretOn && root.dpiList.length > 0 }
-  Mover { x0: root.srcRight; y0: root.rowCenter(2); x1: root.destLeft + 2; y1: root.rowCenter(2)
-          col: root.pathColor("vpn", root.vpnOn); dur: 1400
-          visible: root.vpnOn && root.vpnList.length > 0 }
-  Mover { x0: root.srcRight; y0: root.rowCenter(3); x1: root.destLeft + 2; y1: root.rowCenter(3)
-          col: root.pathColor("tgws", root.tgwsOn); dur: 1400
-          visible: root.tgwsOn && root.tgwsList.length > 0 }
-
-  // --- активные профили, легенда, пояснение ---------------------------
-  component ProfileChip: Rectangle {
-    id: pchip
-    property var theProfile: ({})
-    readonly property string p: String(pchip.theProfile.path || "direct")
-    readonly property color tone: pchip.p === "vpn" ? root.accent : root.directColor
-    readonly property string label: String(pchip.theProfile.name || pchip.theProfile.id || "")
-    readonly property int cnt: Number(pchip.theProfile.count || 0)
-    height: 24 * root.s
-    width: ptext.implicitWidth + 16 * root.s
-    radius: height / 2
-    color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.03)
-    border.width: 1; border.color: Qt.rgba(pchip.tone.r, pchip.tone.g, pchip.tone.b, 0.6)
-    Text { id: ptext; anchors.centerIn: parent
-           text: "▣ " + pchip.label + (pchip.cnt > 0 ? " · " + pchip.cnt : "")
-               + " → " + (pchip.p === "vpn" ? "VPN" : "напрямую")
-           color: pchip.tone; font.family: root.fontFamily; font.pixelSize: Style.font.caption }
-    MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor
-                onClicked: root.note = pchip.label + ": "
-                    + (pchip.theProfile.domains || []).join(", ") }
-  }
-
-  Column {
-    id: footer
-    x: 8 * root.s
-    y: (root.laneTop + 4 * (root.rowH + root.rowGap)) * root.s + Style.space(10)
-    width: (root.baseW - 16) * root.s
-    spacing: Style.space(8)
-
-    Row {
-      spacing: Style.space(6)
-      Text { text: "Активные профили"; color: root.dim; font.family: root.fontFamily
-             font.pixelSize: Style.font.caption; font.bold: true
-             anchors.verticalCenter: parent.verticalCenter }
-      Text { visible: root.profilesList.length === 0; text: "нет"; color: root.dim
-             font.family: root.fontFamily; font.pixelSize: Style.font.caption
-             anchors.verticalCenter: parent.verticalCenter }
-    }
-    Flow {
-      width: parent.width
-      spacing: Style.space(6)
-      visible: root.profilesList.length > 0
-      Repeater {
-        model: root.profilesList
-        delegate: ProfileChip { theProfile: modelData }
-      }
-    }
-
-    Row {
-      spacing: Style.space(12)
-      Repeater {
-        model: [ { p: "direct", t: "напрямую" }, { p: "dpi", t: "обход DPI" },
-                 { p: "vpn", t: "VPN" }, { p: "tgws", t: "tg-ws" } ]
-        delegate: Row {
-          required property var modelData
-          spacing: Style.space(5)
-          Rectangle { width: 8 * root.s; height: 8 * root.s; radius: width / 2
-                      anchors.verticalCenter: parent.verticalCenter
-                      color: root.pathColor(modelData.p, true) }
-          Text { text: modelData.t; color: root.dim; font.family: root.fontFamily
-                 font.pixelSize: Style.font.caption; anchors.verticalCenter: parent.verticalCenter }
-        }
-      }
-    }
-
-    Text {
-      width: parent.width
-      text: "Обычный трафик идёт напрямую; обход DPI, VPN и tg-ws — только для проблемных ресурсов. "
-          + "TUN — интерфейс VPN-ветки (" + root.tunIface + "): в нём трафик уходит на VPN-сервер."
-      color: root.dim; font.family: root.fontFamily; font.pixelSize: Style.font.caption
-      wrapMode: Text.WordWrap
-    }
-    Text { width: parent.width; text: root.note; color: root.dim; visible: text !== ""
-           font.family: root.fontFamily; font.pixelSize: Style.font.caption; wrapMode: Text.WordWrap }
   }
 }

@@ -145,7 +145,7 @@ ShellRoot {
     { id: "steam-downloads", name: "Steam-загрузки", kind: "launcher", path: "direct",
       domains: ["steamcontent.com", "steampowered.com", "steamstatic.com",
                 "steamcdn-a.akamaihd.net"],
-      process_only: false, builtin: true, enabled: false },
+      process_only: false, builtin: true, enabled: true },
     { id: "roblox", name: "Roblox", kind: "game", path: "proxy",
       domains: ["roblox.com", "rbxcdn.com", "robloxlabs.com"],
       process_only: false, builtin: true, enabled: false },
