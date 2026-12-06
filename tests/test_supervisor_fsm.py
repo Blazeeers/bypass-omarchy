@@ -330,3 +330,55 @@ def test_switch_server_found_but_not_applied_is_failure(monkeypatch, tmp_path):
     assert actions["switch_server"]()["ok"] is True
 
 
+# --- dry-run: наблюдение не деградирует само по себе ----------------------
+
+
+def test_dry_run_ticks_do_not_fail_from_imaginary_start(tmp_path):
+    _seed_health(tmp_path, "ok", NOW, vpn_state="off")
+    sup = _sup(tmp_path)                    # dry_run=True по умолчанию
+
+    for moment in (NOW, NOW + 41, NOW + 600, NOW + 5000):
+        sup.tick(moment)
+        assert sup.fsm.state != fsm.FAILED
+        assert sup.fsm.fail_streak == 0
+        assert sup.fsm.backoff_until == 0.0
+
+    snapshot = state.load_state(tmp_path)
+    assert snapshot["fsm"]["dry_run"] is True
+    assert snapshot["fsm"]["state"] != fsm.FAILED
+    assert "fsm" not in (snapshot.get("degraded") or [])
+
+
+def test_dry_run_ticks_do_not_heal_or_count_attempts(tmp_path):
+    _seed_health(tmp_path, "down", NOW, vpn_state="on")
+    sup = _sup(tmp_path)                    # dry_run=True
+
+    sup.tick(NOW)                           # усыновление + первый отчёт (без heal)
+    # Два разных отчёта down дают план heal, но не действие.
+    st = state.load_state(tmp_path)
+    st["health"]["checked"] = NOW + 20
+    state.save_state(st, tmp_path)
+    sup.tick(NOW + 20)
+
+    assert sup.fsm.heal_attempts == 0
+    assert sup.fsm.pending_action == ""
+    assert sup.fsm.state in (fsm.ON, fsm.DEGRADED)
+    for moment in (NOW + 60, NOW + 600, NOW + 5000):
+        sup.tick(moment)
+        assert sup.fsm.state != fsm.FAILED
+        assert sup.fsm.fail_streak == 0
+        assert sup.fsm.backoff_until == 0.0
+
+
+def test_real_actions_still_fail_without_result(tmp_path):
+    _seed_health(tmp_path, "ok", NOW, vpn_state="off")
+    sup = _sup(tmp_path, dry_run=False, actions={})
+
+    sup.tick(NOW)
+
+    assert sup.fsm.state == fsm.FAILED
+    assert sup.fsm.fail_streak == 1
+    assert sup.fsm.backoff_until > NOW
+
+
+

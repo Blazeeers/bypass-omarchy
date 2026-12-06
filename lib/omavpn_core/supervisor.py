@@ -270,8 +270,13 @@ class Supervisor:
         self.fsm = (
             fsm_instance
             if fsm_instance is not None
-            else fsm.GuardFSM(desired="on", policy=fsm_policy, clock=clock)
+            else fsm.GuardFSM(
+                desired="on", policy=fsm_policy, clock=clock, dry_run=dry_run
+            )
         )
+        # Режим наблюдения принадлежит супервизору: даже инъектированный FSM
+        # не должен взводить дедлайны, если действия выполняет не он.
+        self.fsm.dry_run = bool(dry_run)
         if privileges:
             self.fsm.set_privileges_required(True, privileges_reason)
         if actions is not None:

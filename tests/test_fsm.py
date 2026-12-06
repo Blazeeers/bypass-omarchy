@@ -522,6 +522,66 @@ def test_switch_cooldown_uses_counter_not_timestamp_sentinel():
     assert "кулдаун" in decision.reason
 
 
+# -- dry-run: наблюдатель, а не должник ------------------------------------
+
+
+def test_dry_run_start_does_not_arm_deadline_or_fail():
+    clock = Clock()
+    machine = GuardFSM(desired="on", clock=clock, dry_run=True)
+
+    decision = machine.set_desired("on")
+
+    assert decision.kind == "start"
+    assert machine.state == OFF                 # CONNECTING не взводим
+    assert machine.pending_action == ""
+    assert machine.connects == 0
+    assert decision.deadline is None
+
+    # Серия тиков: собственное бездействие не превращается в FAILED/backoff.
+    for offset in (41.0, 600.0, 100_000.0):
+        machine.tick(clock.now + offset)
+        assert machine.state == OFF
+        assert machine.fail_streak == 0
+        assert machine.backoff_until == 0.0
+
+
+def test_dry_run_heal_is_plan_only_without_counters_and_healing():
+    clock = Clock()
+    machine = GuardFSM(desired="on", clock=clock, dry_run=True)
+    machine.adopt_running()
+
+    decision = machine.update_health("down", checked_at=clock.now, now=clock.now)
+
+    assert decision.kind == "heal"
+    assert machine.state == DEGRADED
+    assert machine.pending_action == ""
+    assert machine.heal_attempts == 0
+    assert machine.last_heal_at == 0.0
+    assert machine.fail_streak == 0
+
+    for offset in (60.0, 180.0, 3600.0):
+        machine.tick(clock.now + offset)
+        assert machine.state == DEGRADED
+        assert machine.fail_streak == 0
+        assert machine.backoff_until == 0.0
+
+
+def test_dry_run_false_still_fails_without_action_result():
+    clock = Clock()
+    machine = GuardFSM(desired="on", clock=clock, dry_run=False)
+
+    assert machine.set_desired("on").kind == "start"
+    assert machine.state == CONNECTING
+
+    decision = machine.tick(clock.now + 40.0)
+
+    assert decision.kind is None
+    assert machine.state == FAILED
+    assert machine.fail_streak == 1
+    assert machine.backoff_until > clock.now
+
+
+
 
 
 def test_state_constants_are_complete():

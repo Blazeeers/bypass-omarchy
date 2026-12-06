@@ -184,6 +184,7 @@ class GuardFSM:
         clock: Callable[[], float] | None = None,
         switch_enabled: bool = True,
         heal_enabled: bool = True,
+        dry_run: bool = False,
     ) -> None:
         want = str(desired or "").strip().lower()
         if want not in _DESIRED:
@@ -217,6 +218,9 @@ class GuardFSM:
         self.switch_enabled = bool(switch_enabled)
         #: `settings.autoheal=false` выключает только heal/switch, не start/stop.
         self.heal_enabled = bool(heal_enabled)
+        #: Наблюдатель: решения выдаются, но дедлайны и счётчики действий не
+        #: взводятся — в dry-run за ними никто не приходит с результатом.
+        self.dry_run = bool(dry_run)
         self.needs_privileges = False
         self.privileges_reason = ""
 
@@ -274,12 +278,18 @@ class GuardFSM:
                 "needs_privileges",
                 self.privileges_reason or "для запуска нужны права (cap_net_admin)",
             )
+        if self.dry_run:
+            # Наблюдение: решение показываем, но CONNECTING с дедлайном не
+            # взводим — результата действия в dry-run не будет.
+            return self._say("start", "dry-run: старт не выполняется")
         self.connects += 1
         deadline = now + self.policy.connect_timeout
         self._enter(CONNECTING, now, deadline=deadline, pending="start")
         return self._say("start", "поднимаю туннель", deadline)
 
     def _start_stop(self, now: float) -> Decision:
+        if self.dry_run:
+            return self._say("stop", "dry-run: остановка не выполняется")
         deadline = now + self.policy.stop_timeout
         self._enter(STOPPING, now, deadline=deadline, pending="stop")
         return self._say("stop", "останавливаю туннель", deadline)
@@ -314,6 +324,16 @@ class GuardFSM:
                 "needs_privileges",
                 self.privileges_reason or "для лечения нужны права",
             )
+
+        if self.dry_run:
+            # План показываем, но ни счётчики, ни HEALING не трогаем: действия
+            # не будет, и «зависший heal» здесь был бы выдумкой.
+            if self.fail_streak >= self.policy.switch_after and self.switch_enabled:
+                return self._say(
+                    "switch_server",
+                    "dry-run: смена сервера не выполняется",
+                )
+            return self._say("heal", "dry-run: лечение не выполняется")
 
         if self.fail_streak >= self.policy.switch_after and self.switch_enabled:
             if self.switches > 0 and (
@@ -491,6 +511,10 @@ class GuardFSM:
     def tick(self, now: float | None = None) -> Decision:
         """Проверить дедлайны и выдать следующее действие, если пора."""
         now = self._now(now)
+
+        if self.dry_run and self.state in (CONNECTING, STOPPING, HEALING):
+            # Наблюдатель не считает собственное бездействие зависанием.
+            return self._say(None, "dry-run: дедлайны действий не отслеживаются")
 
         if self.state == CONNECTING:
             if now >= self.action_deadline:
