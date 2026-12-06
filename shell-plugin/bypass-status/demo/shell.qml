@@ -31,7 +31,7 @@ ShellRoot {
   ]
   property int currentIndex: 0
   property int ticks: 0
-  property bool wizardOpen: true
+  property bool wizardOpen: false
 
   // Пока агента нет, показываем правдоподобный снимок: демо должно проверять
   // вёрстку, а не ждать systemd-юнит.
@@ -62,7 +62,7 @@ ShellRoot {
       socks_port: 10808, http_port: 10809, caps_ok: true, last_error: ""
     },
     health: {
-      checked: 1764999820, stale: false, level: "ok", verdict: "ok",
+      checked: Math.floor(Date.now()/1000) - 120, stale: false, level: "ok", verdict: "ok",
       summary: "всё работает",
       items: [
         { id: "youtube", name: "YouTube", state: "ok", detail: "страница + видео 1.2 МБ", ms: 840 },
@@ -305,26 +305,25 @@ ShellRoot {
     SettingsPage { snapshot: root.shown; previewModel: root.settingsPreview }
   }
 
-  PanelWindow {
+  FloatingWindow {
     id: win
     visible: true
-    anchors {
-      top: true
-      bottom: true
-      left: true
-      right: true
-    }
+    width: 480
+    height: 800
     color: "transparent"
-    exclusionMode: ExclusionMode.Ignore
-    WlrLayershell.namespace: "omavpn-v4-demo"
-    WlrLayershell.layer: WlrLayer.Overlay
-    WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
+    title: "omavpn v4 — обзор"
+
+    Item {
+      anchors.fill: parent
+      focus: true
+      Keys.onEscapePressed: Qt.exit(0)
+    }
 
     // Карточка как в KeyboardPanel: тот же радиус, фон и рамка темы.
     Rectangle {
       id: card
-      width: Math.min(Style.space(440), parent.width - Style.space(48))
-      height: Math.min(Style.space(640), parent.height - Style.space(48))
+      width: parent.width - Style.space(24)
+      height: parent.height - Style.space(24)
       anchors.centerIn: parent
       radius: Style.cornerRadius > 0 ? Style.space(12) : 0
       color: Commons.Color.background
@@ -449,7 +448,7 @@ ShellRoot {
         root.wizardOpen = false
         console.log("DEMO settings visible: wizard closed, section rows rendered")
       }
-      if (root.ticks >= 5) {
+      if (root.ticks === 5 && Quickshell.env("OMAVPN_DEMO_KEEP") !== "1") {
         console.log("DEMO done")
         Qt.exit(0)
       }
