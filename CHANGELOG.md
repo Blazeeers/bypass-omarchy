@@ -605,7 +605,7 @@ README переписан человеческим языком: что прои
 
 Обновление tg-ws-proxy больше не оставляет в системе второй экземпляр.
 Спасибо [@ferlhd](https://github.com/ferlhd) за исправление и разбор с
-воспроизведением — [#1](https://github.com/Blazeeers/bypass-omarchy/pull/1).
+воспроизведением — [#1](https://github.com/Blazeeers/VPN-TGWSProxy-Zapret-orchestrate/pull/1).
 
 ### Fixed
 - **Обновление tg-ws-proxy идёт через systemd-юнит**, если прокси запущен
@@ -1386,8 +1386,8 @@ README переписан человеческим языком: что прои
   провайдером/сервисом; Яндекс и MAX теперь исключены из туннеля всегда.
 
 ### Changed
-- Репозиторий переименован (поле `manifest.name` обновлено); id плагина
-  прежний — `io.github.blazeeers.omavpn`. Текущее имя — **bypass-omarchy**.
+- Проект и репозиторий переименованы в **VPN-TGWSProxy-Zapret-orchestrate**
+  (поле `manifest.name`); id плагина прежний — `io.github.blazeeers.omavpn`.
 
 ## [1.0.0] — 2026-09-26
 
@@ -1408,23 +1408,23 @@ README переписан человеческим языком: что прои
   `docs/troubleshooting.md`; атрибуция сторонних проектов в `THIRD_PARTY.md`.
 - Манифест Omarchy Marketplace (`manifest.json` в корне) и лицензия MIT.
 
-[2.1.0]: https://github.com/Blazeeers/bypass-omarchy/compare/v2.0.0...v2.1.0
-[2.0.0]: https://github.com/Blazeeers/bypass-omarchy/compare/v1.7.0...v2.0.0
-[1.7.0]: https://github.com/Blazeeers/bypass-omarchy/compare/v1.6.1...v1.7.0
-[1.6.1]: https://github.com/Blazeeers/bypass-omarchy/compare/v1.6.0...v1.6.1
-[1.6.0]: https://github.com/Blazeeers/bypass-omarchy/compare/v1.5.2...v1.6.0
-[1.5.2]: https://github.com/Blazeeers/bypass-omarchy/compare/v1.5.1...v1.5.2
-[1.5.1]: https://github.com/Blazeeers/bypass-omarchy/compare/v1.5.0...v1.5.1
-[1.5.0]: https://github.com/Blazeeers/bypass-omarchy/compare/v1.4.1...v1.5.0
-[1.4.1]: https://github.com/Blazeeers/bypass-omarchy/compare/v1.4.0...v1.4.1
-[1.4.0]: https://github.com/Blazeeers/bypass-omarchy/compare/v1.3.1...v1.4.0
-[1.3.1]: https://github.com/Blazeeers/bypass-omarchy/compare/v1.3.0...v1.3.1
-[1.3.0]: https://github.com/Blazeeers/bypass-omarchy/compare/v1.2.4...v1.3.0
-[1.2.4]: https://github.com/Blazeeers/bypass-omarchy/compare/v1.2.3...v1.2.4
-[1.2.3]: https://github.com/Blazeeers/bypass-omarchy/compare/v1.2.2...v1.2.3
-[1.2.2]: https://github.com/Blazeeers/bypass-omarchy/compare/v1.2.1...v1.2.2
-[1.2.1]: https://github.com/Blazeeers/bypass-omarchy/compare/v1.2.0...v1.2.1
-[1.2.0]: https://github.com/Blazeeers/bypass-omarchy/compare/v1.1.1...v1.2.0
-[1.1.1]: https://github.com/Blazeeers/bypass-omarchy/compare/v1.1.0...v1.1.1
-[1.1.0]: https://github.com/Blazeeers/bypass-omarchy/compare/v1.0.0...v1.1.0
-[1.0.0]: https://github.com/Blazeeers/bypass-omarchy/releases/tag/v1.0.0
+[2.1.0]: https://github.com/Blazeeers/VPN-TGWSProxy-Zapret-orchestrate/compare/v2.0.0...v2.1.0
+[2.0.0]: https://github.com/Blazeeers/VPN-TGWSProxy-Zapret-orchestrate/compare/v1.7.0...v2.0.0
+[1.7.0]: https://github.com/Blazeeers/VPN-TGWSProxy-Zapret-orchestrate/compare/v1.6.1...v1.7.0
+[1.6.1]: https://github.com/Blazeeers/VPN-TGWSProxy-Zapret-orchestrate/compare/v1.6.0...v1.6.1
+[1.6.0]: https://github.com/Blazeeers/VPN-TGWSProxy-Zapret-orchestrate/compare/v1.5.2...v1.6.0
+[1.5.2]: https://github.com/Blazeeers/VPN-TGWSProxy-Zapret-orchestrate/compare/v1.5.1...v1.5.2
+[1.5.1]: https://github.com/Blazeeers/VPN-TGWSProxy-Zapret-orchestrate/compare/v1.5.0...v1.5.1
+[1.5.0]: https://github.com/Blazeeers/VPN-TGWSProxy-Zapret-orchestrate/compare/v1.4.1...v1.5.0
+[1.4.1]: https://github.com/Blazeeers/VPN-TGWSProxy-Zapret-orchestrate/compare/v1.4.0...v1.4.1
+[1.4.0]: https://github.com/Blazeeers/VPN-TGWSProxy-Zapret-orchestrate/compare/v1.3.1...v1.4.0
+[1.3.1]: https://github.com/Blazeeers/VPN-TGWSProxy-Zapret-orchestrate/compare/v1.3.0...v1.3.1
+[1.3.0]: https://github.com/Blazeeers/VPN-TGWSProxy-Zapret-orchestrate/compare/v1.2.4...v1.3.0
+[1.2.4]: https://github.com/Blazeeers/VPN-TGWSProxy-Zapret-orchestrate/compare/v1.2.3...v1.2.4
+[1.2.3]: https://github.com/Blazeeers/VPN-TGWSProxy-Zapret-orchestrate/compare/v1.2.2...v1.2.3
+[1.2.2]: https://github.com/Blazeeers/VPN-TGWSProxy-Zapret-orchestrate/compare/v1.2.1...v1.2.2
+[1.2.1]: https://github.com/Blazeeers/VPN-TGWSProxy-Zapret-orchestrate/compare/v1.2.0...v1.2.1
+[1.2.0]: https://github.com/Blazeeers/VPN-TGWSProxy-Zapret-orchestrate/compare/v1.1.1...v1.2.0
+[1.1.1]: https://github.com/Blazeeers/VPN-TGWSProxy-Zapret-orchestrate/compare/v1.1.0...v1.1.1
+[1.1.0]: https://github.com/Blazeeers/VPN-TGWSProxy-Zapret-orchestrate/compare/v1.0.0...v1.1.0
+[1.0.0]: https://github.com/Blazeeers/VPN-TGWSProxy-Zapret-orchestrate/releases/tag/v1.0.0
