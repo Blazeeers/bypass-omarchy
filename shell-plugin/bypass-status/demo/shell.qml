@@ -74,6 +74,7 @@ ShellRoot {
     },
     netmap: {
       vpn_on: true, zapret_active: true, tgws_on: true,
+      vpn_mode: "tun", vpn_server: "Германия · auto", tun_iface: "omavpn0",
       targets: [
         { id: "youtube", label: "YouTube", path: "vpn", reason: "youtube_via_vpn" },
         { id: "discord", label: "Discord", path: "dpi", reason: "discord_via=zapret" },

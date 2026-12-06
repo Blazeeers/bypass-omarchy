@@ -194,4 +194,7 @@ def build_map(
         "vpn_on": vpn_on,
         "zapret_active": zapret_active,
         "tgws_on": tgws_on,
+        "vpn_mode": _text(vpn.get("mode")) or "tun",
+        "vpn_server": _text(vpn.get("node_name")) or "",
+        "tun_iface": tun_iface,
     }
