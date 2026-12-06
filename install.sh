@@ -134,39 +134,17 @@ else
   rm -rf "$TMP"
 fi
 
-# --- capabilities для TUN ----------------------------------------------------
-# До первого запроса root перечисляем ВСЕ привилегированные операции, а не
-# только setcap: пользователь должен видеть, что установщик попросит дальше.
-say "Дальше понадобится root — три отдельные операции:"
-warn "  1) setcap cap_net_admin,cap_net_raw+ep на sing-box — чтобы поднять TUN;"
-warn "  2) /etc/NetworkManager/dispatcher.d/95-omavpn-net — пересобрать TUN"
-warn "     после смены сети (хук NetworkManager);"
-warn "  3) /usr/lib/systemd/system-sleep/omavpn-net — пересобрать TUN после сна."
-warn "Оба хука — root:root 0755 и пишут только в journal (journalctl -t omavpn-net)."
-warn "Без root установка продолжится: CLI и виджет встанут, TUN и авто-восстановление — нет."
-# Недоступный root больше не рвёт установку на середине (CLI, таймеры и виджет
-# ещё не поставлены): без caps не работает только TUN, поэтому предупреждаем и
-# идём дальше. Порядок — от самого дешёвого к самому навязчивому: sudo без
-# пароля, sudo с вводом пароля (только в терминале), pkexec (только с потолком
-# по времени — без polkit-агента он висит, ожидая подтверждения).
-say "Выдаю CAP_NET_ADMIN и CAP_NET_RAW бинарю sing-box (нужен root)…"
-CAPS_OK=0
-CAPS_CMD=(setcap cap_net_admin,cap_net_raw+ep "$BIN_DIR/sing-box")
-if sudo -n "${CAPS_CMD[@]}" 2>/dev/null; then
-  CAPS_OK=1
-elif [ -t 0 ] && [ -t 1 ] && sudo "${CAPS_CMD[@]}"; then
-  CAPS_OK=1
-elif command -v pkexec >/dev/null 2>&1 &&
-     timeout 90 pkexec "${CAPS_CMD[@]}"; then
-  CAPS_OK=1
-fi
-if [ "$CAPS_OK" = 1 ]; then
-  if [ "$HAVE_GETCAP" = 1 ]; then getcap "$BIN_DIR/sing-box" || true; fi
-else
-  warn "Не удалось выдать CAP_NET_ADMIN (sudo/pkexec недоступны)."
-  warn "Выдай вручную, иначе TUN не поднимется:"
-  warn "  sudo setcap cap_net_admin,cap_net_raw+ep $BIN_DIR/sing-box"
-fi
+# --- привилегированная часть -----------------------------------------------
+# Все root-операции собраны в ОДИН запрос ниже: root-owned бинарники, setcap,
+# два хука и polkit-правило. Это максимум одна аутентификация на установку
+# (а при NOPASSWD sudo — ни одной). Отдельный setcap здесь больше не нужен:
+# он ставился на пользовательский бинарник, который затем заменяется
+# root-owned копией.
+say "Дальше один root-запрос: root-owned бинарники, setcap, хуки и polkit."
+warn "  setcap cap_net_admin,cap_net_raw+ep на /usr/local/libexec/omavpn/sing-box;"
+warn "  /etc/NetworkManager/dispatcher.d/95-omavpn-net + system-sleep/hook;"
+warn "  /etc/polkit-1/rules.d/49-omavpn.rules (4 запроса DNS при VPN restart)."
+warn "Без root установка продолжится: CLI и виджет встанут, TUN — нет."
 
 # --- CLI --------------------------------------------------------------------
 say "Ставлю CLI в $LOCAL_BIN/omavpn"
@@ -493,12 +471,22 @@ fi
 rm -f "$HOOK_RENDERED" "$POLKIT_RENDERED"
 if [ "$HOOK_OK" = 1 ]; then
   say "хук и polkit-правило стоят: $HOOK_NM, $HOOK_SLEEP, $POLKIT_DEST"
+  if command -v getcap >/dev/null 2>&1; then
+    if getcap "$SYS_BIN/sing-box" 2>/dev/null | grep -q 'cap_net_admin'; then
+      say "caps: $(getcap "$SYS_BIN/sing-box")"
+    else
+      warn "setcap не сработал на $SYS_BIN/sing-box — TUN не поднимется."
+      warn "  sudo setcap cap_net_admin,cap_net_raw+ep $SYS_BIN/sing-box"
+    fi
+  fi
 else
-  warn "Не удалось поставить хук на смену сети и выход из сна (нет root)."
+  warn "Не удалось выполнить root-часть (нет root)."
+  warn "Без неё не будет root-owned бинарников, caps, хуков и polkit-правила."
   warn "Туннель будет восстанавливаться по таймеру guard, а не сразу после сна."
   warn "Поставить вручную: sudo install -o root -g root -m 0755 system/95-omavpn-net $HOOK_NM"
   warn "                   sudo install -o root -g root -m 0755 system/omavpn-net-sleep $HOOK_SLEEP"
   warn "Polkit от 4 запросов: sudo install -D -m 0644 system/49-omavpn.rules $POLKIT_DEST"
+  warn "Caps: sudo setcap cap_net_admin,cap_net_raw+ep $SYS_BIN/sing-box"
 fi
 
 # --- Плагин панели -----------------------------------------------------------

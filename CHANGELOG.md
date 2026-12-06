@@ -36,7 +36,9 @@
 - **Root-owned бинарники и CLI:** `install.sh` кладёт `omavpn`, `xray`,
   `sing-box` в `/usr/local/libexec/omavpn` (root:root); `setcap` ставится на
   root-owned `sing-box`, а с пользовательского снимается. Подмена
-  пользовательского файла больше не даёт CAP_NET_ADMIN.
+  пользовательского файла больше не даёт CAP_NET_ADMIN. Все root-операции
+  (бинарники, caps, хуки, polkit) собраны в один запрос; при отсутствии caps
+  CLI откатывается на пользовательский бинарник, а не на заведомо нерабочий.
 - **Root-хуки не запускают пользовательский код:** dispatcher/sleep используют
   root-owned `/usr/local/libexec/omavpn/omavpn`; правила аргументов сохранены.
 - **Обновления без проверки запрещены:** `update_component` требует `sha256`;

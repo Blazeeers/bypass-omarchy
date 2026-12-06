@@ -172,8 +172,13 @@ def test_preferred_bin_uses_root_owned_copy(tmp_path, cli, monkeypatch):
             path.chmod(0o755)
     monkeypatch.setattr(cli, "SYSTEM_BIN", system)
     monkeypatch.setattr(cli, "BIN", user)
+    monkeypatch.setattr(cli, "_has_file_caps", lambda path: path == system / "sing-box")
     assert cli._preferred_bin("xray") == system / "xray"
     assert cli._preferred_bin("sing-box") == system / "sing-box"
+
+    # Без caps на root-owned sing-box — откат на пользовательский бинарник.
+    monkeypatch.setattr(cli, "_has_file_caps", lambda path: False)
+    assert cli._preferred_bin("sing-box") == user / "sing-box"
 
     (system / "xray").unlink()
     assert cli._preferred_bin("xray") == user / "xray"

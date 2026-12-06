@@ -51,10 +51,22 @@ STATE = HOME / ".local/state/omavpn"
 CACHE = HOME / ".cache/omavpn"
 
 
+def _has_file_caps(path: Path) -> bool:
+    """Есть ли на файле security.capability (Linux xattr)."""
+    try:
+        return bool(os.getxattr(path, "security.capability"))
+    except (OSError, AttributeError):
+        return False
+
+
 def _preferred_bin(name: str) -> Path:
     system = SYSTEM_BIN / name
     if system.is_file() and os.access(system, os.X_OK):
-        return system
+        # sing-box без caps не поднимет TUN. Если root-шаг не смог выдать
+        # caps, лучше откатиться на пользовательский бинарник (там caps мог
+        # выставить старый установщик), чем запускать заведомо нерабочий.
+        if name != "sing-box" or _has_file_caps(system):
+            return system
     return BIN / name
 
 
