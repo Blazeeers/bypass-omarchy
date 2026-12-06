@@ -114,3 +114,14 @@ def test_active_broken_snapshot_does_not_raise():
     settings["scenario_snapshot"] = "не снимок"
     result = presets.active(settings)
     assert result["id"] == "" and result["active"] is False
+
+
+def test_each_scenario_sets_full_key_set_and_all_differ():
+    full = set(presets.PRESET_KEYS)
+    seen = []
+    for item in presets.presets():
+        # каждый сценарий задаёт весь набор ключей — иначе подсветка случайна
+        assert set(item["values"]) == full, item["id"]
+        seen.append(tuple(sorted(item["values"].items())))
+    # никакие два сценария не совпадают по значениям
+    assert len(set(seen)) == len(seen)

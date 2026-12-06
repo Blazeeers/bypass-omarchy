@@ -6,7 +6,8 @@
   ``all`` — весь трафик через VPN);
 * ``youtube_via_vpn`` — YouTube через туннель или через обход DPI;
 * ``blocked_list_enabled`` — подключать список заблокированных (Re:filter);
-* ``discord_via`` — Discord голосом и данными через zapret или VPN.
+* ``discord_via`` — Discord голосом и данными через zapret или VPN;
+* ``strict_route`` — строгая маршрутизация (kill switch): без утечек мимо VPN.
 
 Профили, серверы, подписку и пользовательские маршруты сценарий не знает и не
 трогает: какие сайты вести через VPN и каким сервером — выбор пользователя.
@@ -44,6 +45,7 @@ PRESET_KEYS = (
     "youtube_via_vpn",
     "blocked_list_enabled",
     "discord_via",
+    "strict_route",
 )
 
 #: Упорядоченный список сценариев. Каждый задаёт полный набор ключей, иначе
@@ -53,51 +55,57 @@ PRESETS: tuple[dict[str, Any], ...] = (
     {
         "id": "just",
         "title": "Просто работает",
-        "hint": "Как настроено по умолчанию: заблокированное из списка идёт "
-                "через VPN, YouTube — через туннель, Discord остаётся под "
-                "обходом DPI.",
+        "hint": "Надёжный повседневный: YouTube — через VPN, Discord — через "
+                "обход, заблокированное из списка — через VPN. Маршрут по "
+                "умолчанию — напрямую.",
         "values": {
             "routing_mode": "normal",
             "youtube_via_vpn": True,
             "blocked_list_enabled": True,
             "discord_via": "zapret",
+            "strict_route": False,
         },
     },
     {
         "id": "games",
         "title": "Игры",
-        "hint": "Меньше правил поверх туннеля: список заблокированных выключен, "
-                "чтобы маршрутизация не трогала игровой трафик. Discord и "
-                "YouTube — как обычно.",
+        "hint": "Для игр: как «Просто», но список заблокированного выключен — "
+                "меньше правил и перестроек маршрутов, ровнее пинг. YouTube "
+                "остаётся через VPN.",
         "values": {
             "routing_mode": "normal",
             "youtube_via_vpn": True,
             "blocked_list_enabled": False,
             "discord_via": "zapret",
+            "strict_route": False,
         },
     },
     {
         "id": "streams",
         "title": "Стримы",
-        "hint": "YouTube идёт через обход DPI, а не через туннель: видео и "
-                "трансляции не занимают VPN. Список заблокированных включён.",
+        "hint": "Экономит VPN: YouTube и видео идут через обход DPI, а не через "
+                "туннель — видео не забивает VPN. Список заблокированного "
+                "включён.",
         "values": {
             "routing_mode": "normal",
             "youtube_via_vpn": False,
             "blocked_list_enabled": True,
             "discord_via": "zapret",
+            "strict_route": False,
         },
     },
     {
         "id": "max",
         "title": "Максимум",
-        "hint": "Весь трафик через VPN, Discord тоже; список заблокированных "
-                "включён про запас. Самый надёжный и самый дорогой по трафику.",
+        "hint": "Весь трафик через VPN, Discord тоже, со строгой маршрутизацией "
+                "(kill switch). Максимум надёжности и приватности, дороже по "
+                "трафику и скорости.",
         "values": {
             "routing_mode": "all",
             "youtube_via_vpn": True,
             "blocked_list_enabled": True,
             "discord_via": "vpn",
+            "strict_route": True,
         },
     },
 )
