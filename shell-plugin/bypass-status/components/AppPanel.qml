@@ -24,11 +24,20 @@ KeyboardPanel {
 
   // Демо-данные профилей: если заданы, вкладка «Профили» работает без агента.
   property var profilesPreview: null
+  // Демо-данные настроек: { presets, active, settings } вместо preset.state.
+  property var settingsPreview: null
+  // Мастер: автоматически поверх панели при wizard.needed или по кнопке.
+  property bool wizardOpen: false
+  property bool wizardDismissed: false
 
   signal closed()
   signal settingsRequested()
 
   readonly property int settingsIndex: 2
+  readonly property bool wizardNeeded: root.snapshot !== null
+    && root.snapshot !== undefined
+    && root.snapshot.wizard !== null && root.snapshot.wizard !== undefined
+    && root.snapshot.wizard.needed === true
   readonly property var tabs: [
     { id: "dashboard", label: "Главная" },
     { id: "profiles", label: "Профили" },
@@ -42,7 +51,14 @@ KeyboardPanel {
     ProfilesPage { previewModel: root.profilesPreview }
   }
   readonly property Component settingsPage: Component {
-    SettingsPage { snapshot: root.snapshot }
+    SettingsPage {
+      snapshot: root.snapshot
+      previewModel: root.settingsPreview
+      onWizardRequested: {
+        root.wizardDismissed = false
+        root.wizardOpen = true
+      }
+    }
   }
 
   // Ширина панели и высота от рабочей области: fittedContentHeight учитывает
@@ -130,6 +146,18 @@ KeyboardPanel {
           model: root.pages
           currentIndex: root.currentIndex
         }
+      }
+    }
+
+    // Мастер первого запуска — поверх содержимого панели. Открыт, пока агент
+    // говорит wizard.needed, или по кнопке «Пройти заново» из настроек.
+    Wizard {
+      id: wizard
+      anchors.fill: parent
+      opened: root.wizardOpen || (root.wizardNeeded && !root.wizardDismissed)
+      onClosed: {
+        root.wizardOpen = false
+        root.wizardDismissed = true
       }
     }
   }

@@ -30,6 +30,7 @@ ShellRoot {
   ]
   property int currentIndex: 0
   property int ticks: 0
+  property bool wizardOpen: true
 
   // Пока агента нет, показываем правдоподобный снимок: демо должно проверять
   // вёрстку, а не ждать systemd-юнит.
@@ -151,6 +152,47 @@ ShellRoot {
     return count
   }
 
+  // Настройки (Ф5b): 4 сценария, активный «Игры» с ручной правкой и мастер
+  // на шаге «Стратегия». SettingsPage в preview ничего не зовёт и не пишет.
+  readonly property var settingsPreview: ({
+    presets: [
+      { id: "just", title: "Просто работает",
+        hint: "Как настроено по умолчанию: список и YouTube через VPN, Discord — DPI.",
+        values: { routing_mode: "normal", youtube_via_vpn: true,
+                  blocked_list_enabled: true, discord_via: "zapret" } },
+      { id: "games", title: "Игры",
+        hint: "Меньше правил поверх туннеля: список заблокированных выключен.",
+        values: { routing_mode: "normal", youtube_via_vpn: true,
+                  blocked_list_enabled: false, discord_via: "zapret" } },
+      { id: "streams", title: "Стримы",
+        hint: "YouTube идёт через обход DPI, чтобы не занимать VPN.",
+        values: { routing_mode: "normal", youtube_via_vpn: false,
+                  blocked_list_enabled: true, discord_via: "zapret" } },
+      { id: "max", title: "Максимум",
+        hint: "Весь трафик через VPN, Discord тоже. Самый дорогой по трафику.",
+        values: { routing_mode: "all", youtube_via_vpn: true,
+                  blocked_list_enabled: true, discord_via: "vpn" } }
+    ],
+    active: {
+      id: "games", active: true, changed: true,
+      changed_keys: ["blocked_list_enabled"],
+      values: { routing_mode: "normal", youtube_via_vpn: true,
+                blocked_list_enabled: false, discord_via: "zapret" }
+    },
+    settings: {
+      autoconnect: true, autoheal: true, quiet: false, theme: "auto",
+      youtube_via_vpn: true, discord_via: "zapret",
+      routing_mode: "normal", blocked_list_enabled: false
+    },
+    wizard: {
+      ok: true, step: "strategy", index: 5, total: 8,
+      steps: ["transfer", "components", "vpn", "telegram",
+              "profiles", "strategy", "verify", "autostart"],
+      done: ["transfer", "components", "vpn", "telegram", "profiles"],
+      skipped: [], needed: true, finished: false
+    }
+  })
+
   readonly property var pages: [root.dashboardPage, root.profilesPage, root.settingsPage]
   readonly property Component dashboardPage: Component {
     DashboardPage {
@@ -162,7 +204,7 @@ ShellRoot {
     ProfilesPage { previewModel: root.profilesPreview }
   }
   readonly property Component settingsPage: Component {
-    SettingsPage { snapshot: root.shown }
+    SettingsPage { snapshot: root.shown; previewModel: root.settingsPreview }
   }
 
   PanelWindow {
@@ -234,6 +276,17 @@ ShellRoot {
           }
         }
       }
+
+      // Мастер (Ф5b): демонстрируется поверх настроек на шаге «Стратегия».
+      // preview: true — переходы локальны, wizard.* у агента не зовутся.
+      Wizard {
+        id: wizardDemo
+        anchors.fill: parent
+        opened: root.wizardOpen
+        preview: true
+        previewModel: root.settingsPreview.wizard
+        onClosed: root.wizardOpen = false
+      }
     }
   }
 
@@ -277,8 +330,17 @@ ShellRoot {
           profileCards: root.profilesPreview.profiles.length,
           processOnly: root.previewProcessOnly,
           templates: root.profilesPreview.templates.length,
+          preset: String(root.settingsPreview.active.id),
+          presetChanged: root.settingsPreview.active.changed === true,
+          wizardStep: wizardDemo.step,
+          wizardProgress: (wizardDemo.stepIndex + 1) + "/" + wizardDemo.total,
           connected: Backend.connected
         }))
+      }
+      if (root.ticks === 3) {
+        // Гасим мастер, чтобы был виден экран настроек под ним.
+        root.wizardOpen = false
+        console.log("DEMO settings visible: wizard closed, section rows rendered")
       }
       if (root.ticks >= 5) {
         console.log("DEMO done")
