@@ -43,9 +43,13 @@ Item {
     return value
   }
 
-  readonly property real graphHeight: Style.space(74)
+  // Высота полотна: маленький график на карточке, большой — на вкладке «Трафик».
+  property real plotHeight: Style.space(74)
+  // Подписи «↓/↑/макс»: страница «Трафик» рисует свои крупные и выключает эти.
+  property bool showLabels: true
 
-  implicitHeight: labels.implicitHeight + Style.space(6) + root.graphHeight
+  implicitHeight: (root.showLabels ? labels.implicitHeight + Style.space(6) : 0)
+    + root.plotHeight
   implicitWidth: Style.space(280)
 
   function humanRate(bytes) {
@@ -71,6 +75,8 @@ Item {
   Row {
     id: labels
     width: parent.width
+    height: root.showLabels ? implicitHeight : 0
+    visible: root.showLabels
     spacing: Style.space(12)
 
     Text {
@@ -109,7 +115,7 @@ Item {
     id: graph
     y: labels.implicitHeight + Style.space(6)
     width: parent.width
-    height: root.graphHeight
+    height: root.plotHeight
 
     onPaint: {
       var ctx = getContext("2d")

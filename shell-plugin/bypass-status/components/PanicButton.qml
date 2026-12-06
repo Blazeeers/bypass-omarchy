@@ -1,27 +1,23 @@
-// Аварийное выключение «Отключить всё» (Ф7b, п.31).
+// «Отключить всё» — компактная красная кнопка на Главной (Ф7b, п.31).
 //
-// Кнопка danger-стиля с inline-подтверждением: один клик только спрашивает,
-// второй — вызывает `panic.disable_all`. Ответ агента показывается списком
-// шагов: done / skipped / failed и причина. Шаг zapret честно приходит
-// skipped («нужны права»), если polkit не дал остановить службу — панель не
-// выдаёт это за успех.
+// Раньше это была большая карточка с пошаговым списком. Теперь на Главной
+// одна кнопка danger-стиля: первый клик спрашивает подтверждение, второй
+// зовёт `panic.disable_all`. Ответ агента показывается одной сводкой
+// (done / skipped / failed) с причинами пропусков: шаг zapret честно
+// приходит skipped, если polkit не дал прав, и панель не выдаёт это за успех.
 //
-// `previewModel` — демо-режим: готовый отчёт подставляется, Backend не
-// вызывается вообще. Таймеров и авто-повторов здесь нет.
-pragma ComponentBehavior: Bound
-
+// previewModel — демо: готовый отчёт подставляется, Backend не зовётся.
+// Своих таймеров и повторов здесь нет.
 import QtQuick
 import qs.Commons
 import qs.Commons as Commons
 
-Card {
+Item {
   id: root
-
-  title: "Аварийно"
-  icon: "⏻"
 
   // Демо: готовый ответ panic.disable_all.
   property var previewModel: null
+  property color foreground: Commons.Color.foreground
   property color warning: Commons.Color.warning
   property color muted: Commons.Color.muted
 
@@ -32,14 +28,12 @@ Card {
 
   readonly property bool preview: root.previewModel !== null
     && root.previewModel !== undefined && typeof root.previewModel === "object"
-  // В демо без нажатия показываем образец отчёта: так проверяется вёрстка
-  // шагов, но заголовок «готово» не врёт — он появляется только после run().
-  readonly property var shownReport: root.report !== null ? root.report
-    : (root.preview ? root.previewModel : null)
-  readonly property var steps: (root.shownReport && root.shownReport.steps
-    && root.shownReport.steps.length) ? root.shownReport.steps : []
+  readonly property string fontFamily: Style.font.family
+  readonly property color urgent: Commons.Color.urgent
 
-  // --- действия ---------------------------------------------------------
+  implicitHeight: column.implicitHeight
+  implicitWidth: Style.space(200)
+
   function ask() {
     if (root.busy) return
     root.confirming = true
@@ -68,168 +62,170 @@ Card {
         return
       }
       if (!result || typeof result !== "object") {
-        root.errorText = "агент не вернул отчёт"
+        root.errorText = "пустой ответ агента"
         return
       }
       root.report = result
+      if (result.ok === false) root.errorText = String(result.error || "отключить не удалось")
     })
   }
 
-  // --- подписи шагов ----------------------------------------------------
-  function stepLabel(name) {
-    if (name === "vpn") return "VPN и TUN"
-    if (name === "tgws") return "tg-ws-proxy"
-    if (name === "zapret") return "zapret"
-    if (name === "settings") return "автоподключение"
-    if (name === "internet") return "прямой интернет"
-    return String(name)
+  readonly property var steps: (root.report && Array.isArray(root.report.steps))
+    ? root.report.steps : []
+
+  function countSteps(result) {
+    var count = 0
+    for (var i = 0; i < root.steps.length; i++) {
+      if (String(root.steps[i].result || "") === result) count += 1
+    }
+    return count
   }
 
-  function stepMark(result) {
-    if (result === "done") return "✓"
-    if (result === "skipped") return "−"
-    if (result === "failed") return "✕"
-    return "·"
+  readonly property string summary: {
+    if (root.steps.length === 0) return ""
+    var done = root.countSteps("done")
+    var skipped = root.countSteps("skipped")
+    var failed = root.countSteps("failed")
+    var text = "выполнено: " + done
+    if (skipped > 0) text += " · пропущено: " + skipped
+    if (failed > 0) text += " · ошибок: " + failed
+    return text
   }
 
-  function stepColor(result) {
-    if (result === "failed") return root.urgent
-    if (result === "skipped") return root.warning
-    return root.accent
-  }
-
-  function stepNote(step) {
-    if (step.result === "skipped") {
+  readonly property string skippedText: {
+    var notes = []
+    for (var i = 0; i < root.steps.length; i++) {
+      var step = root.steps[i]
+      if (String(step.result || "") === "done") continue
       var reason = String(step.reason || "")
-      // Самая частая причина — права на системную службу: говорим прямо.
-      if (reason !== "" && reason.indexOf("прав") < 0) return "пропущено: " + reason
-      return "пропущено — нужны права" + (reason !== "" ? ": " + reason : "")
+      notes.push(String(step.name || "шаг") + ": " + (reason !== "" ? reason : step.result))
     }
-    return String(step.reason || "")
+    return notes.join("\n")
   }
 
-  // --- кнопка в стиле панели --------------------------------------------
-  component Pill: Rectangle {
-    id: pill
-    property string label: ""
-    property bool danger: false
-    property bool filled: false
-    property bool usable: true
-    property color foreground: Commons.Color.foreground
-    property color accent: Commons.Color.accent
-    property color urgent: Commons.Color.urgent
-    property string fontFamily: Style.font.family
-    signal activated()
-
-    width: pillLabel.implicitWidth + Style.space(18)
-    height: Style.space(26)
-    radius: Style.cornerRadius > 0 ? Style.space(7) : 0
-    opacity: pill.usable ? 1 : 0.5
-    color: {
-      var base = pill.danger ? pill.urgent : pill.accent
-      if (pill.filled) return Qt.rgba(base.r, base.g, base.b, 0.18)
-      return pillHover.containsMouse && pill.usable
-        ? Qt.rgba(base.r, base.g, base.b, 0.1) : "transparent"
-    }
-    border.width: 1
-    border.color: {
-      var base = pill.danger ? pill.urgent : pill.accent
-      return Qt.rgba(base.r, base.g, base.b, pill.filled ? 0.7 : 0.45)
-    }
-
-    Behavior on color { ColorAnimation { duration: Style.duration(120) } }
-
-    Text {
-      id: pillLabel
-      anchors.centerIn: parent
-      text: pill.label
-      textFormat: Text.PlainText
-      color: pill.danger ? pill.urgent : pill.accent
-      font.family: pill.fontFamily
-      font.pixelSize: Style.font.bodySmall
-      font.bold: pill.filled
-    }
-
-    MouseArea {
-      id: pillHover
-      anchors.fill: parent
-      enabled: pill.usable
-      hoverEnabled: true
-      cursorShape: Qt.PointingHandCursor
-      onClicked: pill.activated()
-    }
-  }
-
-  // --- содержимое -------------------------------------------------------
   Column {
-    id: body
+    id: column
     width: parent.width
     spacing: Style.space(6)
 
+    Rectangle {
+      id: dangerButton
+      visible: !root.confirming
+      width: parent.width
+      height: Style.space(32)
+      radius: Style.cornerRadius > 0 ? Style.space(8) : 0
+      color: Qt.rgba(root.urgent.r, root.urgent.g, root.urgent.b,
+                     dangerHover.containsMouse && !root.busy ? 0.22 : 0.14)
+      border.width: 1
+      border.color: Qt.rgba(root.urgent.r, root.urgent.g, root.urgent.b, 0.7)
+      opacity: root.busy ? 0.6 : 1
+
+      Behavior on color { ColorAnimation { duration: Style.duration(120) } }
+
+      Text {
+        anchors.centerIn: parent
+        text: root.busy ? "отключаю…" : "⏻  Отключить всё"
+        textFormat: Text.PlainText
+        color: root.urgent
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.bodySmall
+        font.bold: true
+      }
+
+      MouseArea {
+        id: dangerHover
+        anchors.fill: parent
+        enabled: !root.busy
+        hoverEnabled: true
+        cursorShape: Qt.PointingHandCursor
+        onClicked: root.ask()
+      }
+    }
+
+    Row {
+      id: confirmRow
+      visible: root.confirming
+      width: parent.width
+      spacing: Style.space(8)
+
+      Text {
+        id: confirmLabel
+        text: "Отключить VPN, мост и обходы?"
+        textFormat: Text.PlainText
+        color: root.foreground
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.bodySmall
+        anchors.verticalCenter: parent.verticalCenter
+      }
+
+      Rectangle {
+        width: yesLabel.implicitWidth + Style.space(16)
+        height: Style.space(26)
+        radius: Style.cornerRadius > 0 ? Style.space(7) : 0
+        color: Qt.rgba(root.urgent.r, root.urgent.g, root.urgent.b, 0.9)
+        anchors.verticalCenter: parent.verticalCenter
+
+        Text {
+          id: yesLabel
+          anchors.centerIn: parent
+          text: "Да"
+          textFormat: Text.PlainText
+          color: Commons.Color.background
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+          font.bold: true
+        }
+
+        MouseArea {
+          anchors.fill: parent
+          cursorShape: Qt.PointingHandCursor
+          onClicked: root.run()
+        }
+      }
+
+      Rectangle {
+        width: noLabel.implicitWidth + Style.space(16)
+        height: Style.space(26)
+        radius: Style.cornerRadius > 0 ? Style.space(7) : 0
+        color: "transparent"
+        border.width: 1
+        border.color: Qt.rgba(root.foreground.r, root.foreground.g,
+                              root.foreground.b, 0.2)
+        anchors.verticalCenter: parent.verticalCenter
+
+        Text {
+          id: noLabel
+          anchors.centerIn: parent
+          text: "Отмена"
+          textFormat: Text.PlainText
+          color: root.foreground
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+        }
+
+        MouseArea {
+          anchors.fill: parent
+          cursorShape: Qt.PointingHandCursor
+          onClicked: root.cancel()
+        }
+      }
+    }
+
     Text {
       width: parent.width
-      text: "Остановит VPN и tg-ws-proxy, попробует погасить zapret и снимет "
-        + "автоподключение. Настройки, подписка и маршруты останутся."
+      visible: root.summary !== ""
+      text: "Отключено · " + root.summary
       textFormat: Text.PlainText
-      color: root.dim
+      color: root.muted
       font.family: root.fontFamily
       font.pixelSize: Style.font.caption
       wrapMode: Text.WordWrap
     }
 
-    Row {
-      spacing: Style.space(8)
-
-      Pill {
-        visible: !root.confirming
-        label: root.busy ? "отключаю…" : "Отключить всё"
-        danger: true
-        filled: true
-        usable: !root.busy
-        foreground: root.foreground
-        accent: root.accent
-        urgent: root.urgent
-        fontFamily: root.fontFamily
-        onActivated: root.ask()
-      }
-
-      Pill {
-        visible: root.confirming && !root.busy
-        label: "Да, отключить"
-        danger: true
-        filled: true
-        foreground: root.foreground
-        accent: root.accent
-        urgent: root.urgent
-        fontFamily: root.fontFamily
-        onActivated: root.run()
-      }
-
-      Pill {
-        visible: root.confirming && !root.busy
-        label: "Отмена"
-        foreground: root.foreground
-        accent: root.accent
-        urgent: root.urgent
-        fontFamily: root.fontFamily
-        onActivated: root.cancel()
-      }
-
-      Pill {
-        visible: root.busy
-        label: "работаю…"
-        usable: false
-        foreground: root.foreground
-        accent: root.accent
-        urgent: root.urgent
-        fontFamily: root.fontFamily
-      }
-    }
-
     Text {
       width: parent.width
-      visible: root.confirming && !root.busy
-      text: "Интернет пойдёт напрямую, без обходов. Продолжить?"
+      visible: root.skippedText !== ""
+      text: root.skippedText
       textFormat: Text.PlainText
       color: root.warning
       font.family: root.fontFamily
@@ -246,72 +242,6 @@ Card {
       font.family: root.fontFamily
       font.pixelSize: Style.font.caption
       wrapMode: Text.WordWrap
-    }
-
-    Text {
-      width: parent.width
-      visible: root.report !== null
-      text: (root.report && root.report.ok === false)
-        ? "выключено не всё — смотрите шаги ниже"
-        : "готово — обходы остановлены"
-      textFormat: Text.PlainText
-      color: (root.report && root.report.ok === false) ? root.warning : root.foreground
-      font.family: root.fontFamily
-      font.pixelSize: Style.font.bodySmall
-    }
-
-    Text {
-      width: parent.width
-      visible: root.preview && root.report === null && root.steps.length > 0
-      text: "демо: пример отчёта — действия не выполнялись"
-      textFormat: Text.PlainText
-      color: root.muted
-      font.family: root.fontFamily
-      font.pixelSize: Style.font.caption
-      wrapMode: Text.WordWrap
-    }
-
-    Repeater {
-      model: root.steps
-      delegate: Row {
-        id: step
-        required property var modelData
-        required property int index
-        width: parent.width
-        spacing: Style.space(6)
-
-        Text {
-          width: Style.space(14)
-          text: root.stepMark(String(step.modelData.result || ""))
-          textFormat: Text.PlainText
-          color: root.stepColor(String(step.modelData.result || ""))
-          font.family: root.fontFamily
-          font.pixelSize: Style.font.bodySmall
-          font.bold: true
-        }
-
-        Text {
-          width: Style.space(92)
-          text: root.stepLabel(String(step.modelData.name || ""))
-          textFormat: Text.PlainText
-          color: root.foreground
-          font.family: root.fontFamily
-          font.pixelSize: Style.font.caption
-          elide: Text.ElideRight
-        }
-
-        Text {
-          width: Math.max(0, step.width - Style.space(14) - Style.space(92)
-            - step.spacing * 2)
-          text: root.stepNote(step.modelData)
-          textFormat: Text.PlainText
-          color: String(step.modelData.result || "") === "failed"
-            ? root.urgent : root.dim
-          font.family: root.fontFamily
-          font.pixelSize: Style.font.caption
-          wrapMode: Text.WordWrap
-        }
-      }
     }
   }
 }

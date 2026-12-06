@@ -1,9 +1,14 @@
-// Список проблем из snapshot.diagnose (Ф6b, план G3).
+// Самостоятельная карточка «Диагностика» (Ф6b, план G3).
+//
+// Почему не внутри Card: Card — это Item, чей implicitHeight считается по
+// Column, в который чужие Item'ы кладутся без меры. DiagnoseCard раньше
+// схлопывался до одной строки. Здесь своя поверхность (фон + рамка), свой
+// заголовок и Column, поэтому карточка меряет себя сама и кладётся в
+// разметку напрямую.
 //
 // Данные: diagnose.items[] — {id, severity: error|warn|info, title, detail,
-// fix_action, fix_label, facts}. Все тексты берутся из пункта как есть, своих
-// формулировок здесь нет: диагноз ставит core/diagnose.py, карточка только
-// рисует и отдаёт кнопку.
+// fix_action, fix_label, facts}. Все тексты берутся из пункта как есть:
+// диагноз ставит core/diagnose.py, карточка только рисует и отдаёт кнопку.
 //
 // severity → цвет: error — urgent, warn — warning, info — muted (план 6.3).
 // Кнопка есть только при непустом fix_action: жмём — Backend.invoke(action),
@@ -13,7 +18,7 @@ import QtQuick
 import qs.Commons
 import qs.Commons as Commons
 
-Item {
+Rectangle {
   id: root
 
   property var diagnose: ({})
@@ -36,6 +41,8 @@ Item {
 
   readonly property string fontFamily: Style.font.family
   readonly property color dim: Qt.darker(root.foreground, 1.55)
+  readonly property color cardFill: Qt.rgba(root.foreground.r, root.foreground.g,
+                                            root.foreground.b, 0.05)
   readonly property color hairline: Qt.rgba(root.foreground.r, root.foreground.g,
                                             root.foreground.b, 0.12)
   readonly property var items: {
@@ -44,8 +51,24 @@ Item {
   }
   readonly property string level: String((root.diagnose && root.diagnose.level) || "unknown")
 
-  implicitHeight: column.implicitHeight
-  implicitWidth: Style.space(240)
+  readonly property string levelText: {
+    if (root.level === "down" || root.level === "error") return "требует внимания"
+    if (root.level === "degraded" || root.level === "warn") return "есть замечания"
+    return ""
+  }
+
+  // Отступ содержимого и запас под заголовок.
+  readonly property real pad: Style.space(12)
+
+  implicitWidth: Style.space(280)
+  implicitHeight: content.implicitHeight + root.pad * 2
+
+  radius: Style.cornerRadius > 0 ? Style.space(12) : 0
+  color: root.cardFill
+  border.width: 1
+  border.color: root.level === "down" || root.level === "error"
+    ? Qt.rgba(root.urgent.r, root.urgent.g, root.urgent.b, 0.45)
+    : root.hairline
 
   function severityColor(severity) {
     if (severity === "error") return root.urgent
@@ -97,18 +120,52 @@ Item {
   }
 
   Column {
-    id: column
-    width: parent.width
+    id: content
+    anchors.left: parent.left
+    anchors.right: parent.right
+    anchors.top: parent.top
+    anchors.margins: root.pad
     spacing: Style.space(8)
 
-    Text {
+    // Заголовок карточки: глиф, название, уровень.
+    Row {
+      id: head
       width: parent.width
-      visible: root.items.length === 0
-      text: "проблем не найдено"
-      textFormat: Text.PlainText
-      color: root.dim
-      font.family: root.fontFamily
-      font.pixelSize: Style.font.bodySmall
+      spacing: Style.space(8)
+
+      Text {
+        id: headGlyph
+        text: "⚑"
+        textFormat: Text.PlainText
+        color: root.accent
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.iconLarge
+        anchors.verticalCenter: parent.verticalCenter
+      }
+
+      Text {
+        id: headTitle
+        width: Math.max(0, head.width - headGlyph.implicitWidth - headLevel.implicitWidth
+                          - head.spacing * 2)
+        text: "Диагностика"
+        textFormat: Text.PlainText
+        color: root.foreground
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.title
+        font.bold: true
+        elide: Text.ElideRight
+        anchors.verticalCenter: parent.verticalCenter
+      }
+
+      Text {
+        id: headLevel
+        text: root.levelText
+        textFormat: Text.PlainText
+        color: root.muted
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+        anchors.verticalCenter: parent.verticalCenter
+      }
     }
 
     Repeater {
@@ -117,7 +174,7 @@ Item {
       delegate: Column {
         id: entry
         required property var modelData
-        width: column.width
+        width: content.width
         spacing: Style.space(3)
 
         readonly property string severity: String(entry.modelData.severity || "info")
@@ -127,12 +184,12 @@ Item {
         readonly property bool busy: root.busyAction === entry.action && entry.action !== ""
 
         Row {
-          id: head
+          id: entryHead
           width: parent.width
           spacing: Style.space(6)
 
           Text {
-            id: glyph
+            id: entryGlyph
             text: root.severityGlyph(entry.severity)
             textFormat: Text.PlainText
             color: root.severityColor(entry.severity)
@@ -143,26 +200,29 @@ Item {
           }
 
           Text {
-            id: titleText
-            width: Math.max(0, head.width - glyph.implicitWidth - head.spacing * 2
-                              - (fixButton.visible ? fixButton.width : 0))
+            id: entryTitle
+            width: Math.max(0, entryHead.width - entryGlyph.implicitWidth
+                              - entryHead.spacing * 2
+                              - (entryButton.visible ? entryButton.width + entryHead.spacing : 0))
             text: String(entry.modelData.title || entry.modelData.id || "")
             textFormat: Text.PlainText
             color: root.foreground
             font.family: root.fontFamily
             font.pixelSize: Style.font.bodySmall
+            wrapMode: Text.WordWrap
+            maximumLineCount: 2
             elide: Text.ElideRight
             anchors.verticalCenter: parent.verticalCenter
           }
 
           Rectangle {
-            id: fixButton
+            id: entryButton
             visible: entry.action !== "" && entry.fixLabel !== ""
             anchors.verticalCenter: parent.verticalCenter
-            width: fixLabelText.implicitWidth + Style.space(14)
-            height: Style.space(20)
+            width: entryButtonLabel.implicitWidth + Style.space(16)
+            height: Style.space(22)
             radius: Style.cornerRadius > 0 ? Style.space(6) : 0
-            color: fixHover.containsMouse && !entry.busy
+            color: entryHover.containsMouse && !entry.busy
               ? Style.hoverFillFor(root.foreground, root.accent) : "transparent"
             border.width: 1
             border.color: Qt.rgba(root.foreground.r, root.foreground.g,
@@ -170,7 +230,7 @@ Item {
             opacity: entry.busy ? 0.6 : 1
 
             Text {
-              id: fixLabelText
+              id: entryButtonLabel
               anchors.centerIn: parent
               text: entry.busy ? "работаю…" : entry.fixLabel
               textFormat: Text.PlainText
@@ -180,7 +240,7 @@ Item {
             }
 
             MouseArea {
-              id: fixHover
+              id: entryHover
               anchors.fill: parent
               enabled: !entry.busy && root.busyAction === ""
               hoverEnabled: true
@@ -209,7 +269,7 @@ Item {
           color: root.muted
           font.family: root.fontFamily
           font.pixelSize: Style.font.caption
-          elide: Text.ElideRight
+          wrapMode: Text.WordWrap
         }
       }
     }
