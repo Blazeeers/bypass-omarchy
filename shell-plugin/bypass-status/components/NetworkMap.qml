@@ -246,13 +246,30 @@ Item {
     }
   }
 
-  // --- заметка по клику (статичная легенда убрана как избыточная) -------
+  // --- цветовая легенда путей + заметка по клику -----------------------
   Column {
     id: footer
     x: 8 * root.s
-    y: lanesColumn.y + lanesColumn.height + (root.note !== "" ? 10 * root.s : 0)
+    y: lanesColumn.y + lanesColumn.height + 12 * root.s
     width: (root.baseW - 16) * root.s
     spacing: 7 * root.s
+
+    Row {
+      spacing: 12 * root.s
+      Repeater {
+        model: [ { p: "direct", t: "напрямую" }, { p: "dpi", t: "обход DPI" },
+                 { p: "vpn", t: "VPN" }, { p: "tgws", t: "tg-ws" } ]
+        delegate: Row {
+          required property var modelData
+          spacing: 5 * root.s
+          Rectangle { width: 8 * root.s; height: 8 * root.s; radius: width / 2
+                      anchors.verticalCenter: parent.verticalCenter
+                      color: root.pathColor(modelData.p, true) }
+          Text { text: modelData.t; color: root.dim; font.family: root.fontFamily
+                 font.pixelSize: root.fCaption; anchors.verticalCenter: parent.verticalCenter }
+        }
+      }
+    }
 
     Text { width: parent.width; text: root.note; color: root.dim; visible: text !== ""
            font.family: root.fontFamily; font.pixelSize: root.fCaption; wrapMode: Text.WordWrap }
