@@ -59,6 +59,10 @@ DEFAULT_TRAFFIC_INTERVAL = 1.0
 DEFAULT_HEALTH_INTERVAL = 600.0
 #: Период чтения журнала действий.
 DEFAULT_ACTIVITY_INTERVAL = 30.0
+#: Перепровод health при ``down``: один отчёт — ещё не приговор, ждём второй.
+HEALTH_DOWN_RECHECK = 120.0
+#: Сколько подряд идущих разных отчётов ``down`` нужно, чтобы лечить.
+HEALTH_DOWN_CONFIRM = 2
 #: Порог ротации ``agent.log``: 256 КБ (G8). Старый лог уходит в ``.1``.
 LOG_MAX_BYTES = 256 * 1024
 
@@ -278,6 +282,9 @@ class Supervisor:
         self._last_activity = 0.0
         self._last_health = 0.0
         self._pending_health: dict | None = None
+        #: Подтверждение down: сколько разных отчётов подряд и какой из них.
+        self._health_down_streak = 0
+        self._health_down_checked = 0.0
 
     # --- один шаг ---------------------------------------------------------
     def tick(self, now: float | None = None) -> bool:
@@ -328,6 +335,7 @@ class Supervisor:
             snapshot["health"] = pending
 
         # --- FSM надзора и память сети (Ф4b) -----------------------------
+        self._update_health_confirmation(snapshot, moment)
         self._apply_fsm(snapshot, moment)
         self._apply_net(snapshot, moment)
         self._apply_history(snapshot, moment)
@@ -370,8 +378,57 @@ class Supervisor:
                 {"type": "activity", "entries": list(snapshot.get("activity") or [])[:5]}
             )
 
-        self._maybe_start_health(settings, moment)
+        self._maybe_start_health(
+            settings, moment, str(snapshot.get("health", {}).get("level", "unknown"))
+        )
         return changed
+
+    # --- здоровье: свежесть и подтверждение down --------------------------
+    def _health_view(
+        self, snapshot: dict[str, Any], moment: float
+    ) -> tuple[str, float, bool]:
+        """``(уровень, checked, свежий)`` по секции health.
+
+        Свежесть та же, что у FSM (``2 * health_minutes``), плюс явный флаг
+        ``stale`` от источника: кэш bypass-status живёт 15 минут и может
+        держать разовый ``down`` дольше, чем ему можно верить.
+        """
+        health = snapshot.get("health") if isinstance(snapshot.get("health"), dict) else {}
+        level = str(health.get("level", "unknown") or "unknown").strip().lower()
+        if level not in fsm.HEALTH_LEVELS:
+            level = "unknown"
+        checked = _as_float(health.get("checked"), 0.0)
+        stale = bool(health.get("stale", False))
+        fresh = bool(
+            checked > 0
+            and not stale
+            and (moment - checked) < self.fsm.policy.freshness()
+        )
+        return level, checked, fresh
+
+    def _update_health_confirmation(self, snapshot: dict[str, Any], moment: float) -> None:
+        """Считать разные отчёты ``down`` подряд, не накручивая один и тот же."""
+        level, checked, fresh = self._health_view(snapshot, moment)
+        if not fresh or level != "down":
+            self._health_down_streak = 0
+            self._health_down_checked = 0.0
+            return
+        if checked == self._health_down_checked:
+            return  # тот же отчёт повторно не считаем
+        if self._health_down_checked > 0 and checked > self._health_down_checked:
+            self._health_down_streak += 1
+        else:
+            self._health_down_streak = 1
+        self._health_down_checked = checked
+
+    def _fsm_health_level(self, snapshot: dict[str, Any], moment: float) -> str:
+        """Уровень для FSM: ``down`` — только после подтверждения двумя отчётами."""
+        level, _checked, fresh = self._health_view(snapshot, moment)
+        if not fresh:
+            return "unknown"
+        if level == "down" and self._health_down_streak < HEALTH_DOWN_CONFIRM:
+            return "unknown"
+        return level
 
     # --- FSM надзора ------------------------------------------------------
     def set_privileges(self, required: bool, reason: str = "") -> None:
@@ -394,11 +451,14 @@ class Supervisor:
             self.fsm.set_desired(desired, now=moment),
         ]
 
-        health = snapshot.get("health") if isinstance(snapshot.get("health"), dict) else {}
-        level = str(health.get("level", "unknown") or "unknown")
-        checked = _as_float(health.get("checked"), 0.0)
+        _level, checked, fresh = self._health_view(snapshot, moment)
+        fsm_level = self._fsm_health_level(snapshot, moment)
         decisions.append(
-            self.fsm.update_health(level, checked_at=checked, now=moment)
+            self.fsm.update_health(
+                fsm_level,
+                checked_at=checked if fresh else 0.0,
+                now=moment,
+            )
         )
         decisions.append(self.fsm.tick(moment))
 
@@ -564,13 +624,20 @@ class Supervisor:
                 log.exception("не удалось отправить событие traffic")
 
     # --- health в фоне ----------------------------------------------------
-    def _maybe_start_health(self, settings: dict, moment: float) -> None:
+    def _maybe_start_health(
+        self, settings: dict, moment: float, level: str = "unknown"
+    ) -> None:
         if not self.health_enabled:
             return
         thread = self._health_thread
         if thread is not None and thread.is_alive():
             return
-        if self._last_health > 0 and moment - self._last_health < self.health_interval:
+        due = self._last_health <= 0 or moment - self._last_health >= self.health_interval
+        if not due and level == "down":
+            # Плохой отчёт без подтверждения: перепроверяем раньше обычного
+            # периода, чтобы не лечить по разовому сбою и не держать красный бар.
+            due = moment - self._last_health >= HEALTH_DOWN_RECHECK
+        if not due:
             return
         self._last_health = moment
         thread = threading.Thread(

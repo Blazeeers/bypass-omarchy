@@ -96,3 +96,108 @@ def test_disabled_flags_do_not_collect(tmp_path):
     sup = _sup(tmp_path, collector=collector)
     sup.tick(NOW)
     assert calls["collect"] == 0
+
+
+# --- свежесть health, подтверждение down и перепровод ---------------------
+
+
+def _seed_health(root, level, checked, *, stale=False, vpn_state="on", desired="on"):
+    st = state.initial_state()
+    st["health"] = {
+        "level": level,
+        "verdict": level,
+        "checked": checked,
+        "stale": stale,
+        "items": [],
+    }
+    st["vpn"] = dict(st.get("vpn") or {})
+    st["vpn"]["state"] = vpn_state
+    st["intent"]["desired"] = desired
+    st["intent"]["autoheal"] = True
+    state.save_state(st, root)
+    return st
+
+
+def _on_guard():
+    guard = fsm.GuardFSM(desired="on", clock=lambda: NOW)
+    guard.set_desired("on", now=NOW)
+    guard.action_result("start", True, now=NOW)
+    assert guard.state == fsm.ON
+    return guard
+
+
+def test_stale_health_report_does_not_heal_in_supervisor(tmp_path):
+    _seed_health(tmp_path, "down", NOW, stale=True)
+    calls = []
+    sup = _sup(
+        tmp_path,
+        dry_run=False,
+        fsm_instance=_on_guard(),
+        actions={"heal": lambda: calls.append("heal") or True},
+    )
+
+    sup.tick(NOW)
+
+    assert calls == []  # устаревший отчёт не лечим
+    assert sup.fsm.state == fsm.ON
+
+
+def test_one_down_report_is_not_enough_and_same_report_is_not_counted(tmp_path):
+    _seed_health(tmp_path, "down", NOW)
+    calls = []
+    sup = _sup(
+        tmp_path,
+        dry_run=False,
+        fsm_instance=_on_guard(),
+        actions={"heal": lambda: calls.append("heal") or True},
+    )
+
+    sup.tick(NOW)          # первый отчёт — только наблюдение
+    sup.tick(NOW + 5)      # тот же проверенный отчёт — не подтверждение
+    assert calls == []
+    assert sup.fsm.state == fsm.ON
+    assert sup._health_down_streak == 1
+
+
+def test_two_distinct_down_reports_trigger_heal(tmp_path):
+    _seed_health(tmp_path, "down", NOW)
+    calls = []
+    sup = _sup(
+        tmp_path,
+        dry_run=False,
+        fsm_instance=_on_guard(),
+        actions={"heal": lambda: calls.append("heal") or True},
+    )
+
+    sup.tick(NOW)
+    assert calls == []
+
+    st = state.load_state(tmp_path)
+    st["health"]["checked"] = NOW + 31
+    state.save_state(st, tmp_path)
+    sup.tick(NOW + 31)
+
+    assert calls == ["heal"]
+    assert sup.fsm.state == fsm.ON  # heal вернул ok
+
+
+def test_down_forces_earlier_health_recheck(tmp_path):
+    calls = []
+
+    def collector(settings, health=False):
+        calls.append(health)
+        return {"health": {"checked": NOW, "level": "ok", "stale": False}}
+
+    sup = _sup(tmp_path, health_enabled=True, collector=collector)
+
+    # Период health ещё не истёк (600 с), но down требует перепроверки.
+    sup._last_health = NOW - 200
+    sup._maybe_start_health({}, NOW, "down")
+    sup._health_thread.join(2)
+    assert calls == [True]
+
+    # Без down та же давность перепроверку не запускает.
+    sup._last_health = NOW - 200
+    sup._maybe_start_health({}, NOW, "ok")
+    assert calls == [True]
+

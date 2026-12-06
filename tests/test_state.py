@@ -140,3 +140,51 @@ def test_load_fills_missing_sections(sandbox):
     assert snapshot["rev"] == 7
     assert snapshot["vpn"]["state"] == "on"
     assert "activity" in snapshot  # секция дополнена умолчанием
+
+
+# --- гистерезис иконки: один отчёт — одно наблюдение -----------------------
+
+
+def _icon(level: str, **extra) -> dict:
+    base = {"level": level, "busy": False, "quiet": True, "since": 0}
+    base.update(extra)
+    return base
+
+
+def test_same_health_report_does_not_move_icon_on_every_tick():
+    """Один отчёт health — одно наблюдение, а не три тика по 5 секунд."""
+    snapshot = state_mod.initial_state()
+    snapshot["icon"] = _icon("unknown", since=0)
+    snapshot["health"] = {"checked": 100.0, "level": "down", "stale": False}
+
+    for moment in (100, 105, 110):
+        state_mod.derive(snapshot, {}, now=moment)
+
+    # Тот же отчёт трижды — счётчик остаётся 1, иконка не краснеет.
+    assert snapshot["icon"]["level"] == "unknown"
+    assert snapshot["icon"]["down_streak"] == 1
+    assert snapshot["icon"]["health_checked"] == 100.0
+
+    # Новые отчёты (другой checked) двигают гистерезис как положено.
+    for checked in (200.0, 300.0):
+        snapshot["health"]["checked"] = checked
+        state_mod.derive(snapshot, {}, now=checked)
+
+    assert snapshot["icon"]["level"] == "down"
+    assert snapshot["icon"]["down_streak"] == 3
+
+
+def test_icon_improvement_applies_on_new_report():
+    snapshot = state_mod.initial_state()
+    snapshot["icon"] = _icon("down", since=0, last_change=0, down_streak=3)
+    snapshot["health"] = {"checked": 100.0, "level": "ok", "stale": False}
+
+    state_mod.derive(snapshot, {}, now=500)
+    assert snapshot["icon"]["level"] == "ok"
+
+    # Повтор того же отчёта не двигает since.
+    snapshot["icon"]["since"] = 777.0
+    state_mod.derive(snapshot, {}, now=600)
+    assert snapshot["icon"]["level"] == "ok"
+    assert snapshot["icon"]["since"] == 777.0
+

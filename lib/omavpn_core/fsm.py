@@ -283,6 +283,10 @@ class GuardFSM:
         """Решить, можно ли лечить сейчас, и чем именно (heal/switch)."""
         if not self.heal_enabled:
             return self._say(None, "автолечение выключено в настройках")
+        if self.health_level not in ("down", "degraded"):
+            # ``update_health("unknown")`` мог не менять состояние (осталось
+            # DEGRADED после прошлой неудачи), но лечить по «нет данных» нельзя.
+            return self._say(None, "уровень здоровья не требует лечения")
         if not self._fresh(now):
             return self._say(None, "отчёт устарел — heal не запускается")
 

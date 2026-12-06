@@ -157,6 +157,25 @@ def test_stale_health_report_never_heals():
     assert machine.state == DEGRADED
 
 
+def test_degraded_does_not_heal_on_unknown_report():
+    """Отчёт unknown после неудачи не должен лечить «не по чему»."""
+    clock = Clock()
+    machine = _ready(clock)
+    machine.update_health("down", checked_at=clock.now, now=clock.now)
+    machine.action_result("heal", False, now=clock.now)
+    assert machine.state == DEGRADED
+    pause = machine.backoff_until - clock.now
+
+    clock.advance(pause + 1)
+    machine.update_health("unknown", checked_at=clock.now, now=clock.now)
+
+    decision = machine.tick(clock.now)
+
+    assert decision.kind is None
+    assert machine.state == DEGRADED
+    assert machine.heal_attempts == 1  # новых попыток нет
+
+
 def test_health_ok_returns_degraded_to_on_without_heal():
     clock = Clock()
     machine = _ready(clock)

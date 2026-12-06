@@ -382,7 +382,25 @@ def derive(
     health = snapshot.get("health") if isinstance(snapshot.get("health"), dict) else {}
     vpn = snapshot.get("vpn") if isinstance(snapshot.get("vpn"), dict) else {}
 
-    icon = icon_level(snapshot.get("icon"), str(health.get("level", "unknown")), moment)
+    # Гистерезис двигаем ровно один раз на отчёт health, а не на каждый тик:
+    # иначе один плохой замер за три пятисекундных тика красил иконку в down.
+    # Признак отчёта — его ``checked``; тот же отчёт повторно не считаем.
+    previous_icon = snapshot.get("icon")
+    checked = _number(health.get("checked"), 0.0)
+    previous_checked = _number(
+        previous_icon.get("health_checked") if isinstance(previous_icon, dict) else None,
+        -1.0,
+    )
+    if checked > 0 and isinstance(previous_icon, dict) and checked == previous_checked:
+        icon = dict(previous_icon)
+    else:
+        icon = icon_level(
+            previous_icon, str(health.get("level", "unknown")), moment
+        )
+        if checked > 0:
+            icon["health_checked"] = checked
+        else:
+            icon.pop("health_checked", None)
     icon["quiet"] = bool(intent.get("quiet", icon.get("quiet", True)))
     jobs = snapshot.get("jobs") if isinstance(snapshot.get("jobs"), list) else []
     icon["busy"] = any(
