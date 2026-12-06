@@ -94,7 +94,11 @@ Item {
   // VPN выкл → обход DPI, а без него → напрямую; DPI выкл → напрямую;
   // Telegram → tg-ws, пока мост включён, иначе напрямую.
   function effectivePath(intended, id) {
-    if (id === "telegram") return root.tgwsOn ? "tgws" : "direct"
+    if (id === "telegram") {
+      if (root.tgwsOn) return "tgws"
+      // Мост выключен — Telegram как заблокированный сайт: в туннель.
+      return root.vpnOn ? "vpn" : "direct"
+    }
     if (intended === "vpn" && !root.vpnOn)
       return id === "blocked" ? "direct" : (root.zapretOn ? "dpi" : "direct")
     if (intended === "dpi" && !root.zapretOn)

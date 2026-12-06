@@ -181,6 +181,9 @@ def build_map(
         add("discord", "Discord", "dpi", "настройка discord_via=zapret")
 
     tg_path, tg_reason = _telegram_path(snapshot)
+    if not tgws_on and tg_path == "direct" and vpn_on:
+        tg_path = "vpn"
+        tg_reason = (tg_reason + "; tg-ws выключен — через VPN").lstrip("; ")
     add("telegram", "Telegram", tg_path, tg_reason)
 
     if _bool(refilter.get("enabled"), True):

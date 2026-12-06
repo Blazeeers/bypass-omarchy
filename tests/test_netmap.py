@@ -204,3 +204,18 @@ def test_profile_proxy_falls_back_when_vpn_off():
     prof = next(p for p in result["profiles"] if p["id"] == "twitch")
     assert prof["intended"] == "vpn"
     assert prof["path"] == "dpi"
+
+
+def test_telegram_goes_to_vpn_when_tgws_off():
+    state = _state()
+    state["tgwsproxy"] = {"running": False}
+    state["routes"]["telegram_path"] = {"now": "direct", "reason": "tg-ws"}
+    tg = _target(build_map(state, {}), "telegram")
+    assert tg["path"] == "vpn"
+
+
+def test_telegram_stays_direct_when_tgws_on():
+    state = _state()
+    state["routes"]["telegram_path"] = {"now": "direct", "reason": "tg-ws"}
+    tg = _target(build_map(state, {}), "telegram")
+    assert tg["path"] == "direct"
