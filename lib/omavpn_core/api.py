@@ -956,12 +956,13 @@ class Api:
             "Откройте Telegram Desktop → Настройки → Продвинутые → Тип подключения.",
         ]
         if mode == "tgws":
-            instructions += [
-                "Выберите MTProto и укажите сервер {host}, порт {port}.".format(
+            instructions = [
+                "Откройте Telegram → Настройки → Продвинутые → Тип подключения → "
+                "Добавить прокси → MTProto.",
+                "Заполните: Сервер — {host}, Порт — {port}, Секрет — ключ из строки "
+                "«Секрет» в этой карточке.".format(
                     host=self.TGWS_HOST, port=tg_port
                 ),
-                "Секрет возьмите в ~/.config/TgWsProxy/config.json или нажмите "
-                "«Открыть в Telegram» в трее tg-ws-proxy.",
             ]
         else:
             instructions += [
