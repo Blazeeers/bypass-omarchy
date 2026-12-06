@@ -2,8 +2,9 @@
 //
 // Раньше сценарии жили большой карточкой в настройках с описаниями. Здесь —
 // ряд чипов: один клик применяет сценарий (`preset.apply`), активный
-// подсвечен, ручная правка помечена «✱». Описания остаются подсказкой в
-// tooltip-строке под рядом, чтобы не занимать высоту.
+// подсвечен, ручная правка помечена «✱». Описание сценария — плавающий
+// tooltip поверх раскладки (не строка под рядом): высота панели при наведении
+// не меняется.
 //
 // Источник в живом режиме — `preset.state` (список + активный снимок);
 // в демо — previewModel {presets, active}. Ничего не пишет на диск само:
@@ -23,7 +24,9 @@ Item {
   property bool busy: false
   property string busyId: ""
   property string notice: ""
-  property string hint: ""
+  // Наведённый чип и его описание для плавающей подсказки (см. tip ниже).
+  property Item tipChip: null
+  property string tipText: ""
 
   property color foreground: Commons.Color.foreground
   property color accent: Commons.Color.accent
@@ -36,11 +39,24 @@ Item {
   readonly property color dim: Qt.darker(root.foreground, 1.55)
   readonly property color hoverFill: Style.hoverFillFor(root.foreground, root.accent)
   readonly property color selectedFill: Style.selectedFillFor(root.foreground, root.accent)
+  readonly property real tipGap: Style.space(6)
+  readonly property real tipPadH: Style.space(10)
+  readonly property real tipPadV: Style.space(7)
+
+  // Подсказка рисуется поверх соседей по Column (граф стоит после чипов и
+  // иначе перекрыл бы её). z меняет только порядок отрисовки, не раскладку.
+  z: 1
 
   implicitHeight: column.implicitHeight
   implicitWidth: Style.space(280)
 
   Component.onCompleted: root.load()
+
+  // Список сценариев пересобрали — ссылка на старый чип могла умереть.
+  onPresetsChanged: {
+    root.tipChip = null
+    root.tipText = ""
+  }
 
   Connections {
     target: Backend
@@ -170,25 +186,106 @@ Item {
             anchors.fill: parent
             hoverEnabled: true
             cursorShape: Qt.PointingHandCursor
-            onEntered: root.hint = String(chip.modelData.hint || "")
-            onExited: if (root.hint === String(chip.modelData.hint || "")) root.hint = ""
+            onEntered: {
+              root.tipChip = chip
+              root.tipText = String(chip.modelData.hint || "")
+            }
+            onExited: if (root.tipChip === chip) {
+              root.tipChip = null
+              root.tipText = ""
+            }
             onClicked: root.apply(String(chip.modelData.id || ""))
           }
         }
       }
     }
 
+    // Результат применения сценария (редкое, по клику). Описание по
+    // наведению сюда больше не попадает — для него плавающий tip.
     Text {
       width: parent.width
-      visible: root.hint !== "" || root.notice !== ""
-      text: root.notice !== "" ? root.notice : root.hint
+      visible: root.notice !== ""
+      text: root.notice
       textFormat: Text.PlainText
-      color: root.notice !== "" ? root.muted : root.dim
+      color: root.muted
       font.family: root.fontFamily
       font.pixelSize: Style.font.caption
       wrapMode: Text.WordWrap
       maximumLineCount: 2
       elide: Text.ElideRight
+    }
+  }
+
+  // Плавающая подсказка сценария. Лежит прямо в root, вне Column, поэтому её
+  // появление не меняет ни высоту ряда, ни implicitHeight — панель при
+  // наведении не прыгает.
+  Item {
+    id: tip
+
+    // Ширина текста считается отдельно (TextMetrics), чтобы не было
+    // циклической зависимости «текст ↔ ширина окна».
+    readonly property real maxWidth: Math.max(Style.space(140),
+      Math.min(Style.space(260), root.width))
+    readonly property real measured: tipMetrics.advanceWidth + root.tipPadH * 2
+    readonly property real corner: Style.cornerRadius > 0 ? Style.space(7) : 0
+
+    visible: root.tipChip !== null && root.tipText !== ""
+    z: 100
+    width: Math.min(tip.measured, maxWidth)
+    height: tipLabel.implicitHeight + root.tipPadV * 2
+
+    // Над чипом, если внутри root для подсказки есть место; иначе — под ним
+    // (сверху подсказку срезал бы clip прокручиваемой области панели).
+    // На ширину root: прижимаем к краям, длинный текст переносится.
+    x: {
+      if (!root.tipChip) return 0
+      var p = root.tipChip.mapToItem(root, 0, 0)
+      return Math.max(0, Math.min(p.x, root.width - tip.width))
+    }
+    y: {
+      if (!root.tipChip) return 0
+      var p = root.tipChip.mapToItem(root, 0, 0)
+      var above = p.y - tip.height - root.tipGap
+      return above >= 0 ? above : p.y + root.tipChip.height + root.tipGap
+    }
+
+    // Тень: тот же прямоугольник, сдвинутый вниз на 2px (порядок объявления
+    // задаёт и порядок отрисовки — фон рисуется поверх тени).
+    Rectangle {
+      anchors.fill: parent
+      anchors.topMargin: Style.space(2)
+      radius: tip.corner
+      color: Qt.rgba(0, 0, 0, 0.35)
+    }
+
+    Rectangle {
+      anchors.fill: parent
+      radius: tip.corner
+      color: Commons.Color.tooltip.background
+      border.width: 1
+      border.color: Commons.Color.tooltip.border
+    }
+
+    Text {
+      id: tipLabel
+      anchors.left: parent.left
+      anchors.right: parent.right
+      anchors.verticalCenter: parent.verticalCenter
+      anchors.leftMargin: root.tipPadH
+      anchors.rightMargin: root.tipPadH
+      text: root.tipText
+      textFormat: Text.PlainText
+      color: Commons.Color.tooltip.text
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.caption
+      wrapMode: Text.WordWrap
+    }
+
+    TextMetrics {
+      id: tipMetrics
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.caption
+      text: root.tipText
     }
   }
 }
