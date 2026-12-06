@@ -732,3 +732,59 @@ def test_ports_stay_separate_in_paths():
     assert result["paths"]["example.com:8080"]["path"] == "vpn"
     # Один хост — одна строка группы, порты живут только в paths.
     assert _target(result, "dom:example.com")["count"] == 1
+
+
+def _steam_hosts() -> list[str]:
+    """Домены из шаблонов Steam + реальные CDN-хосты Remote Play/загрузок."""
+    from omavpn_core import profiles
+
+    hosts: list[str] = []
+    for template_id in ("steam-remoteplay", "steam-downloads"):
+        item = profiles.template(template_id)
+        assert item is not None
+        hosts.extend(item["domains"])
+    hosts.extend(
+        [
+            "steamcommunity-a.akamaihd.net",
+            "shared.akamai.steamstatic.com",
+            "steam-chat.com",
+            "steampipe.steamcontent.com",
+        ]
+    )
+    return hosts
+
+
+def test_steam_cdn_hosts_all_group_into_one_row():
+    from omavpn_core.netmap import classify_domain
+
+    hosts = _steam_hosts()
+    for host in hosts:
+        assert classify_domain(host) == ("svc:steam", "Steam"), host
+
+    state = _state(routes=_routes(*[(host, "direct") for host in hosts]))
+    result = build_map(state, {"youtube_via_vpn": True})
+
+    steam = [t for t in result["targets"] if t["id"] == "svc:steam"]
+    assert len(steam) == 1
+    assert steam[0]["label"] == "Steam"
+    assert steam[0]["count"] == len(hosts)
+    # Порядок — как в профилях/наборе, без сортировки.
+    assert steam[0]["domains"] == hosts
+
+
+def test_foreign_akamaihd_domain_is_not_steam():
+    from omavpn_core.netmap import classify_domain
+
+    # Весь akamaihd.net не забираем: чужие CDN остаются своими.
+    assert classify_domain("eaassets-a.akamaihd.net") == ("dom:akamaihd.net", "akamaihd.net")
+    assert classify_domain("chat.example.com") == ("dom:example.com", "example.com")
+
+    state = _state(routes=_routes(
+        ("eaassets-a.akamaihd.net", "direct"),
+        ("steamcommunity-a.akamaihd.net", "direct"),
+    ))
+    result = build_map(state, {"youtube_via_vpn": True})
+
+    steam = _target(result, "svc:steam")
+    assert steam["domains"] == ["steamcommunity-a.akamaihd.net"]
+    assert _target(result, "dom:akamaihd.net")["label"] == "eaassets-a.akamaihd.net"

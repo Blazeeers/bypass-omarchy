@@ -65,6 +65,10 @@ _SERVICE_TABLE: tuple[tuple[str, tuple[str, str]], ...] = tuple(
             ("steamcontent.com", ("steam", "Steam")),
             ("steamusercontent.com", ("steam", "Steam")),
             ("steamcdn-a.akamaihd.net", ("steam", "Steam")),
+            # CDN-хосты Remote Play: точечно, не весь akamaihd.net — под ним
+            # живут CDN множества чужих сервисов.
+            ("steamcommunity-a.akamaihd.net", ("steam", "Steam")),
+            ("steam-chat.com", ("steam", "Steam")),
             ("steamserver.net", ("steam", "Steam")),
             # Discord: клиент, голос и CDN.
             ("discord.com", ("discord", "Discord")),
