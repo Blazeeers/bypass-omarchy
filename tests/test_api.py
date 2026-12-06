@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from omavpn_core import checks, config, history, state as state_mod, vpn
+from omavpn_core import checks, config, history, paths, state as state_mod, vpn
 from omavpn_core.api import STUB_METHODS, Api, JsonRpcServer
 from omavpn_core.events import EventBus
 from omavpn_core.jobs import JobManager
@@ -90,6 +90,8 @@ def test_unknown_method_is_32601(agent):
 def test_stub_methods_return_not_implemented(agent):
     assert "vpn.on" not in STUB_METHODS  # Ф2a: реализован в vpn.py
     assert "panic.disable_all" not in STUB_METHODS  # Ф7a: реализован
+    assert "telegram.config" not in STUB_METHODS  # Ф7b: чтение конфига
+    assert "app.uninstall_plan" not in STUB_METHODS  # Ф7b: план удаления
     for method in sorted(STUB_METHODS):
         result = rpc(agent.socket_path, method)["result"]
         assert result == {"ok": False, "error": "not_implemented"}, method
@@ -496,3 +498,63 @@ def test_settings_setters_via_api(agent):
 
     assert rpc(agent.socket_path, "theme.set", {"value": "neon"})["error"]["code"] == -32602
     assert rpc(agent.socket_path, "discord.via", {"value": "carrier-pigeon"})["error"]["code"] == -32602
+
+
+def test_telegram_config_masks_secret(agent):
+    """Готовый конфиг Telegram: секрет MTProto наружу целиком не уходит."""
+    snapshot = state_mod.initial_state()
+    snapshot["vpn"]["socks_port"] = 10818
+    snapshot["tgwsproxy"].update({"installed": True, "running": True, "port": 1443})
+    state_mod.save_state(snapshot)
+    tgws_dir = Path(os.environ["OMAVPN_ROOT"]) / ".config" / "TgWsProxy"
+    tgws_dir.mkdir(parents=True)
+    secret = "abcdef0123456789abcdef0123456789"
+    (tgws_dir / "config.json").write_text(
+        json.dumps({"secret": secret, "port": 1443}), encoding="utf-8"
+    )
+
+    result = rpc(agent.socket_path, "telegram.config")["result"]
+    assert result["ok"] is True
+    assert result["mode"] == "tgws"
+    assert result["socks_host"] == "127.0.0.1"
+    assert result["socks_port"] == 10818
+    assert result["tg_url"].startswith("tg://proxy?")
+    assert result["secret_configured"] is True
+    assert len(result["instructions"]) >= 2
+    # Секрет не отдаётся ни в каком виде; остаётся только маска.
+    assert secret not in json.dumps(result, ensure_ascii=False)
+    assert "secret=dd" in result["tg_url"] and "…" in result["tg_url"]
+
+
+def test_telegram_config_falls_back_to_socks5(agent):
+    """Без tg-ws-proxy карточка предлагает Xray SOCKS5 и честно молчит о секрете."""
+    result = rpc(agent.socket_path, "telegram.config")["result"]
+    assert result["ok"] is True
+    assert result["mode"] == "xray"
+    assert result["secret_configured"] is False
+    assert result["tg_url"].startswith("tg://proxy?")
+    assert any("SOCKS5" in line for line in result["instructions"])
+
+
+def test_uninstall_plan_only_reads(agent):
+    """План удаления перечисляет пути, но ничего не удаляет."""
+    config.save_settings({})
+    state_mod.save_state(state_mod.initial_state())
+
+    plan = rpc(agent.socket_path, "app.uninstall_plan")["result"]
+    assert plan["ok"] is True
+    assert plan["remove_settings"] is False
+    assert plan["settings_dir"] == str(paths.config_dir())
+    assert any(path.endswith("/.local/bin/omavpn") for path in plan["files"])
+    assert paths.settings_path().exists()
+    assert paths.state_path().exists()
+
+    purge = rpc(agent.socket_path, "app.uninstall_plan", {"with_settings": True})["result"]
+    assert purge["ok"] is True
+    assert purge["remove_settings"] is True
+    assert str(paths.config_dir()) in purge["files"]
+    # Даже с with_settings это только план: каталоги на месте.
+    assert paths.config_dir().exists() and paths.state_dir().exists()
+
+    bad = rpc(agent.socket_path, "app.uninstall_plan", {"with_settings": "yes"})
+    assert bad["error"]["code"] == -32602

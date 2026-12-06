@@ -18,7 +18,9 @@
 ``updates.*``, ``panic.disable_all`` и сеттеры поведения (``theme.set``,
 ``autoconnect.set``, ``autoheal.set``, ``quiet.set``, ``youtube.via_vpn``,
 ``discord.via``): сеть и установка инъектируются, тесты работают на фейках.
-Всё, что относится к Ф8+, по-прежнему возвращает честную заглушку
+Ф7b добавляет два чтения: ``telegram.config`` (готовый конфиг Telegram, секрет
+MTProto маскируется) и ``app.uninstall_plan`` (только список путей, без
+удаления). Всё, что относится к Ф8+, по-прежнему возвращает честную заглушку
 ``{"ok": false, "error": "not_implemented"}``: агент не должен делать вид, что
 умеет то, чего ещё нет.
 """
@@ -44,6 +46,7 @@ from . import (
     profiles,
     secrets,
     state,
+    store,
     transfer,
     updater,
     vpn,
@@ -658,6 +661,159 @@ class Api:
         )
         return panic.disable_all(actions, self.root, probe=self.probe)
 
+    # --- готовый конфиг Telegram (Ф7b, G2) --------------------------------
+    #: SOCKS5 Xray по умолчанию; реальный порт берётся из снапшота.
+    SOCKS_HOST = "127.0.0.1"
+    SOCKS_PORT = 10818
+    TGWS_HOST = "127.0.0.1"
+    TGWS_PORT = 1443
+
+    def _tgws_settings(self) -> tuple[bool, int, str]:
+        """``(running, port, secret)`` из состояния и конфига tg-ws-proxy.
+
+        Порт и секрет живут в ``~/.config/TgWsProxy/config.json`` (его пишет
+        tg-ws-proxy). Секрет нужен только чтобы понять, настроен ли прокси, и
+        наружу уходит маской — целиком он не отдаётся ни при каких условиях.
+        """
+        snapshot = state.load_state(self.root)
+        section = snapshot.get("tgwsproxy")
+        section = section if isinstance(section, dict) else {}
+        running = bool(section.get("running"))
+        port = self.TGWS_PORT
+        configured = section.get("port")
+        if running and isinstance(configured, int) and not isinstance(configured, bool) \
+                and configured > 0:
+            port = configured
+        loaded = store.load_json(
+            paths.root(self.root) / ".config" / "TgWsProxy" / "config.json",
+            default=None,
+        )
+        data = loaded.data if isinstance(loaded.data, dict) else {}
+        from_config = data.get("port")
+        if isinstance(from_config, int) and not isinstance(from_config, bool) \
+                and from_config > 0:
+            port = from_config
+        secret = str(data.get("secret") or "").strip()
+        return running, port, secret
+
+    def _telegram_call(self, method: str, params: dict[str, Any]) -> Any:
+        """Готовый конфиг Telegram: режим, адреса, ссылка и шаги.
+
+        Секрет MTProto маскируется (:data:`secrets.MASK`): панель показывает
+        только то, что не является ключом. Чтение — без сети и без записи.
+        """
+        if method != "telegram.config":
+            raise RpcError(ERROR_CODES["method_not_found"], f"метод не найден: {method}")
+        snapshot = state.load_state(self.root)
+        vpn = snapshot.get("vpn")
+        vpn = vpn if isinstance(vpn, dict) else {}
+        socks_port = vpn.get("socks_port")
+        if not isinstance(socks_port, int) or isinstance(socks_port, bool) \
+                or socks_port <= 0:
+            socks_port = self.SOCKS_PORT
+        running, tg_port, secret = self._tgws_settings()
+        mode = "tgws" if running else "xray"
+
+        tg_url = "tg://proxy?server={host}&port={port}".format(
+            host=self.TGWS_HOST, port=tg_port
+        )
+        if secret:
+            # dd — маркер MTProto, он не секрет; дальше только первые два
+            # символа, чтобы человек узнал свой ключ, но не прочитал его.
+            head = secret[:2] if len(secret) > 2 else ""
+            tg_url += "&secret=dd" + head + secrets.MASK
+
+        instructions = [
+            "Откройте Telegram Desktop → Настройки → Продвинутые → Тип подключения.",
+        ]
+        if mode == "tgws":
+            instructions += [
+                "Выберите MTProto и укажите сервер {host}, порт {port}.".format(
+                    host=self.TGWS_HOST, port=tg_port
+                ),
+                "Секрет возьмите в ~/.config/TgWsProxy/config.json или нажмите "
+                "«Открыть в Telegram» в трее tg-ws-proxy.",
+            ]
+        else:
+            instructions += [
+                "Выберите SOCKS5 и укажите сервер {host}, порт {port}; логин и "
+                "пароль не нужны.".format(host=self.SOCKS_HOST, port=socks_port),
+                "SOCKS5 появится, когда VPN поднят: прокси слушает только при "
+                "запущенном Xray.",
+            ]
+        instructions.append(
+            "Если фото и видео не грузятся, очистите поле DC→IP в настройках прокси."
+        )
+        return {
+            "ok": True,
+            "mode": mode,
+            "socks_host": self.SOCKS_HOST,
+            "socks_port": socks_port,
+            "tg_host": self.TGWS_HOST,
+            "tg_port": tg_port,
+            "tg_url": tg_url,
+            "secret_configured": bool(secret),
+            "tgws_running": running,
+            "instructions": instructions,
+        }
+
+    # --- план удаления (Ф7b, G6) ------------------------------------------
+    #: Пути установки, которые снимаются всегда (как в uninstall.sh).
+    _UNINSTALL_FILES = (
+        ".local/bin/omavpn",
+        ".local/bin/omavpn-guard",
+        ".local/bin/bypass-status",
+        ".local/bin/omavpn-updater",
+        ".config/omarchy/plugins/io.github.blazeeers.omavpn",
+    )
+    _UNINSTALL_DATA = (
+        ".config/omavpn",
+        ".local/state/omavpn",
+        ".local/state/omavpn-guard",
+        ".local/share/omavpn",
+        ".cache/omavpn",
+    )
+
+    def _uninstall_call(self, method: str, params: dict[str, Any]) -> Any:
+        """Только план удаления: какие пути затронет команда. Ничего не стирает."""
+        if method != "app.uninstall_plan":
+            raise RpcError(ERROR_CODES["method_not_found"], f"метод не найден: {method}")
+        remove_settings = params.get("with_settings", params.get("remove_settings", False))
+        if not isinstance(remove_settings, bool):
+            raise RpcError(
+                ERROR_CODES["invalid_params"], "with_settings должно быть true/false"
+            )
+        home = paths.root(self.root)
+        settings_dir = paths.config_dir(self.root)
+        files = [str(home / relative) for relative in self._UNINSTALL_FILES]
+        # Юниты systemd: план перечисляет имена, не проверяя каждый файл.
+        units_dir = home / ".config" / "systemd" / "user"
+        files += [
+            str(units_dir / unit)
+            for unit in (
+                "omavpn-guard.service",
+                "omavpn-guard.timer",
+                "omavpn-autostart.service",
+                "omavpn-updates.service",
+                "omavpn-updates.timer",
+                "omavpn-refilter.service",
+                "omavpn-refilter.timer",
+                "omavpn-route-audit.service",
+                "omavpn-route-audit.timer",
+                "omavpn-route-recheck.service",
+                "omavpn-route-recheck.timer",
+            )
+        ]
+        if remove_settings:
+            # Без --purge эти каталоги сохраняются: план обязан это отражать.
+            files += [str(home / relative) for relative in self._UNINSTALL_DATA]
+        return {
+            "ok": True,
+            "files": files,
+            "settings_dir": str(settings_dir),
+            "remove_settings": remove_settings,
+        }
+
     # --- вызовы -----------------------------------------------------------
     def call(self, method: Any, params: Any = None) -> Any:
         """Выполнить метод. Ошибки — :class:`RpcError`."""
@@ -715,6 +871,10 @@ class Api:
             return self._updates_call(method, params)
         if method == "panic.disable_all":
             return self._panic_call(method, params)
+        if method == "telegram.config":
+            return self._telegram_call(method, params)
+        if method == "app.uninstall_plan":
+            return self._uninstall_call(method, params)
         if method in STUB_METHODS:
             return not_implemented()
         raise RpcError(ERROR_CODES["method_not_found"], f"метод не найден: {method}")
