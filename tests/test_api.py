@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from omavpn_core import config, state as state_mod, vpn
+from omavpn_core import checks, config, history, state as state_mod, vpn
 from omavpn_core.api import STUB_METHODS, Api, JsonRpcServer
 from omavpn_core.events import EventBus
 from omavpn_core.jobs import JobManager
@@ -433,3 +433,52 @@ def test_wizard_via_api(agent):
 
     stub = rpc(agent.socket_path, "wizard.test")["result"]
     assert stub == {"ok": False, "error": "not_implemented"}
+
+
+def test_f6_methods_are_not_stubs():
+    for method in (
+        "history.get",
+        "diagnose.get",
+        "checks.list",
+        "checks.add",
+        "checks.update",
+        "checks.delete",
+        "checks.run",
+    ):
+        assert method not in STUB_METHODS, method
+
+
+def test_history_and_diagnose_via_api(agent):
+    hist = rpc(agent.socket_path, "history.get")["result"]
+    assert hist["ok"] is True and isinstance(hist["rows"], list)
+
+    diag = rpc(agent.socket_path, "diagnose.get")["result"]
+    assert diag["ok"] is True and isinstance(diag["items"], list)
+
+
+def test_checks_crud_via_api(agent):
+    empty = rpc(agent.socket_path, "checks.list")["result"]
+    assert empty["ok"] is True and empty["checks"] == []
+
+    added = rpc(
+        agent.socket_path,
+        "checks.add",
+        {"check": {"id": "cf", "name": "Cloudflare", "kind": "tcp",
+                   "target": "1.1.1.1:443"}},
+    )["result"]
+    assert added["ok"] is True
+    assert any(row["id"] == "cf" for row in added["checks"])
+
+    listed = rpc(agent.socket_path, "checks.list")["result"]
+    assert [row["id"] for row in listed["checks"]] == ["cf"]
+
+    updated = rpc(
+        agent.socket_path, "checks.update", {"id": "cf", "check": {"name": "CF DNS"}}
+    )["result"]
+    assert updated["ok"] is True
+    assert updated["checks"][0]["name"] == "CF DNS"
+
+    deleted = rpc(agent.socket_path, "checks.delete", {"id": "cf"})["result"]
+    assert deleted["ok"] is True and deleted["checks"] == []
+
+    assert rpc(agent.socket_path, "checks.delete", {"id": "nope"})["error"]["code"] == -32602

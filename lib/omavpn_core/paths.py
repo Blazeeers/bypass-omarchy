@@ -30,6 +30,7 @@ __all__ = [
     "ensure_dir",
     "settings_path",
     "state_path",
+    "history_path",
     "route_overrides_path",
     "subscription_path",
     "refilter_dir",
@@ -124,6 +125,11 @@ def settings_path(root_dir: str | os.PathLike[str] | None = None) -> Path:
 def state_path(root_dir: str | os.PathLike[str] | None = None) -> Path:
     """``state.json`` — единственный рантайм-источник, его пишет агент."""
     return state_dir(root_dir) / "state.json"
+
+
+def history_path(root_dir: str | os.PathLike[str] | None = None) -> Path:
+    """``history.json`` — компактная летопись отчётов, отдельно от ``state.json``."""
+    return state_dir(root_dir) / "history.json"
 
 
 def route_overrides_path(root_dir: str | os.PathLike[str] | None = None) -> Path:

@@ -12,9 +12,11 @@
 командами ``route set/unset --no-restart``. Ф5 добавляет ``preset.*``
 (сценарии), ``transfer.*`` (экспорт/импорт настроек) и ``wizard.*`` (мастер
 восьми шагов): чтения синхронны, запись — через ``config.save_settings`` и
-``state.save_state`` под ``root``. Всё, что относится к Ф6+, по-прежнему
-возвращает честную заглушку ``{"ok": false, "error": "not_implemented"}``:
-агент не должен делать вид, что умеет то, чего ещё нет.
+``state.save_state`` под ``root``. Ф6 добавляет ``history.get``,
+``diagnose.get`` и ``checks.*`` (свои https/tcp-проверки): чтения синхронны,
+``checks.run`` — синхронно с короткими таймаутами. Всё, что относится к Ф7+,
+по-прежнему возвращает честную заглушку ``{"ok": false, "error":
+"not_implemented"}``: агент не должен делать вид, что умеет то, чего ещё нет.
 """
 
 from __future__ import annotations
@@ -27,7 +29,19 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from . import config, paths, presets, profiles, state, transfer, vpn, wizard
+from . import (
+    checks,
+    config,
+    diagnose,
+    history,
+    paths,
+    presets,
+    profiles,
+    state,
+    transfer,
+    vpn,
+    wizard,
+)
 from .events import EventBus, state_event
 from .jobs import JobManager
 
@@ -57,8 +71,6 @@ STUB_METHODS = frozenset(
     {
         # чтение (Ф1/Ф6/Ф7)
         "health.get",
-        "history.get",
-        "diagnose.get",
         "updates.get",
         # VPN (Ф2a) реализован в vpn.py и сюда не входит.
         # сервисы (Ф1/Ф4)
@@ -143,12 +155,15 @@ class Api:
         bus: EventBus | None = None,
         jobs: JobManager | None = None,
         supervisor: Any = None,
+        prober: checks.Prober | None = None,
     ) -> None:
         self.root = root
         self.bus = bus if bus is not None else EventBus()
         self.jobs = jobs if jobs is not None else JobManager(self.bus)
         #: Нужен только для ручного ``guard.tick``; чтение состояния — из файла.
         self.supervisor = supervisor
+        #: Сетевые проверки ``checks.run``: в тестах подменяется фейком.
+        self.prober = prober
 
     # --- данные -----------------------------------------------------------
     def snapshot(self) -> dict[str, Any]:
@@ -386,6 +401,141 @@ class Api:
         state.save_state(current, self.root)
         return result
 
+    # --- история и диагностика (Ф6) ---------------------------------------
+    def _history_call(self, method: str, params: dict[str, Any]) -> Any:
+        """История читается с диска; ``state.json`` не переписывается.
+
+        Сводка считается по окну ``hours`` (по умолчанию сутки), журнал
+        действий берётся из снапшота — сам агент в него пишет.
+        """
+        hours = params.get("hours", history.DEFAULT_WINDOW_HOURS)
+        current = state.load_state(self.root)
+        kept = history.rows(hours, root=self.root)
+        summary = history.summary(
+            rows=kept,
+            activity=current.get("activity"),
+            hours=hours,
+            root=self.root,
+        )
+        stored = current.get("history_summary")
+        return {
+            "ok": True,
+            "rows": kept,
+            "summary": summary,
+            "history_summary": stored if isinstance(stored, dict) else {},
+        }
+
+    def _diagnose_call(self, method: str, params: dict[str, Any]) -> Any:
+        """Список проблем по фактам снапшота; сеть не трогается.
+
+        Результаты своих проверок можно передать готовыми из ``checks.run``
+        (``params["checks"]``): без них диагноз строится только по health.
+        """
+        snapshot = self.snapshot()
+        settings = config.load_settings(self.root).data
+        check_results = params.get("checks", params.get("check_results"))
+        if check_results is not None and not isinstance(check_results, list):
+            raise RpcError(
+                ERROR_CODES["invalid_params"],
+                "checks должен быть списком результатов",
+            )
+        result = diagnose.diagnose(snapshot, settings, check_results)
+        return {"ok": True, **result}
+
+    # --- свои проверки (Ф6) ------------------------------------------------
+    def _checks_call(self, method: str, params: dict[str, Any]) -> Any:
+        """``checks.*``: список в ``settings.health_checks``, лимит 10."""
+        settings = config.load_settings(self.root).data
+        current = checks.normalize_checks(settings.get("health_checks"))
+
+        if method == "checks.list":
+            return {"ok": True, "checks": current}
+
+        if method == "checks.run":
+            wanted = params.get("ids")
+            items = current
+            if wanted is not None:
+                if not isinstance(wanted, list):
+                    raise RpcError(
+                        ERROR_CODES["invalid_params"], "ids должен быть списком"
+                    )
+                ids = {str(item) for item in wanted if isinstance(item, (str, int))}
+                items = [row for row in current if row["id"] in ids]
+            results = checks.run(items, prober=self.prober)
+            return {
+                "ok": True,
+                "results": results,
+                "level": checks.level(results, items),
+            }
+
+        if method == "checks.add":
+            raw = params.get("check", params)
+            if not isinstance(raw, dict):
+                raise RpcError(ERROR_CODES["invalid_params"], "нужен объект проверки")
+            if "check" in params and isinstance(params.get("check"), dict):
+                raw = params["check"]
+            try:
+                saved = checks.validate_checks(list(current) + [raw])
+            except checks.CheckError as exc:
+                raise RpcError(ERROR_CODES["invalid_params"], str(exc)) from None
+            settings["health_checks"] = saved
+            self._save_checks(settings)
+            added = next(row for row in saved if row["id"] == str(raw.get("id")).strip())
+            return {"ok": True, "check": added, "checks": saved}
+
+        if method in ("checks.update", "checks.delete"):
+            check_id = params.get("id", params.get("check_id"))
+            if not isinstance(check_id, str) or not check_id.strip():
+                raise RpcError(ERROR_CODES["invalid_params"], "нужен строковый id")
+            check_id = check_id.strip()
+            index = next(
+                (i for i, row in enumerate(current) if row["id"] == check_id), None
+            )
+            if index is None:
+                raise RpcError(
+                    ERROR_CODES["invalid_params"], f"неизвестная проверка: {check_id}"
+                )
+            if method == "checks.delete":
+                saved = current[:index] + current[index + 1:]
+            else:
+                patch = params.get("check", params)
+                if not isinstance(patch, dict):
+                    raise RpcError(
+                        ERROR_CODES["invalid_params"], "patch должен быть объектом"
+                    )
+                merged = dict(current[index])
+                merged.update(
+                    {
+                        key: value
+                        for key, value in patch.items()
+                        if key not in ("id", "check")
+                    }
+                )
+                merged["id"] = check_id
+                candidate = list(current)
+                candidate[index] = merged
+                try:
+                    saved = checks.validate_checks(candidate)
+                except checks.CheckError as exc:
+                    raise RpcError(ERROR_CODES["invalid_params"], str(exc)) from None
+            settings["health_checks"] = saved
+            self._save_checks(settings)
+            return {
+                "ok": True,
+                "deleted": method == "checks.delete",
+                "checks": saved,
+            }
+
+        raise RpcError(ERROR_CODES["method_not_found"], f"метод не найден: {method}")
+
+    def _save_checks(self, settings: dict[str, Any]) -> None:
+        try:
+            config.save_settings(settings, self.root)
+        except config.SettingsError as exc:
+            raise RpcError(
+                ERROR_CODES["internal"], f"настройки не записаны: {exc}"
+            ) from None
+
     # --- вызовы -----------------------------------------------------------
     def call(self, method: Any, params: Any = None) -> Any:
         """Выполнить метод. Ошибки — :class:`RpcError`."""
@@ -431,6 +581,12 @@ class Api:
             return self._transfer_call(method, params)
         if method in WIZARD_METHODS:
             return self._wizard_call(method, params)
+        if method == "history.get":
+            return self._history_call(method, params)
+        if method == "diagnose.get":
+            return self._diagnose_call(method, params)
+        if method.startswith("checks."):
+            return self._checks_call(method, params)
         if method in STUB_METHODS:
             return not_implemented()
         raise RpcError(ERROR_CODES["method_not_found"], f"метод не найден: {method}")

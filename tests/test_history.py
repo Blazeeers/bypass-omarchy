@@ -1,0 +1,185 @@
+"""История состояния: лимиты, окно, дедуп, сводка, переживание рестарта."""
+
+from __future__ import annotations
+
+import json
+
+from omavpn_core import history, paths, state as state_mod
+
+NOW = 1_800_000_000.0
+
+
+def _snapshot(
+    *,
+    level: str = "ok",
+    checked: float | None = None,
+    vpn_state: str = "on",
+    node: tuple[int, str] = (1, "de"),
+    items: dict[str, str] | None = None,
+) -> dict:
+    snapshot = state_mod.initial_state()
+    snapshot["health"] = {
+        "checked": NOW if checked is None else checked,
+        "stale": False,
+        "level": level,
+        "verdict": level,
+        "items": [
+            {"id": key, "state": value} for key, value in (items or {"vpn": level}).items()
+        ],
+    }
+    snapshot["vpn"]["state"] = vpn_state
+    snapshot["vpn"]["node_index"], snapshot["vpn"]["node_name"] = node
+    return snapshot
+
+
+def test_append_writes_history_file_not_state(sandbox):
+    snapshot = _snapshot()
+
+    assert history.append(snapshot, now=NOW) is True
+    assert paths.history_path().exists()
+    assert not paths.state_path().exists()  # state.json пишет только агент
+    rows = history.rows(now=NOW)
+    assert len(rows) == 1
+    assert rows[0]["level"] == "ok"
+    assert rows[0]["vpn"] == "on"
+    assert rows[0]["node"] == "1:de"
+    assert rows[0]["items"] == {"vpn": "ok"}
+
+
+def test_append_updates_history_summary_in_state(sandbox):
+    snapshot = _snapshot()
+
+    history.append(snapshot, now=NOW)
+
+    summary = snapshot["history_summary"]
+    assert summary["checks"] == 1
+    assert summary["uptime"] == 100
+    assert summary["failures"] == 0
+    assert summary["window"] == 24.0
+    # В state.json сводка не уехала — файла нет вовсе.
+    assert not paths.state_path().exists()
+
+
+def test_duplicate_signature_is_not_written(sandbox):
+    first = _snapshot()
+
+    assert history.append(first, now=NOW) is True
+    second = _snapshot(checked=NOW + 60)
+    assert history.append(second, now=NOW + 60) is False
+
+    rows = history.rows(now=NOW + 60)
+    assert len(rows) == 1
+    assert rows[0]["at"] == NOW  # метка не переписана
+
+
+def test_changed_state_appends_new_row(sandbox):
+    assert history.append(_snapshot(), now=NOW) is True
+    assert history.append(_snapshot(level="down", vpn_state="off"), now=NOW + 600) is True
+
+    rows = history.rows(now=NOW + 600)
+    assert [row["level"] for row in rows] == ["ok", "down"]
+
+
+def test_rows_filter_window(sandbox):
+    assert history.append(_snapshot(level="down"), now=NOW - 30 * 3600) is True
+    assert history.append(_snapshot(level="ok"), now=NOW - 3600) is True
+
+    assert len(history.rows(48, now=NOW)) == 2
+    recent = history.rows(2, now=NOW)
+    assert len(recent) == 1
+    assert recent[0]["level"] == "ok"
+
+
+def test_append_trims_rows_older_than_max_age(sandbox):
+    assert history.append(_snapshot(level="down"), now=NOW - 49 * 3600) is True
+
+    assert history.append(_snapshot(level="ok"), now=NOW) is True
+
+    rows = history.rows(history.MAX_AGE_HOURS, now=NOW)
+    assert len(rows) == 1
+    assert rows[0]["level"] == "ok"
+
+
+def test_append_keeps_at_most_max_rows(sandbox):
+    for index in range(history.MAX_ROWS + 5):
+        snapshot = _snapshot(node=(index, f"node-{index}"))
+        history.append(snapshot, now=NOW + index)
+
+    rows = history.rows(history.MAX_AGE_HOURS, now=NOW + history.MAX_ROWS + 5)
+    assert len(rows) == history.MAX_ROWS
+    stored = json.loads(paths.history_path().read_text(encoding="utf-8"))
+    assert len(stored) == history.MAX_ROWS
+    assert stored[-1]["node"] == f"{history.MAX_ROWS + 4}:node-{history.MAX_ROWS + 4}"
+
+
+def test_summary_counts_failures_switches_and_heals():
+    rows = [
+        {"at": NOW - 500, "level": "ok", "vpn": "on", "node": "1:de"},
+        {"at": NOW - 400, "level": "down", "vpn": "on", "node": "1:de"},
+        {"at": NOW - 300, "level": "down", "vpn": "on", "node": "1:de"},
+        {"at": NOW - 200, "level": "ok", "vpn": "on", "node": "2:nl"},
+        {"at": NOW - 100, "level": "down", "vpn": "off", "node": "2:nl"},
+    ]
+    activity = [
+        {"ts": NOW - 250, "kind": "heal", "text": "перезапустил sing-box"},
+        {"ts": NOW - 150, "kind": "guard", "text": "tg-ws-proxy упал — перезапустил"},
+        {"ts": NOW - 50, "kind": "update", "text": "проверены обновления"},
+        {"ts": NOW - 25 * 3600, "kind": "heal", "text": "старое лечение вне окна"},
+    ]
+
+    summary = history.summary(rows=rows, activity=activity, hours=24, now=NOW)
+
+    assert summary["checks"] == 5
+    assert summary["uptime"] == 40  # 2 ok из 5 оценённых
+    assert summary["failures"] == 2  # ok→down и ok→down после восстановления
+    assert summary["switches"] == 1  # 1:de → 2:nl при работающем VPN
+    assert summary["heals"] == 2
+    assert summary["window"] == 24.0
+    assert summary["since"] == NOW - 500
+    assert summary["last_at"] == NOW - 100
+
+
+def test_summary_without_rows_is_empty(sandbox):
+    summary = history.summary(now=NOW)
+
+    assert summary["checks"] == 0
+    assert summary["uptime"] is None
+    assert summary["failures"] == 0
+
+
+def test_history_survives_agent_restart(sandbox):
+    # Две ok-записи различаются узлом — подпись разная, дедуп их не схлопнет.
+    rows_src = [
+        (0, "ok", (1, "de")),
+        (1, "ok", (2, "nl")),
+        (2, "down", (2, "nl")),
+    ]
+    for offset, level, node in rows_src:
+        history.append(_snapshot(level=level, node=node), now=NOW + offset)
+
+    # «Рестарт»: читаем заново с диска, без общего кэша в памяти.
+    stored = history.rows(24, now=NOW + 10)
+    assert len(stored) == 3
+    first = history.summary(rows=stored, now=NOW + 10)
+
+    again = history.summary(rows=history.rows(24, now=NOW + 20), now=NOW + 20)
+    assert again["checks"] == first["checks"]
+    assert again["uptime"] == first["uptime"] == 67
+    assert again["failures"] == 1
+
+
+def test_corrupt_history_is_empty_and_recoverable(sandbox):
+    paths.history_path().parent.mkdir(parents=True, exist_ok=True)
+    paths.history_path().write_text("{oops", encoding="utf-8")
+
+    assert history.rows(now=NOW) == []
+    assert history.summary(now=NOW)["checks"] == 0
+
+    assert history.append(_snapshot(), now=NOW) is True
+    assert len(history.rows(now=NOW)) == 1
+
+
+def test_append_ignores_garbage_state(sandbox):
+    assert history.append(None, now=NOW) is False  # type: ignore[arg-type]
+    assert history.append([], now=NOW) is False  # type: ignore[arg-type]
+    assert history.rows(now=NOW) == []
