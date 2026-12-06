@@ -41,12 +41,25 @@ HTTP_TIMEOUT = 40
 HOME = Path(os.path.expanduser("~"))
 SHARE = HOME / ".local/share/omavpn"
 BIN = SHARE / "bin"
+# Root-owned binaries (install.sh кладёт их сюда) — приоритетный путь. Они
+# недоступны на запись пользователю, поэтому setcap на них не даёт захватить
+# CAP_NET_ADMIN подменой файла. Пользовательский BIN остаётся fallback'ом для
+# установки без root.
+SYSTEM_BIN = Path(os.environ.get("OMAVPN_SYSTEM_BIN", "/usr/local/libexec/omavpn"))
 CONF = HOME / ".config/omavpn"
 STATE = HOME / ".local/state/omavpn"
 CACHE = HOME / ".cache/omavpn"
 
-XRAY_BIN = BIN / "xray"
-SB_BIN = BIN / "sing-box"
+
+def _preferred_bin(name: str) -> Path:
+    system = SYSTEM_BIN / name
+    if system.is_file() and os.access(system, os.X_OK):
+        return system
+    return BIN / name
+
+
+XRAY_BIN = _preferred_bin("xray")
+SB_BIN = _preferred_bin("sing-box")
 SETTINGS = CONF / "settings.json"
 SUBFILE = CACHE / "sub.json"
 XRAY_CFG = STATE / "xray.json"

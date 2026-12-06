@@ -22,7 +22,7 @@
 MARK=/run/omavpn-net.last
 U=@USER@
 UID_N=@UID@
-OMAVPN=@HOME_DIR@/.local/bin/omavpn
+OMAVPN=@OMAVPN@
 SBLOG=@HOME_DIR@/.local/state/omavpn/singbox.log
 PROBE="https://www.cloudflare.com/cdn-cgi/trace"
 

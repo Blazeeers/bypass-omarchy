@@ -60,6 +60,13 @@ _LOCK_CACHE = (
 UPDATE_LOCK = os.path.join(_LOCK_CACHE, APP, "update.lock")
 EXIT_BUSY = 75  # EX_TEMPFAIL: «занято, повторите позже» — не ошибка установки
 SHARE_BIN = os.path.join(HOME, ".local", "share", APP, "bin")
+SYSTEM_BIN = "/usr/local/libexec/omavpn"
+BIN_DIR = (
+    SYSTEM_BIN
+    if all(os.path.isfile(os.path.join(SYSTEM_BIN, name))
+           for name in ("xray", "sing-box"))
+    else SHARE_BIN
+)
 LOCAL_BIN = os.path.join(HOME, ".local", "bin")
 PLUGIN_ID = "io.github.blazeeers.omavpn"
 PLUGIN_DIR = os.path.join(HOME, ".config", "omarchy", "plugins", PLUGIN_ID)
@@ -67,7 +74,7 @@ PLUGIN_DIR = os.path.join(HOME, ".config", "omarchy", "plugins", PLUGIN_ID)
 REPO = "Blazeeers/bypass-omarchy"
 BRANCH = "main"
 RAW = f"https://raw.githubusercontent.com/{REPO}/{BRANCH}"
-TARBALL = f"https://codeload.github.com/{REPO}/tar.gz/refs/heads/{BRANCH}"
+
 # Архив тянем по конкретному коммиту, а не по изменяемой ветке: SHA узнаём у
 # GitHub непосредственно перед скачиванием и пишем в результат. Это фиксирует
 # содержимое одной операции (повтор берёт те же байты), но НЕ является
@@ -370,7 +377,7 @@ def _gather_updates() -> dict:
         latest — только информация: обновляемся до проверенной (pinned), иначе
         можно поймать релиз без проверки sha256 и с другим поведением TUN.
         """
-        installed_ver = _bin_version(os.path.join(SHARE_BIN, binary), prefix)
+        installed_ver = _bin_version(os.path.join(BIN_DIR, binary), prefix)
         pinned = _pinned_from_install(install_text, var)
         entry = {
             "installed": installed_ver,
@@ -641,12 +648,14 @@ class RepoBundle:
         except OSError as exc:
             return f"не удалось создать временный каталог: {exc}"
         archive = os.path.join(self.dir, "repo.tar.gz")
-        # Сначала фиксируем коммит, потом качаем именно его: ветка может
-        # сдвинуться между проверкой и установкой. SHA не удалось получить —
-        # качаем ветку и оставляем commit пустым (без вида, что что-то
-        # закреплено).
+        # Сначала фиксируем коммит, потом качаем именно его. Если SHA
+        # получить не удалось — обновление отменяем: скачивание изменяемой
+        # ветки main без закрепления недопустимо (аудит rc.2).
         sha = _gh_commit()
-        url = f"{TARBALL_BY_SHA}{sha}" if sha else TARBALL
+        if not sha:
+            self.cleanup()
+            return "не удалось закрепить коммит (GitHub API); обновление отменено"
+        url = f"{TARBALL_BY_SHA}{sha}"
         self.commit = sha
         code, _ = run(["curl", "-fsSL", "--max-time", str(TARBALL_TIMEOUT),
                        "-o", archive, url], timeout=TARBALL_TIMEOUT + 30)
@@ -1079,7 +1088,7 @@ def update_widget(bundle: RepoBundle) -> dict:
     _prune_widget_backups()
     _invalidate_cache()
     commit = str(getattr(bundle, "commit", "") or "")
-    ref = f" (коммит {commit[:7]})" if commit else " (коммит не зафиксирован: ветка)"
+    ref = f" (коммит {commit[:7]})" if commit else ""
     return {"ok": True, "updated": True, "version": new_version,
             "restart_required": True, "runtime": runtime,
             "commit": commit,

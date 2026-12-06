@@ -14,6 +14,43 @@
   при `discord_via=vpn` весь набор `DISCORD_DOMAINS` идёт в proxy-правило
   (`route list` показывает источник `setting`), и `direct_domains.txt`/умолчания
   его не перебивают. Оверрайд `route set <домен> direct` по-прежнему сильнее.
+- **YouTube/Discord рвались при активном системном zapret:** nfqws/nft
+  обрабатывал внутренний TLS TUN. `omavpn on` теперь отказывается стартовать
+  при активном `zapret.service`, а `zapret.start/restart` при живом `omavpn0`
+  возвращает `disabled_by_vpn`.
+- **Xray мог зациклиться на своём сервере:** доменные адреса нод теперь
+  резолвятся в IP и попадают в `route_exclude_address`; после старта TUN
+  проверяется, что маршрут к серверу не идёт в `omavpn0`.
+- **Установщик возвращал ложный `1`:** ожидание RPC-готовности (`omavpnctl
+  status`) до 30 с вместо одной проверки после `is-active`.
+- **Перезапуск агента убивал VPN:** `KillMode=process` в `omavpn-agent.service`.
+- **`degraded` залипал:** пересобирается из текущего сбора, а не копится.
+- **Панель краснила zapret/tg-ws:** zapret → `idle` в VPN-режиме; tg-ws →
+  «работает через VPN» при `telegram.path=proxy`; занятый health-lock отдаёт
+  кэш, а не `bad`.
+- **tg-ws drop-in вёл на несуществующий бинарник:** drop-in пишется только
+  если `~/.local/bin/tg-ws-proxy` существует.
+- **Старый снимок при обрыве сокета:** `Backend.qml` очищает snapshot.
+
+### Безопасность
+- **Root-owned бинарники и CLI:** `install.sh` кладёт `omavpn`, `xray`,
+  `sing-box` в `/usr/local/libexec/omavpn` (root:root); `setcap` ставится на
+  root-owned `sing-box`, а с пользовательского снимается. Подмена
+  пользовательского файла больше не даёт CAP_NET_ADMIN.
+- **Root-хуки не запускают пользовательский код:** dispatcher/sleep используют
+  root-owned `/usr/local/libexec/omavpn/omavpn`; правила аргументов сохранены.
+- **Обновления без проверки запрещены:** `update_component` требует `sha256`;
+  загрузка архива без закреплённого коммита отменяется, fallback на
+  изменяемую ветку `main` убран.
+- **Polkit:** установщик ставит `49-omavpn.rules` (только `lhd` + `omavpn0` +
+  `resolve1.*`), убирая 4 запроса аутентификации при перезапуске VPN.
+- **Sudo:** обновление zapret сначала пробует `sudo -n`, затем `pkexec`.
+
+### Изменено
+- Таймеры guard/updates/autoupdate/refilter получили `OnActiveSec`, чтобы не
+  стрелять сразу после установки.
+- `omavpn-guard` и `omavpn-updater` предпочитают root-owned бинарники.
+- Добавлен живой smoke-тест `tests/integration/smoke_live.sh`.
 
 ## [4.0.0-rc.2] — 2026-12-06
 

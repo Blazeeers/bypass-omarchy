@@ -1081,6 +1081,13 @@ def _update_component_locked(
             sha256 = str(source.get("sha256") or "")
     if not url:
         return _failure(name, "нет адреса загрузки: сначала выполните проверку обновлений")
+    if not sha256:
+        return _failure(
+            name,
+            "нет sha256 для артефакта — обновление без проверки запрещено; "
+            "обновитесь вручную через install.sh",
+            manual=True,
+        )
 
     suffix = Path(urlsplit(url).path).suffix or ".bin"
     artifact = _work_dir(root) / f"{name}{suffix}"

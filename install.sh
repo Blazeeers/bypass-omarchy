@@ -459,8 +459,11 @@ fi
 say "Ставлю системные хуки и polkit-правило (root): NetworkManager, сон, DNS…"
 HOOK_NM=/etc/NetworkManager/dispatcher.d/95-omavpn-net
 HOOK_SLEEP=/usr/lib/systemd/system-sleep/omavpn-net
+SYS_BIN=/usr/local/libexec/omavpn
+OMAVPN_RUN="$SYS_BIN/omavpn"
 HOOK_RENDERED="$(mktemp)"
-sed -e "s|@HOME_DIR@|$HOME_DIR|g" -e "s|@USER@|$(id -un)|g" -e "s|@UID@|$(id -u)|g" \
+sed -e "s|@HOME_DIR@|$HOME_DIR|g" -e "s|@USER@|$(id -un)|g" \
+  -e "s|@UID@|$(id -u)|g" -e "s|@OMAVPN@|$OMAVPN_RUN|g" \
   "$HERE/system/95-omavpn-net" >"$HOOK_RENDERED"
 # Те же четыре запроса аутентификации, что при каждом перезапуске VPN:
 # systemd-resolved вызывает resolve1.* на omavpn0. Правило снимает их,
@@ -469,7 +472,13 @@ POLKIT_DEST=/etc/polkit-1/rules.d/49-omavpn.rules
 POLKIT_RENDERED="$(mktemp)"
 sed -e "s|{{USER}}|$(id -un)|g" "$HERE/system/49-omavpn.rules" >"$POLKIT_RENDERED"
 HOOK_OK=0
-HOOK_CMD=(sh -c "install -o root -g root -m 0755 '$HOOK_RENDERED' '$HOOK_NM' \
+HOOK_CMD=(sh -c "install -d -o root -g root -m 0755 '$SYS_BIN' \
+  && install -o root -g root -m 0755 '$LOCAL_BIN/omavpn' '$SYS_BIN/omavpn' \
+  && install -o root -g root -m 0755 '$BIN_DIR/xray' '$SYS_BIN/xray' \
+  && install -o root -g root -m 0755 '$BIN_DIR/sing-box' '$SYS_BIN/sing-box' \
+  && setcap cap_net_admin,cap_net_raw+ep '$SYS_BIN/sing-box' \
+  && (setcap -r '$BIN_DIR/sing-box' 2>/dev/null || true) \
+  && install -o root -g root -m 0755 '$HOOK_RENDERED' '$HOOK_NM' \
   && install -o root -g root -m 0755 '$HERE/system/omavpn-net-sleep' '$HOOK_SLEEP' \
   && install -D -o root -g root -m 0644 '$POLKIT_RENDERED' '$POLKIT_DEST' \
   && (systemctl try-restart polkit >/dev/null 2>&1 || true)")

@@ -158,3 +158,52 @@ def test_tgws_proxy_is_working_when_telegram_goes_via_vpn(
     result = status_script.tgwsproxy_status()
     assert result["working"] is True
     assert "VPN" in result["reason"]
+
+
+def test_preferred_bin_uses_root_owned_copy(tmp_path, cli, monkeypatch):
+    system = tmp_path / "system"
+    user = tmp_path / "user"
+    system.mkdir()
+    user.mkdir()
+    for directory in (system, user):
+        for name in ("xray", "sing-box"):
+            path = directory / name
+            path.write_text("#!/bin/sh\n", encoding="utf-8")
+            path.chmod(0o755)
+    monkeypatch.setattr(cli, "SYSTEM_BIN", system)
+    monkeypatch.setattr(cli, "BIN", user)
+    assert cli._preferred_bin("xray") == system / "xray"
+    assert cli._preferred_bin("sing-box") == system / "sing-box"
+
+    (system / "xray").unlink()
+    assert cli._preferred_bin("xray") == user / "xray"
+
+
+def test_update_component_refuses_missing_sha(tmp_path):
+    from omavpn_core import updater
+
+    called = []
+    result = updater.update_component(
+        "zapret",
+        root=tmp_path,
+        url="https://example.invalid/zapret.zip",
+        sha256="",
+        downloader=lambda *a, **k: called.append("download"),
+        installer=lambda *a, **k: called.append("install"),
+    )
+    assert result["ok"] is False
+    assert "sha256" in result["errors"]["zapret"]
+    assert called == []
+
+
+def test_agent_unit_keeps_vpn_on_restart():
+    unit = (REPO / "system" / "omavpn-agent.service").read_text(encoding="utf-8")
+    assert "KillMode=process" in unit
+
+
+def test_installer_ships_root_owned_binaries_and_uses_them_in_hook():
+    install = (REPO / "install.sh").read_text(encoding="utf-8")
+    assert "/usr/local/libexec/omavpn" in install
+    assert "setcap cap_net_admin,cap_net_raw+ep '$SYS_BIN/sing-box'" in install
+    hook = (REPO / "system" / "95-omavpn-net").read_text(encoding="utf-8")
+    assert "OMAVPN=@OMAVPN@" in hook
