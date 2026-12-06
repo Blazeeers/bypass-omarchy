@@ -30,6 +30,9 @@ Item {
     && typeof root.snapshot.vpn === "object") ? root.snapshot.vpn : ({})
   readonly property var healthState: (root.snapshot && root.snapshot.health
     && typeof root.snapshot.health === "object") ? root.snapshot.health : ({})
+  //: Быстрый (5 с) локальный probe. Только отображение: ни RPC, ни действий.
+  readonly property var livenessState: (root.snapshot && root.snapshot.liveness
+    && typeof root.snapshot.liveness === "object") ? root.snapshot.liveness : ({})
 
   readonly property var updates: (root.snapshot && root.snapshot.updates
     && typeof root.snapshot.updates === "object") ? root.snapshot.updates : ({})
@@ -68,25 +71,47 @@ Item {
     return "проверено " + Math.floor(minutes / 60) + " ч назад"
   }
 
+  readonly property string livenessText: {
+    if (!root.hasAgent) return ""
+    var live = root.livenessState
+    var vpn = String(live.vpn || "")
+    if (vpn === "dead" && live.vpn_confident === true) {
+      var recovery = (live.recovery && typeof live.recovery === "object")
+        ? live.recovery : ({})
+      var state = String(recovery.state || "")
+      var note = String(recovery.note || "")
+      if (state === "observe") return "локально: VPN не отвечает (только наблюдение)"
+      if (state === "no_session") return "локально: VPN не отвечает (нет сессии — только наблюдение)"
+      if ((state === "read-only" || state === "needs_privileges"
+           || state === "blocked") && note !== "")
+        return "локально: VPN не отвечает · " + note
+      return "локально: VPN не отвечает"
+    }
+    if (String(live.zapret || "") === "failed") return "zapret: сбой (не выключение)"
+    return ""
+  }
+
   readonly property string subtitle: {
     if (!root.hasAgent) return "нет связи с агентом"
-    return root.vpnText + " · " + root.healthText
+    var base = root.vpnText + " · " + root.healthText
+    return root.livenessText !== "" ? base + " · " + root.livenessText : base
   }
 
   function runAutoUpdate() {
     if (root.updating) return
     root.updating = true
     root.updateNote = ""
-    Backend.invoke("updates.auto", {}, function(result, error) {
+    // ↻ — это проверка, а не установка: кнопка без подписи и без диалога не
+    // имеет права менять код и перезапускать оболочку. Установка — явная
+    // кнопка «Обновить всё» в разделе «Обновления».
+    Backend.invoke("updates.check", { force: true }, function(result, error) {
       root.updating = false
       if (error) {
-        root.updateNote = "не удалось запустить обновление"
-      } else if (result && result.ok === true) {
-        root.updateNote = "обновление запущено"
+        root.updateNote = "не удалось проверить обновления"
       } else if (result && result.error) {
-        root.updateNote = String(result.error)
+        root.updateNote = "нет ответа GitHub"
       } else {
-        root.updateNote = "обновление не запущено"
+        root.updateNote = "проверка обновлений выполнена"
       }
       noteTimer.restart()
     })

@@ -14,7 +14,8 @@ PURGE="${1:-}"
 systemctl --user disable --now \
   omavpn-guard.timer omavpn-autostart.service \
   omavpn-route-audit.timer omavpn-route-recheck.timer \
-  omavpn-updates.timer omavpn-refilter.timer >/dev/null 2>&1 || true
+  omavpn-updates.timer omavpn-refilter.timer \
+  omavpn-autoupdate.timer omavpn-agent.service >/dev/null 2>&1 || true
 # Именно stop: уже запущенный прогон guard (Type=oneshot) может идти до
 # 20 минут перебора и всё это время вправе поднять VPN.
 systemctl --user stop omavpn-guard.service >/dev/null 2>&1 || true
@@ -22,10 +23,38 @@ for _ in $(seq 1 30); do
   systemctl --user is-active --quiet omavpn-guard.service 2>/dev/null || break
   sleep 1
 done
+# Автообновление — отдельный oneshot: таймера мало, уже идущий прогон после
+# удаления бинаря оставил бы половину обновления. Агент держит сокет и пишет
+# state.json, поэтому его тоже останавливаем ДО удаления файлов, а не после.
+systemctl --user stop omavpn-autoupdate.service omavpn-agent.service \
+  >/dev/null 2>&1 || true
+for _ in $(seq 1 15); do
+  systemctl --user is-active --quiet omavpn-agent.service 2>/dev/null || break
+  sleep 1
+done
 
 "$HOME_DIR/.local/bin/omavpn" off >/dev/null 2>&1 || true
 pkill -f "$HOME_DIR/.local/share/omavpn/bin/sing-box" 2>/dev/null || true
 pkill -f "$HOME_DIR/.local/share/omavpn/bin/xray" 2>/dev/null || true
+
+# Если агент или автообновление не остановились, удалять их файлы нельзя:
+# работающий процесс останется без библиотеки и юнита, а «удалено» будет
+# ложью. В таком случае выходим с ошибкой, не трогая остальное, — человек
+# повторит удаление после ручной остановки. VPN к этому моменту уже погашен.
+STOP_FAIL=""
+if systemctl --user is-active --quiet omavpn-agent.service 2>/dev/null; then
+  STOP_FAIL="omavpn-agent.service всё ещё активен"
+fi
+if systemctl --user is-active --quiet omavpn-autoupdate.service 2>/dev/null; then
+  STOP_FAIL="${STOP_FAIL:+$STOP_FAIL; }omavpn-autoupdate.service всё ещё выполняется"
+fi
+if [ -n "$STOP_FAIL" ]; then
+  printf '\033[1;31m[!]\033[0m Не удалось остановить: %s\n' "$STOP_FAIL" >&2
+  printf 'Файлы не удалены. Останови вручную и повтори:\n' >&2
+  printf '  systemctl --user stop omavpn-agent.service omavpn-autoupdate.service\n' >&2
+  printf '  %s\n' "$0" >&2
+  exit 1
+fi
 
 # --- 2. Файлы юнитов -------------------------------------------------------
 # Надзиратель за обходами: таймеры уже погашены выше, иначе после удаления CLI
@@ -35,6 +64,17 @@ rm -f "$HOME_DIR/.config/systemd/user/omavpn-guard.service" \
       "$HOME_DIR/.config/systemd/user/omavpn-autostart.service"
 systemctl --user daemon-reload >/dev/null 2>&1 || true
 rm -f "$HOME_DIR/.local/bin/omavpn-guard"
+
+# v4: агент, его клиент и библиотека, плюс автообновление. Это программа, а не
+# данные, поэтому убираем в любом режиме. Раньше здесь оставались живой
+# omavpn-agent.service и omavpn-autoupdate.timer: оба ссылались на уже
+# удалённые файлы и копили ошибки после «полного удаления».
+rm -f "$HOME_DIR/.config/systemd/user/omavpn-agent.service" \
+      "$HOME_DIR/.config/systemd/user/omavpn-autoupdate.service" \
+      "$HOME_DIR/.config/systemd/user/omavpn-autoupdate.timer"
+systemctl --user daemon-reload >/dev/null 2>&1 || true
+rm -f "$HOME_DIR/.local/bin/omavpn-agent" "$HOME_DIR/.local/bin/omavpnctl"
+rm -rf "$HOME_DIR/.local/lib/omavpn_core"
 
 # Проверка обновлений и CLI виджета: без этого «полное удаление» оставляло
 # включённый omavpn-updates.timer (он дёргает уже удалённый bypass-status и
@@ -114,11 +154,29 @@ if [ "$PURGE" = "--purge" ]; then
          "$HOME_DIR/.local/state/omavpn" \
          "$HOME_DIR/.local/state/omavpn-guard" \
          "$HOME_DIR/.cache/omavpn"
-  # Копии юнитов, которые install.sh оставляет рядом с перезаписанными файлами.
-  rm -f "$HOME_DIR"/.config/systemd/user/omavpn*.bak 2>/dev/null || true
-  echo "Удалено полностью (бинари, конфиги, состояние)."
+  # Копии юнитов, которые install.sh оставляет рядом с перезаписанными файлами
+  # (write_unit пишет .bak, транзакция runtime — .bak-<ts>). Перечисляем ровно
+  # свои юниты, а не glob по всему каталогу: чужое имя, случайно начинающееся с
+  # omavpn, не должно попасть под удаление.
+  for unit in omavpn-agent.service \
+              omavpn-guard.service omavpn-guard.timer \
+              omavpn-autostart.service \
+              omavpn-updates.service omavpn-updates.timer \
+              omavpn-autoupdate.service omavpn-autoupdate.timer \
+              omavpn-refilter.service omavpn-refilter.timer \
+              omavpn-route-audit.service omavpn-route-audit.timer \
+              omavpn-route-recheck.service omavpn-route-recheck.timer; do
+    rm -f "$HOME_DIR/.config/systemd/user/$unit.bak" \
+          "$HOME_DIR/.config/systemd/user/$unit.bak-"* 2>/dev/null || true
+  done
+  # Бэкапы runtime, которые транзакция install.sh кладёт рядом с целями.
+  rm -f "$HOME_DIR/.local/bin/omavpn-agent.bak-"* \
+        "$HOME_DIR/.local/bin/omavpnctl.bak-"* 2>/dev/null || true
+  rm -rf "$HOME_DIR/.local/lib/omavpn_core.bak-"* 2>/dev/null || true
+  systemctl --user daemon-reload >/dev/null 2>&1 || true
+  echo "Удалено полностью (бинари, агент, конфиги, состояние)."
 else
-  echo "Удалены CLI, надзиратель и виджет. Данные сохранены в:"
+  echo "Удалены CLI, агент, надзиратель, автообновление и виджет. Данные сохранены в:"
   echo "  ~/.local/share/omavpn  ~/.config/omavpn  ~/.local/state/omavpn"
   echo "  ~/.local/state/omavpn-guard  ~/.cache/omavpn"
   # Копии юнитов install.sh пишет рядом (omavpn-*.service.bak) при изменении

@@ -107,6 +107,8 @@ def initial_state() -> dict[str, Any]:
         "zapret": {
             "installed": False,
             "active": False,
+            "failed": False,
+            "service": "",
             "autotune": "idle",
             "strategy": "",
             "net_key": "",
@@ -183,6 +185,26 @@ def initial_state() -> dict[str, Any]:
             "decision": None,
             "dry_run": True,
         },
+        "liveness": {
+            "version": 1,
+            "checked": 0,
+            "vpn": "unknown",
+            "vpn_reason": "",
+            "vpn_confident": False,
+            "vpn_mode": "tun",
+            "vpn_tun": False,
+            "zapret": "unknown",
+            "zapret_reason": "",
+            "zapret_intent": "unknown",
+            "recovery": {
+                "enabled": False,
+                "state": "disabled",
+                "note": "быстрое восстановление не включено",
+                "last_at": 0,
+                "next_at": 0,
+                "last_ok": None,
+            },
+        },
     }
 
 
@@ -226,6 +248,15 @@ def load_state(
     if not isinstance(loaded.data, dict) or loaded.data.get("schema") != STATE_SCHEMA:
         return initial_state()
     state = _fill_missing(loaded.data, initial_state())
+    # Старые снапшоты (до NEXT) держали recovery.reason/dead_streak. Новый
+    # контракт — note без счётчика; лишние ключи убираем, чтобы форма не
+    # расходилась с initial_state и панелью.
+    live = state.get("liveness")
+    if isinstance(live, dict):
+        recovery = live.get("recovery")
+        if isinstance(recovery, dict):
+            recovery.pop("reason", None)
+            recovery.pop("dead_streak", None)
     state["schema"] = STATE_SCHEMA
     state["rev"] = _coerce_rev(state)
     if not isinstance(state.get("updated"), (int, float)):
@@ -432,6 +463,13 @@ def derive(
     snapshot["vpn_selecting"] = selecting
 
     vpn_on = str(vpn.get("state", "")) == "on"
+    # Быстрый локальный probe (5 с) главнее кэша тяжёлого сбора (30 с) только
+    # в одну сторону: уверенно мёртвые процессы не должны до получаса
+    # выглядеть зелёными. Живыми по одному probe не объявляем — это сделает
+    # обычный сбор.
+    live = snapshot.get("liveness") if isinstance(snapshot.get("liveness"), dict) else {}
+    if live.get("vpn") == "dead" and live.get("vpn_confident"):
+        vpn_on = False
     snapshot["vpnOn"] = vpn_on
 
     desired = str(intent.get("desired", "on"))

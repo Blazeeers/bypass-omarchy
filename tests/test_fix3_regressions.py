@@ -144,18 +144,34 @@ def test_second_update_is_busy_exit_75_without_touching_network(updater, monkeyp
 
 
 def test_second_auto_is_busy_exit_75(updater, monkeypatch, capsys):
-    """`--auto-json` при занятом замке тоже 75 и без второго захвата."""
+    """Явный `--auto-json --apply` при занятом замке: 75 и без второго захвата."""
     handle = _hold_update_lock(updater)
     monkeypatch.setattr(updater, "RepoBundle", lambda: (_ for _ in ()).throw(
         AssertionError("при busy сеть/бандл трогать нельзя")))
     try:
-        code = updater.main(["--auto-json"])
+        code = updater.main(["--auto-json", "--apply"])
     finally:
         handle.close()
     payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
     assert code == 75, payload
     assert payload["busy"] is True
     assert payload["components"] == {} and payload["widget"] == {}
+
+
+def test_auto_check_never_applies(updater, monkeypatch, capsys):
+    """Таймерный `--auto-json` без --apply — только проверка, без сети и установки."""
+    monkeypatch.setattr(
+        updater, "network_updates", lambda force=False: (123.0, {}, False)
+    )
+    monkeypatch.setattr(updater, "RepoBundle", lambda: (_ for _ in ()).throw(
+        AssertionError("проверка не должна скачивать архив")))
+    code = updater.main(["--auto-json"])
+    payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert code == 0, payload
+    assert payload["applied"] is False
+    assert payload["available"] == []
+    assert payload["updates"] == {}
+    assert any("только вручную" in m for m in payload["messages"])
 
 
 def test_oversized_rpc_line_is_rejected_and_connection_closed(updater, tmp_path, monkeypatch):

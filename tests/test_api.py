@@ -730,40 +730,18 @@ def test_wizard_quick_setup_runs_and_tolerates_zapret_failure(tmp_path, monkeypa
     assert res["wizard"]["needed"] is False         # мастер закрыт
 
 
-def test_updates_auto_starts_unit(tmp_path, monkeypatch):
-    """Штатный путь: systemctl --no-block принял запуск, CLI не зовётся."""
-    from omavpn_core import api as api_mod
-
-    calls = []
-
-    def fake_run(argv, **kwargs):
-        calls.append((argv, kwargs))
-        return types.SimpleNamespace(returncode=0)
-
-    monkeypatch.setattr(api_mod.subprocess, "run", fake_run)
-    monkeypatch.setattr(
-        api_mod.subprocess, "Popen", lambda *a, **kw: pytest.fail("Popen не нужен")
-    )
-
-    res = Api(root=tmp_path).call("updates.auto")
-
-    assert res == {"ok": True, "started": True, "unit": "omavpn-autoupdate.service"}
-    assert calls and calls[0][0][:4] == ["systemctl", "--user", "start", "--no-block"]
-
-
-def test_updates_auto_falls_back_to_cli(tmp_path, monkeypatch):
-    """Юнит не стартовал — CLI запускается отдельным процессом и не ждётся."""
+def test_updates_auto_applies_via_cli(tmp_path, monkeypatch):
+    """Явный RPC updates.auto: CLI запускается с --apply, юнит-проверка не стартует."""
     from omavpn_core import api as api_mod
 
     binary = tmp_path / ".local" / "bin" / "omavpn-updater"
     binary.parent.mkdir(parents=True)
     binary.write_text("#!/bin/sh\n", encoding="utf-8")
 
-    monkeypatch.setattr(
-        api_mod.subprocess,
-        "run",
-        lambda *a, **kw: types.SimpleNamespace(returncode=1),
-    )
+    def no_systemctl(*args, **kwargs):
+        pytest.fail("юнит таймера только проверяет — systemctl не нужен")
+
+    monkeypatch.setattr(api_mod.subprocess, "run", no_systemctl)
     launched = []
 
     def fake_popen(argv, **kwargs):
@@ -777,9 +755,24 @@ def test_updates_auto_falls_back_to_cli(tmp_path, monkeypatch):
     assert res["ok"] is True and res["started"] is True
     assert res["unit"] is None
     argv, kwargs = launched[0]
-    assert argv == [str(binary), "--auto-json"]
+    assert argv == [str(binary), "--auto-json", "--apply"]
     assert kwargs["start_new_session"] is True
     assert "/usr/bin" in kwargs["env"]["PATH"]
+
+
+def test_updates_auto_without_cli_is_error(tmp_path, monkeypatch):
+    """CLI нет — честная ошибка, а не «обновление запущено»."""
+    from omavpn_core import api as api_mod
+
+    monkeypatch.setattr(api_mod.shutil, "which", lambda *_: None)
+    monkeypatch.setattr(
+        api_mod.subprocess, "Popen", lambda *a, **kw: pytest.fail("нечего запускать")
+    )
+
+    res = Api(root=tmp_path).call("updates.auto")
+
+    assert res["ok"] is False
+    assert "не найден" in res["error"]
 
 
 

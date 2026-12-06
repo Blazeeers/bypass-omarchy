@@ -12,22 +12,29 @@
 #
 # Скрипт обязан вернуть управление мгновенно: вся работа уходит в фон, ни одного
 # блокирующего запроса до выхода.
+#
+# Хук работает от root, поэтому НЕ пишет ни в домашний каталог, ни в другие
+# файлы, которые может подменить пользователь: только journal через logger.
+# Путь вида ~/.local/state/... пользователь волен заменить симлинком, и тогда
+# root дописывал бы данные в чужой файл; проверки «не симлинк» для этого мало —
+# проще не писать туда вовсе. Логи: journalctl -t omavpn-net.
 
-LOG=@HOME_DIR@/.local/state/omavpn/net-hook.log
-SBLOG=@HOME_DIR@/.local/state/omavpn/singbox.log
 MARK=/run/omavpn-net.last
 U=@USER@
 UID_N=@UID@
 OMAVPN=@HOME_DIR@/.local/bin/omavpn
+SBLOG=@HOME_DIR@/.local/state/omavpn/singbox.log
 PROBE="https://www.cloudflare.com/cdn-cgi/trace"
 
+# Только journal: у root нет причин писать в файл, который контролирует
+# пользователь. Сообщение уходит в системный журнал с меткой omavpn-net.
 log() {
-    logger -t omavpn-net -- "$*" 2>/dev/null
-    printf '%s %s\n' "$(date '+%F %T')" "$*" >>"$LOG" 2>/dev/null
+    logger -t omavpn-net -- "$*" 2>/dev/null || true
 }
 
 # omavpn — питон под пользователем; из root нужны его переменные сессии, иначе
-# не достучится до systemd --user и D-Bus.
+# не достучится до systemd --user и D-Bus. Запуск идёт от имени владельца, то
+# есть с теми же правами, что у него самого: привилегий здесь не прибавляется.
 run_as_user() {
     sudo -u "$U" XDG_RUNTIME_DIR="/run/user/$UID_N" \
         DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$UID_N/bus" "$@"
@@ -59,11 +66,14 @@ if [ "${1:-}" = "--worker" ]; then
     fi
 
     # Свежий признак «sing-box не нашёл default interface» = туннель собран
-    # мимо сети. Старые записи (лог не менялся 2 минуты) не считаем.
+    # мимо сети. Старые записи (лог не менялся 2 минуты) не считаем. Файл
+    # пользовательский, поэтому и читаем его от имени пользователя: root к
+    # чужим файлам в HOME не прикасается.
     route_lost=0
     if [ -f "$SBLOG" ]; then
         mt=$(stat -c %Y "$SBLOG" 2>/dev/null || echo 0)
-        if [ $(( now - mt )) -le 120 ] && tail -n 40 "$SBLOG" 2>/dev/null \
+        if [ $(( now - mt )) -le 120 ] \
+            && run_as_user tail -n 40 "$SBLOG" 2>/dev/null \
             | grep -q 'missing default interface'; then
             route_lost=1
         fi
@@ -83,6 +93,7 @@ if [ "${1:-}" = "--worker" ]; then
         exit 0
     fi
 
+    # /run принадлежит root — запись безопасна.
     printf '%s\n' "$now" >"$MARK" 2>/dev/null
     log "восстановление: socks=$socks tun=$tun route_lost=$route_lost"
     out=$(run_as_user "$OMAVPN" restart 2>&1)
@@ -106,5 +117,7 @@ else
 fi
 [ "$first" = "lo" ] && exit 0
 
-setsid "$0" --worker "$first" "$second" >>"$LOG" 2>&1 </dev/null &
+# Вывод фонового работника в файл не пишем: у него есть logger. Раньше здесь
+# был root-редирект в ~/.local/state/omavpn/net-hook.log.
+setsid "$0" --worker "$first" "$second" >>/dev/null 2>&1 </dev/null &
 exit 0

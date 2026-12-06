@@ -49,6 +49,10 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "desired_mode": "on",
     "autoconnect": False,
     "autoheal": True,
+    # Быстрое локальное восстановление VPN по 5-секундной проверке процессов.
+    # Строго opt-in: по умолчанию агент только показывает статус, но не
+    # перезапускает туннель. Panic снимает флаг.
+    "local_recovery": False,
     "quiet": True,
     "theme": "auto",
     # Обычный трафик идёт напрямую: YouTube по умолчанию лечится обходом DPI,
@@ -169,6 +173,7 @@ def normalize_settings(raw: Any) -> dict[str, Any]:
     for key in (
         "autoconnect",
         "autoheal",
+        "local_recovery",
         "quiet",
         "youtube_via_vpn",
         "strict_route",
@@ -240,6 +245,7 @@ def validate_settings(settings: dict[str, Any]) -> dict[str, Any]:
     for key in (
         "autoconnect",
         "autoheal",
+        "local_recovery",
         "quiet",
         "youtube_via_vpn",
         "strict_route",

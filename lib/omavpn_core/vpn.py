@@ -421,9 +421,27 @@ def on(
     *,
     path: str | os.PathLike[str] | None = None,
     timeout: float = ACTION_TIMEOUT,
+    expect_session: str | None = None,
+    expect_profile: int | None = None,
+    expect_node: int | None = None,
+    expect_mode: str | None = None,
 ) -> dict[str, Any]:
-    """Поднять VPN: ``omavpn --json on``."""
-    return _action(["--json", "on"], path=path, timeout=timeout)
+    """Поднять VPN: ``omavpn --json on``.
+
+    ``expect_*`` — условный старт для локального восстановления. Проверку
+    делает сам CLI под ``ctrl.lock``: если сессия уже off/заменена или
+    профиль/нода/режим изменились, старт отменяется без выбора другого #0.
+    """
+    args = ["--json", "on"]
+    if expect_session is not None:
+        args.extend(["--expect-session", str(expect_session)])
+    if expect_profile is not None:
+        args.extend(["--expect-profile", str(int(expect_profile))])
+    if expect_node is not None:
+        args.extend(["--expect-node", str(int(expect_node))])
+    if expect_mode is not None:
+        args.extend(["--expect-mode", str(expect_mode)])
+    return _action(args, path=path, timeout=timeout)
 
 
 def off(

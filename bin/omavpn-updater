@@ -7,6 +7,8 @@ bypass-status только читает (его кэш updates.json) и вызы
 Вывод всегда JSON в stdout, ошибки — тоже JSON с ok:false.
 
     omavpn-updater --state-json [--force]        # состояние + проверка обновлений (кэш 24 ч)
+    omavpn-updater --auto-json                   # ТОЛЬКО проверка (для таймера): без установки
+    omavpn-updater --auto-json --apply           # явная установка компонентов и виджета
     omavpn-updater --update-json --only widget|components|core|all
     omavpn-updater --note "kind|текст"           # записать действие в журнал
 
@@ -66,6 +68,12 @@ REPO = "Blazeeers/bypass-omarchy"
 BRANCH = "main"
 RAW = f"https://raw.githubusercontent.com/{REPO}/{BRANCH}"
 TARBALL = f"https://codeload.github.com/{REPO}/tar.gz/refs/heads/{BRANCH}"
+# Архив тянем по конкретному коммиту, а не по изменяемой ветке: SHA узнаём у
+# GitHub непосредственно перед скачиванием и пишем в результат. Это фиксирует
+# содержимое одной операции (повтор берёт те же байты), но НЕ является
+# подписью: SHA приходит из того же канала, что и код, и доверия не добавляет.
+COMMIT_API = f"https://api.github.com/repos/{REPO}/commits/{BRANCH}"
+TARBALL_BY_SHA = f"https://codeload.github.com/{REPO}/tar.gz/"
 
 CHECK_TTL = 24 * 3600      # как часто ходим в сеть за проверкой обновлений
 PARTIAL_TTL = 600          # сбойная проверка (нет сети) — кэш на 10 минут
@@ -237,6 +245,17 @@ def _gh_latest(repo: str) -> str:
     if not isinstance(data, dict):
         return ""
     return str(data.get("tag_name") or "").lstrip("v")
+
+
+def _gh_commit() -> str:
+    """SHA вершины ветки BRANCH (40 hex), иначе ''.
+
+    Неизменяемый идентификатор для скачивания: если GitHub не ответил, архив
+    берётся по ветке, и это честно помечается (commit пустой).
+    """
+    data = _read_json_text(_http_text(COMMIT_API, api=True))
+    sha = str(data.get("sha") or "") if isinstance(data, dict) else ""
+    return sha if re.fullmatch(r"[0-9a-f]{40}", sha) else ""
 
 
 def _read_json_text(text: str):
@@ -609,6 +628,8 @@ class RepoBundle:
         self.dir = ""
         self.root = ""
         self.keep = False
+        #: SHA коммита, по которому скачан архив ('' — качали ветку).
+        self.commit = ""
 
     def ensure(self) -> str:
         """Пустая строка — успех, иначе текст ошибки."""
@@ -620,8 +641,15 @@ class RepoBundle:
         except OSError as exc:
             return f"не удалось создать временный каталог: {exc}"
         archive = os.path.join(self.dir, "repo.tar.gz")
+        # Сначала фиксируем коммит, потом качаем именно его: ветка может
+        # сдвинуться между проверкой и установкой. SHA не удалось получить —
+        # качаем ветку и оставляем commit пустым (без вида, что что-то
+        # закреплено).
+        sha = _gh_commit()
+        url = f"{TARBALL_BY_SHA}{sha}" if sha else TARBALL
+        self.commit = sha
         code, _ = run(["curl", "-fsSL", "--max-time", str(TARBALL_TIMEOUT),
-                       "-o", archive, TARBALL], timeout=TARBALL_TIMEOUT + 30)
+                       "-o", archive, url], timeout=TARBALL_TIMEOUT + 30)
         if code != 0 or not os.path.isfile(archive) or os.path.getsize(archive) == 0:
             self.cleanup()
             return "не удалось скачать архив репозитория (нет сети?)"
@@ -1050,9 +1078,12 @@ def update_widget(bundle: RepoBundle) -> dict:
         shutil.rmtree(old_dir, ignore_errors=True)
     _prune_widget_backups()
     _invalidate_cache()
+    commit = str(getattr(bundle, "commit", "") or "")
+    ref = f" (коммит {commit[:7]})" if commit else " (коммит не зафиксирован: ветка)"
     return {"ok": True, "updated": True, "version": new_version,
             "restart_required": True, "runtime": runtime,
-            "message": "виджет обновлён — перезапусти оболочку"}
+            "commit": commit,
+            "message": f"виджет обновлён{ref} — перезапусти оболочку"}
 
 
 # --- Обновление компонентов (zapret / tg-ws-proxy) ---------------------------
@@ -1335,8 +1366,44 @@ class JsonParser(argparse.ArgumentParser):
         raise SystemExit(2)
 
 
+def cmd_auto_check() -> dict:
+    """Проверка для таймера: без установки кода и без перезапуска оболочки.
+
+    Таймер — фоновая операция без человека рядом, поэтому он не имеет права
+    менять установленный код: ни виджет, ни компоненты, ни оболочку. Результат
+    тот же, что у ``--state-json``: панель увидит доступные обновления, решение
+    об установке принимает человек (кнопка в панели → ``--update-json``).
+
+    ``ok`` здесь означает «проверка выполнена», а не «обновлений нет»: нет сети
+    — это ``partial``, а не сбой юнита.
+    """
+    checked, updates, partial = network_updates(force=False)
+    available = sorted(
+        name for name, item in updates.items()
+        if isinstance(item, dict) and item.get("update")
+    )
+    if available:
+        message = "есть обновления: " + ", ".join(available)
+    elif partial:
+        message = "проверка неполная: часть источников недоступна"
+    else:
+        message = "обновлений нет"
+    return {
+        "ok": True,
+        "applied": False,
+        "checked": checked,
+        "partial": partial,
+        "updates": updates,
+        "available": available,
+        "messages": [
+            message,
+            "установка только вручную: --update-json или кнопка в панели",
+        ],
+    }
+
+
 def cmd_auto() -> dict:
-    """Автообновление под тем же замком, что и ``--update-json``."""
+    """Явная установка: автообновление под тем же замком, что ``--update-json``."""
     with _update_lock() as (acquired, reason):
         if not acquired:
             if reason == "busy":
@@ -1410,11 +1477,17 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--only", choices=("widget", "components", "core", "all"),
                         default="all", help="что обновлять (по умолчанию all)")
     parser.add_argument("--auto-json", action="store_true",
-                        help="автообновление: компоненты + виджет; при обновлении "
-                             "виджета перезапустить оболочку (для таймера)")
+                        help="проверка обновлений для таймера (без установки); "
+                             "с --apply — установить компоненты и виджет")
+    parser.add_argument("--apply", action="store_true",
+                        help="с --auto-json: применить обновления (по умолчанию "
+                             "только проверка)")
     parser.add_argument("--note", metavar='"kind|текст"',
                         help="добавить запись в журнал действий")
     args = parser.parse_args(argv)
+    if args.apply and not args.auto_json:
+        emit({"ok": False, "error": "--apply имеет смысл только с --auto-json"})
+        return 2
 
     try:
         if args.note is not None:
@@ -1424,7 +1497,7 @@ def main(argv: list[str]) -> int:
         elif args.update_json:
             result = cmd_update(args.only)
         elif args.auto_json:
-            result = cmd_auto()
+            result = cmd_auto() if args.apply else cmd_auto_check()
         else:
             emit({"ok": False, "error": "укажи режим: --state-json | --update-json | --note"})
             return 2

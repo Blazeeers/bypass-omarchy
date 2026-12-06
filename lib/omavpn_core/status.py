@@ -205,6 +205,8 @@ def _zapret_section(raw: dict) -> dict:
         return {
             "installed": False,
             "active": False,
+            "failed": False,
+            "service": "",
             "autotune": "idle",
             "strategy": "",
             "net_key": "",
@@ -215,6 +217,11 @@ def _zapret_section(raw: dict) -> dict:
         # означает «не нашли», а не «пакет стоит».
         "installed": service not in ("", "unknown"),
         "active": service == "active",
+        # ``systemctl is-active`` отдаёт и ``failed``, и ``inactive``. Это
+        # разные факты: авария против ручного выключения. Никаких новых
+        # вызовов не нужно — поле уже пришло в общем сборе.
+        "failed": service == "failed",
+        "service": service,
         "autotune": "running" if autotune == "active" else "idle",
         "autotune_service": autotune,
         "strategy": _str(raw.get("mode") or raw.get("strategy", "")),

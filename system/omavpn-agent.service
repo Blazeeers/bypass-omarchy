@@ -1,6 +1,6 @@
 [Unit]
 Description=omavpn agent — состояние VPN и JSON-RPC API
-Documentation=file:%h/Work/omavpn-src/docs/upgrade-plan.md
+Documentation=https://github.com/Blazeeers/bypass-omarchy
 After=network-online.target
 Wants=network-online.target
 

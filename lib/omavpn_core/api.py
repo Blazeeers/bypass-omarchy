@@ -16,8 +16,9 @@
 ``diagnose.get`` и ``checks.*`` (свои https/tcp-проверки): чтения синхронны,
 ``checks.run`` — синхронно с короткими таймаутами. Ф7 добавляет
 ``updates.*``, ``panic.disable_all`` и сеттеры поведения (``theme.set``,
-``autoconnect.set``, ``autoheal.set``, ``quiet.set``, ``youtube.via_vpn``,
-``discord.via``): сеть и установка инъектируются, тесты работают на фейках.
+``autoconnect.set``, ``autoheal.set``, ``local_recovery.set``, ``quiet.set``,
+``youtube.via_vpn``, ``discord.via``): сеть и установка инъектируются, тесты
+работают на фейках.
 Ф7b добавляет чтения: ``telegram.config`` (готовый конфиг Telegram, секрет
 маскируется) и ``telegram.secret`` (реальный ключ по явному локальному запросу),
 ``app.uninstall_plan`` (только список путей, без
@@ -718,6 +719,7 @@ class Api:
     BOOL_SETTINGS = {
         "autoconnect.set": "autoconnect",
         "autoheal.set": "autoheal",
+        "local_recovery.set": "local_recovery",
         "quiet.set": "quiet",
         "youtube.via_vpn": "youtube_via_vpn",
     }
@@ -818,27 +820,16 @@ class Api:
             return self._auto_update()
         raise RpcError(ERROR_CODES["method_not_found"], f"метод не найден: {method}")
 
-    #: Юнит, который обновляет плагин и компоненты в фоне (тот же, что у таймера).
+    #: Юнит таймера: только проверка обновлений (см. bin/omavpn-updater --auto-json).
     AUTOUPDATE_UNIT = "omavpn-autoupdate.service"
 
     def _auto_update(self) -> dict[str, Any]:
-        """Запустить автообновление и сразу вернуть управление.
+        """Установить обновления по явному RPC-запросу (``updates.auto``).
 
-        Панель не должна ждать сеть и установку: сначала ``systemctl --user
-        start --no-block``. Юнита может не быть (например, старая установка) —
-        тогда CLI запускается отдельным процессом и тоже не ждёт завершения.
+        Таймер ``omavpn-autoupdate.service`` теперь только проверяет, поэтому
+        стартовать его здесь нельзя: запрос на установку перестал бы что-либо
+        ставить. Явный запрос запускает CLI с ``--apply`` и не ждёт завершения.
         """
-        try:
-            done = subprocess.run(
-                ["systemctl", "--user", "start", "--no-block", self.AUTOUPDATE_UNIT],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            if done.returncode == 0:
-                return {"ok": True, "started": True, "unit": self.AUTOUPDATE_UNIT}
-        except (OSError, subprocess.SubprocessError):
-            pass
         # Фолбэк: CLI рядом с установкой; PATH нужен, чтобы найти
         # omarchy-restart-shell при обновлении самого плагина.
         binary = paths.root(self.root) / ".local" / "bin" / "omavpn-updater"
@@ -859,7 +850,7 @@ class Api:
         )
         try:
             subprocess.Popen(
-                [str(binary), "--auto-json"],
+                [str(binary), "--auto-json", "--apply"],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 start_new_session=True,

@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Установка omavpn: статические бинари Xray + sing-box, CLI, плагин панели Omarchy.
-# Единственное, что требует root — setcap на sing-box (для TUN). Запускать обычным пользователем.
+# root нужен ровно для трёх вещей: setcap на sing-box (TUN) и два системных
+# хука — NetworkManager и system-sleep (пересобрать TUN после смены сети/сна).
+# Всё остальное ставится от обычного пользователя.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -68,6 +70,10 @@ done
 # setcap и любых записей; перезапуск — решение человека в окно обслуживания,
 # а не установщика.
 AGENT_UNIT_NAME="omavpn-agent.service"
+# Причина, по которой агент панели не поднялся. Пусто — всё хорошо. Проверяется
+# в конце: если агент не active или status не отвечает, установка не имеет права
+# сказать «Готово».
+AGENT_FAIL=""
 if command -v systemctl >/dev/null 2>&1 \
    && systemctl --user is-active --quiet "$AGENT_UNIT_NAME" 2>/dev/null; then
   warn "Служба $AGENT_UNIT_NAME активна. Установщик ничего не меняет."
@@ -129,12 +135,21 @@ else
 fi
 
 # --- capabilities для TUN ----------------------------------------------------
+# До первого запроса root перечисляем ВСЕ привилегированные операции, а не
+# только setcap: пользователь должен видеть, что установщик попросит дальше.
+say "Дальше понадобится root — три отдельные операции:"
+warn "  1) setcap cap_net_admin,cap_net_raw+ep на sing-box — чтобы поднять TUN;"
+warn "  2) /etc/NetworkManager/dispatcher.d/95-omavpn-net — пересобрать TUN"
+warn "     после смены сети (хук NetworkManager);"
+warn "  3) /usr/lib/systemd/system-sleep/omavpn-net — пересобрать TUN после сна."
+warn "Оба хука — root:root 0755 и пишут только в journal (journalctl -t omavpn-net)."
+warn "Без root установка продолжится: CLI и виджет встанут, TUN и авто-восстановление — нет."
 # Недоступный root больше не рвёт установку на середине (CLI, таймеры и виджет
 # ещё не поставлены): без caps не работает только TUN, поэтому предупреждаем и
 # идём дальше. Порядок — от самого дешёвого к самому навязчивому: sudo без
 # пароля, sudo с вводом пароля (только в терминале), pkexec (только с потолком
 # по времени — без polkit-агента он висит, ожидая подтверждения).
-say "Выдаю CAP_NET_ADMIN бинарю sing-box (нужен root)…"
+say "Выдаю CAP_NET_ADMIN и CAP_NET_RAW бинарю sing-box (нужен root)…"
 CAPS_OK=0
 CAPS_CMD=(setcap cap_net_admin,cap_net_raw+ep "$BIN_DIR/sing-box")
 if sudo -n "${CAPS_CMD[@]}" 2>/dev/null; then
@@ -378,10 +393,37 @@ if [ -f "$HERE/bin/omavpn-agent" ] && [ -d "$HERE/lib/omavpn_core" ] \
       warn "Агент стал активен во время установки — не перезапускаю его."
       warn "Новые файлы на диске; перезапустите вручную в окно обслуживания:"
       warn "  systemctl --user restart $AGENT_UNIT_NAME"
+    elif [ "$UNIT_ACTION" = "skip" ] || [ ! -f "$AGENT_UNIT" ]; then
+      AGENT_FAIL="юнит $AGENT_UNIT не установлен — агенту неоткуда стартовать"
+    elif ! systemctl --user enable --now "$AGENT_UNIT_NAME" >/dev/null 2>&1; then
+      AGENT_FAIL="systemctl --user enable --now $AGENT_UNIT_NAME завершился ошибкой"
     else
-      systemctl --user enable --now "$AGENT_UNIT_NAME" >/dev/null 2>&1 || \
-        warn "Не удалось запустить $AGENT_UNIT_NAME — включи вручную: systemctl --user enable --now $AGENT_UNIT_NAME"
+      # Агент после старта открывает сокет не мгновенно, но «Подключено» до
+      # первого ответа было бы ложью. Ждём ограниченно; статус спрашиваем
+      # только чтением (status.get), VPN не поднимаем.
+      agent_ready=0
+      for _ in $(seq 1 15); do
+        if systemctl --user is-active --quiet "$AGENT_UNIT_NAME"; then
+          agent_ready=1
+          break
+        fi
+        sleep 1
+      done
+      if [ "$agent_ready" != 1 ]; then
+        AGENT_FAIL="агент не стал active за 15 с после запуска"
+      elif [ ! -x "$LOCAL_BIN/omavpnctl" ]; then
+        AGENT_FAIL="не найден $LOCAL_BIN/omavpnctl — проверить готовность нельзя"
+      elif ! timeout 20 "$LOCAL_BIN/omavpnctl" status >/dev/null 2>&1; then
+        AGENT_FAIL="агент active, но omavpnctl status не ответил (status.get — только чтение)"
+      fi
     fi
+  else
+    AGENT_FAIL="systemctl не найден — агент не запущен"
+  fi
+  if [ -n "$AGENT_FAIL" ]; then
+    warn "Агент панели не готов: $AGENT_FAIL"
+    warn "  systemctl --user status $AGENT_UNIT_NAME"
+    warn "  journalctl --user -u $AGENT_UNIT_NAME -n 50"
   fi
 else
   warn "Runtime v4 не установлен: в проекте нет bin/omavpn-agent, bin/omavpnctl"
@@ -399,7 +441,7 @@ fi
 # TUN есть, трафика нет. Хук ловит up/dhcp4-change у NetworkManager и фазу post
 # у system-sleep. Оба пути системные, поэтому нужен root; недоступный root не
 # рвёт установку: без хука работает таймер guard, просто медленнее.
-say "Ставлю хук на смену сети и выход из сна (нужен root)…"
+say "Ставлю системные хуки (root): NetworkManager и выход из сна — пересборка TUN…"
 HOOK_NM=/etc/NetworkManager/dispatcher.d/95-omavpn-net
 HOOK_SLEEP=/usr/lib/systemd/system-sleep/omavpn-net
 HOOK_RENDERED="$(mktemp)"
@@ -674,24 +716,26 @@ EOF
   systemctl --user daemon-reload >/dev/null 2>&1 || true
   systemctl --user enable --now omavpn-updates.timer >/dev/null 2>&1 || true
 
-  # --- Автообновление: плагин + компоненты (по таймеру) --------------------
-  # Применяет доступные обновления виджета и компонентов само; оболочку
-  # перезапускает только если плагин реально обновился (--auto-json).
+  # --- Проверка обновлений по таймеру (без установки кода) -----------------
+  # Раньше этот таймер сам применял обновления виджета и компонентов и
+  # перезапускал оболочку — без подтверждения и всегда из изменяемой ветки
+  # main. Теперь `--auto-json` — только проверка: обновляет кэш, который
+  # показывает панель. Код меняется лишь по явной команде человека
+  # (`--update-json` из панели/CLI). Уже установленные таймеры со старой
+  # строкой ExecStart после обновления updater'а ведут себя так же — проверка.
   write_unit "$HOME_DIR/.config/systemd/user/omavpn-autoupdate.service" <<'EOF'
 [Unit]
-Description=Auto-update omavpn widget and components
-After=network-online.target
-Wants=network-online.target
+Description=omavpn update check (does not install)
 
 [Service]
 Type=oneshot
 ExecStart=%h/.local/bin/omavpn-updater --auto-json
 Nice=10
-TimeoutStartSec=1800
+TimeoutStartSec=600
 EOF
   write_unit "$HOME_DIR/.config/systemd/user/omavpn-autoupdate.timer" <<'EOF'
 [Unit]
-Description=Daily omavpn auto-update
+Description=Daily omavpn update check
 
 [Timer]
 OnBootSec=10min
@@ -797,6 +841,23 @@ if command -v systemctl >/dev/null 2>&1 \
     say "Перевожу tg-ws-proxy под systemd (иначе не будет автозапуска)…"
     systemctl --user restart tg-ws-proxy.service >/dev/null 2>&1 || true
   fi
+fi
+
+# --- Итог -------------------------------------------------------------------
+# «Готово» без работающего агента — ровно та ошибка, из-за которой панель на
+# чистой установке оставалась без данных. Если агент не поднялся или статус не
+# отвечает, возвращаем причину и ненулевой код.
+if [ -n "$AGENT_FAIL" ]; then
+  cat >&2 <<EOF
+
+Установка НЕ завершена: $AGENT_FAIL
+
+Файлы, хуки и виджет на месте, но панель не получит состояние VPN.
+Проверить: systemctl --user status $AGENT_UNIT_NAME
+           journalctl --user -u $AGENT_UNIT_NAME -n 50
+Затем:     systemctl --user start $AGENT_UNIT_NAME
+EOF
+  exit 1
 fi
 
 cat <<EOF

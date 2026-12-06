@@ -2,9 +2,17 @@
 
 Что делает супервизор:
 
-* раз в ``status_interval`` (5 с) собирает статус через :mod:`status` и
-  раскладывает секции по снапшоту, затем пересчитывает производные поля
-  (:func:`state.derive`) и сетевую карту (:func:`netmap.build_map`);
+* раз в ``status_interval`` (30 с) собирает **тяжёлый** статус через
+  :mod:`status` и раскладывает секции по снапшоту, затем пересчитывает
+  производные поля (:func:`state.derive`) и сетевую карту
+  (:func:`netmap.build_map`); полный сбор не учащается;
+* раз в ``liveness_interval`` (5 с) снимает **дешёвую** локальную доступность
+  (:mod:`liveness`): pid-файлы, ``/proc`` и готовый кэш снапшота, без
+  ``fork``/``exec`` и без сети. Результат лежит в ``state.liveness``;
+* если включён opt-in ``settings.local_recovery`` и VPN уверенно мёртв
+  несколько проверок подряд, агент один раз вызывает существующее действие
+  ``vpn.restart`` под тем же ``flock``, что и ``omavpn-guard``. По умолчанию
+  флаг выключен: агент только показывает статус;
 * раз в секунду в **отдельном** daemon-потоке снимает трафик
   (:class:`traffic.TrafficSampler`) и шлёт событие ``traffic``; в ``state``
   точка попадает на ближайшем тике;
@@ -31,12 +39,27 @@ from __future__ import annotations
 
 import logging
 import os
+import random
 import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
 
-from . import activity, config, diagnose, fsm, history, netmap, netmem, paths, secrets, state, status, traffic
+from . import (
+    activity,
+    config,
+    diagnose,
+    fsm,
+    history,
+    liveness,
+    netmap,
+    netmem,
+    paths,
+    secrets,
+    state,
+    status,
+    traffic,
+)
 from .events import EventBus, state_event
 
 __all__ = [
@@ -51,8 +74,15 @@ __all__ = [
 
 log = logging.getLogger("omavpn.supervisor")
 
-#: Период основного цикла (статус) по умолчанию.
+#: Период основного цикла supervisor (тик) по умолчанию.
 DEFAULT_REFRESH = 5.0
+#: Период тяжёлого сбора статуса. Раньше он совпадал с тиком (5 с) и запускал
+#: несколько процессов каждые 5 секунд. Быстрый контроль теперь делает
+#: :mod:`liveness`; полный сбор остаётся прежним по содержанию, но реже —
+#: чаще его никто не вызывает.
+DEFAULT_STATUS_INTERVAL = 30.0
+#: Период дешёвой локальной проверки доступности.
+DEFAULT_LIVENESS_INTERVAL = 5.0
 #: Период сэмплера трафика.
 DEFAULT_TRAFFIC_INTERVAL = 1.0
 #: Период health-проб (сеть): 10 минут.
@@ -68,6 +98,15 @@ HEALTH_DOWN_RECHECK = HEALTH_BAD_RECHECK
 HEALTH_DOWN_CONFIRM = HEALTH_BAD_CONFIRM
 #: Порог ротации ``agent.log``: 256 КБ (G8). Старый лог уходит в ``.1``.
 LOG_MAX_BYTES = 256 * 1024
+
+#: Быстрое восстановление: сколько подряд проверок должны увидеть мёртвый VPN.
+RECOVERY_CONFIRM = 3
+#: Пауза после успешного восстановления: не дёргать туннель на каждом флапе.
+RECOVERY_COOLDOWN = 600.0
+#: Экспоненциальная пауза после неудачных попыток (как у guard/FSM).
+RECOVERY_BACKOFF_BASE = 600.0
+RECOVERY_BACKOFF_FACTOR = 2.0
+RECOVERY_BACKOFF_CAP = 3600.0
 
 
 def rotate_log(path: str | os.PathLike[str], max_bytes: int = LOG_MAX_BYTES) -> bool:
@@ -158,6 +197,15 @@ def _as_float(value: Any, default: float = 0.0) -> float:
         return default
 
 
+def _as_int(value: Any, default: int = 0) -> int:
+    if isinstance(value, bool):
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
 def _net_signature(net: Any) -> tuple[Any, ...] | None:
     """Поля сети, из-за которых стоит писать state (без ``age``)."""
     if not isinstance(net, dict):
@@ -231,21 +279,34 @@ class Supervisor:
         status_enabled: bool = True,
         health_enabled: bool = True,
         traffic_enabled: bool = True,
+        liveness_enabled: bool = True,
         status_interval: float | None = None,
+        liveness_interval: float = DEFAULT_LIVENESS_INTERVAL,
+        liveness_jitter: float = 0.0,
         traffic_interval: float = DEFAULT_TRAFFIC_INTERVAL,
         health_interval: float = DEFAULT_HEALTH_INTERVAL,
         activity_interval: float = DEFAULT_ACTIVITY_INTERVAL,
         collector: Collector | None = None,
+        probe: Callable[..., dict] | None = None,
         sampler: Any = None,
         journal: Any = None,
         fsm_instance: fsm.GuardFSM | None = None,
         fsm_policy: fsm.GuardPolicy | None = None,
         clock: Callable[[], float] | None = None,
+        mono_clock: Callable[[], float] | None = None,
+        recovery_enabled: bool | None = None,
+        recovery_action: Callable[[], Any] | None = None,
+        recovery_confirm: int = RECOVERY_CONFIRM,
+        recovery_cooldown: float = RECOVERY_COOLDOWN,
+        recovery_backoff_base: float = RECOVERY_BACKOFF_BASE,
+        recovery_backoff_factor: float = RECOVERY_BACKOFF_FACTOR,
+        recovery_backoff_cap: float = RECOVERY_BACKOFF_CAP,
         actions: dict[str, Action] | None = None,
         dry_run: bool = True,
         privileges: bool = False,
         privileges_reason: str = "",
         net_snapshot: Callable[..., dict] | None = None,
+        rng: random.Random | None = None,
     ) -> None:
         self.root = root
         self.bus = bus if bus is not None else EventBus()
@@ -254,7 +315,46 @@ class Supervisor:
         self.status_enabled = bool(status_enabled)
         self.health_enabled = bool(health_enabled)
         self.traffic_enabled = bool(traffic_enabled)
-        self.status_interval = max(0.1, float(status_interval or self.refresh))
+        self.liveness_enabled = bool(liveness_enabled)
+        # Тяжёлый сбор по умолчанию реже тика: 5-секундную сетку закрывает
+        # liveness. Явный status_interval по-прежнему главнее.
+        self.status_interval = max(
+            0.1,
+            float(DEFAULT_STATUS_INTERVAL if status_interval is None else status_interval),
+        )
+        self.liveness_interval = max(0.5, float(liveness_interval))
+        self.liveness_jitter = max(0.0, float(liveness_jitter))
+        self._probe = probe or liveness.probe
+        self._mono = mono_clock or time.monotonic
+        self._rng = rng or random.Random()
+        self._next_liveness = 0.0
+        self._last_status_mono = 0.0
+        self._last_live: dict[str, Any] | None = None
+        self._last_live_mono = 0.0
+        #: Был ли свежий probe в текущем тике. Пересчёт серии по старому
+        #: измерению запрещён: иначе одно наблюдение выдаётся за серию.
+        self._liveness_probed_now = False
+        self._live_dead_streak = 0
+        self._live_dead_since = 0.0
+        self._live_dead_last = 0.0
+        self._live_notice_sent = False
+        #: Generation сессии, для которой notice уже отправлен. Новый явный on
+        #: (новая generation) перевзводит уведомление, продолжающийся dead — нет.
+        self._notice_generation = ""
+        self._recovery_override = recovery_enabled
+        self._recovery_action = recovery_action
+        self.recovery_confirm = max(1, int(recovery_confirm))
+        self.recovery_cooldown = max(0.0, float(recovery_cooldown))
+        self.recovery_backoff_base = max(0.0, float(recovery_backoff_base))
+        self.recovery_backoff_factor = max(1.0, float(recovery_backoff_factor))
+        self.recovery_backoff_cap = max(0.0, float(recovery_backoff_cap))
+        self._recovery_fail_streak = 0
+        self._recovery_last_mono = 0.0
+        self._recovery_last_wall = 0.0
+        self._recovery_next_mono = 0.0
+        self._recovery_last_record: dict[str, Any] | None = None
+        self._recovery_note = ""
+        self._recovery_running = False
         self.traffic_interval = max(0.1, float(traffic_interval))
         self.health_interval = max(1.0, float(health_interval))
         self.activity_interval = max(0.5, float(activity_interval))
@@ -338,10 +438,15 @@ class Supervisor:
             self._last_status <= 0 or moment - self._last_status >= self.status_interval
         ):
             fresh = self._safe_collect(settings, health=False)
+            # Попытка и успех — разные вещи. ``_last_status`` двигается всегда,
+            # чтобы неудача не вызывала retry-storm каждые 5 с. А возраст
+            # zapret-кэша считается только от ПОСЛЕДНЕГО ВАЛИДНОГО сбора:
+            # иначе старый state.json после неудачи навсегда выглядел бы свежим.
             self._last_status = moment
             if fresh is None:
                 degraded.append("status")
             else:
+                self._last_status_mono = self._mono()
                 for key in STATUS_SECTIONS:
                     if key in fresh:
                         snapshot[key] = fresh[key]
@@ -356,9 +461,16 @@ class Supervisor:
             health_changed = pending != snapshot.get("health")
             snapshot["health"] = pending
 
+        # --- быстрая локальная доступность (5 с, без процессов) -----------
+        self._liveness_probed_now = False
+        self._update_liveness(snapshot, settings, moment)
+
         # --- FSM надзора и память сети (Ф4b) -----------------------------
         self._update_health_confirmation(snapshot, moment)
         self._apply_fsm(snapshot, moment)
+        # Уведомление/будущее безопасное действие — строго после FSM: если он
+        # уже выдал действие, быстрый путь не вмешивается.
+        self._maybe_local_recovery(snapshot, settings, moment)
         self._apply_net(snapshot, moment)
         self._apply_history(snapshot, moment)
         self._apply_diagnose(snapshot, settings)
@@ -576,6 +688,431 @@ class Supervisor:
             record["error"] = error[:300]
         log.info("действие %s: %s", kind, "ok" if ok else f"ошибка ({error})")
         return record
+
+    # --- быстрая локальная доступность ------------------------------------
+    def _recovery_is_enabled(self, settings: dict[str, Any]) -> bool:
+        """Opt-in: конструктор (тесты) главнее, иначе — ``settings.local_recovery``."""
+        if self._recovery_override is not None:
+            return bool(self._recovery_override)
+        return bool(settings.get("local_recovery", False))
+
+    def _recovery_action_for(self) -> Action | None:
+        """Единственный разрешённый путь: ``vpn.on`` текущего профиля.
+
+        Это ``actions["start"]`` из существующего набора — не ``heal`` и не
+        ``switch_server``. ``vpn.on`` не подбирает сервер, не зовёт heal и не
+        делает route scans: берёт текущие настройки. Внешние проверки внутри
+        ``_cmd_on`` допустимы только после этой единичной opt-in операции, но
+        не на 5-секундном тике.
+        """
+        if self._recovery_action is not None:
+            return self._recovery_action
+        return self.actions.get("start")
+
+    def _recovery_view(
+        self,
+        enabled: bool,
+        mono: float,
+        moment: float,
+        settings: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Стабильное представление для ``state.liveness.recovery``.
+
+        Секунды и счётчик подтверждений сюда не попадают: иначе ``rev`` рос бы
+        на каждой 5-секундной проверке. Меняются только состояние и причина.
+        """
+        live_vpn = (self._last_live or {}).get("vpn")
+        session = (self._last_live or {}).get("session")
+        session = session if isinstance(session, dict) else {}
+        if not enabled:
+            state, note = "disabled", "быстрое восстановление не включено"
+        elif self.dry_run:
+            state, note = "read-only", "read-only: действия запрещены"
+        elif self.fsm.needs_privileges:
+            state, note = "needs_privileges", "нужны права — автоматический старт не выполняю"
+        elif self._recovery_action_for() is None:
+            state, note = (
+                "observe",
+                "нет локального действия восстановления — только наблюдение",
+            )
+        elif live_vpn != "dead":
+            state, note = "watching", "уверенной мёртвости нет"
+        elif self._recovery_running:
+            state, note = "running", "действие уже выполняется"
+        elif self._recovery_fail_streak > 0 and mono < self._recovery_next_mono:
+            # Фактическое ожидание важнее любого прошлого note.
+            state, note = "backoff", "пауза после неудачной попытки"
+        elif mono < self._recovery_next_mono:
+            state, note = "cooldown", "пауза после предыдущей попытки"
+        elif self._live_dead_streak < self.recovery_confirm:
+            state, note = "confirming", "подтверждаю устойчивое отсутствие"
+        elif settings is not None and not bool(settings.get("autoheal", True)):
+            state, note = "blocked", "autoheal=false — только наблюдение"
+        elif settings is not None and str(settings.get("desired_mode", "on")) != "on":
+            state, note = "blocked", "намерение не on — не стартую"
+        elif not (
+            session.get("state") == "on"
+            and str(session.get("generation") or "")
+        ):
+            state, note = (
+                "no_session",
+                "нет разрешённой сессии — только наблюдение до явного on",
+            )
+        elif settings is not None and (
+            _as_int(session.get("profile_index"), -1)
+            != _as_int(settings.get("profile_index"), 0)
+            or _as_int(session.get("node_index"), -2)
+            != _as_int(settings.get("node_index"), -1)
+            or str(session.get("mode") or "") != str(settings.get("mode") or "tun")
+        ):
+            state, note = (
+                "blocked",
+                "профиль/нода/режим сессии не совпал — не стартую",
+            )
+        elif self.fsm.state != fsm.ON or self.fsm.pending_action:
+            state, note = "blocked", "FSM занят или не в рабочем состоянии"
+        elif self._recovery_note:
+            # Note последнего гейта; сюда доходим только когда confirming/
+            # backoff/cooldown уже показаны выше и не маскируются.
+            state, note = "blocked", self._recovery_note
+        else:
+            state, note = "armed", "подтверждено — условный старт текущей сессии"
+        next_at = 0.0
+        if self._recovery_next_mono > mono:
+            next_at = moment + (self._recovery_next_mono - mono)
+        return {
+            "enabled": bool(enabled),
+            "state": state,
+            "note": note,
+            "last_at": float(self._recovery_last_wall),
+            "next_at": float(next_at),
+            "last_ok": (
+                None
+                if self._recovery_last_record is None
+                else bool(self._recovery_last_record.get("ok"))
+            ),
+        }
+
+    def _update_liveness(
+        self,
+        snapshot: dict[str, Any],
+        settings: dict[str, Any],
+        moment: float,
+    ) -> None:
+        """Дешёвый probe по монотонным часам. Никаких процессов и сети."""
+        section = snapshot.get("liveness")
+        if not isinstance(section, dict):
+            section = state.initial_state()["liveness"]
+        enabled = self._recovery_is_enabled(settings)
+        if not self.liveness_enabled:
+            section = dict(section)
+            section["recovery"] = self._recovery_view(enabled, self._mono(), moment)
+            snapshot["liveness"] = section
+            return
+
+        mono = self._mono()
+        if self._next_liveness <= 0:
+            offset = (
+                self._rng.uniform(0.0, self.liveness_jitter)
+                if self.liveness_jitter > 0
+                else 0.0
+            )
+            self._next_liveness = mono + offset
+        if mono < self._next_liveness:
+            return
+        self._next_liveness = mono + self.liveness_interval
+
+        cached_age = (
+            mono - self._last_status_mono if self._last_status_mono > 0 else None
+        )
+        try:
+            fresh = self._probe(
+                root=self.root,
+                snapshot=snapshot,
+                settings=settings,
+                cached_age=cached_age,
+                now_wall=moment,
+                now_mono=mono,
+            )
+        except Exception:
+            log.exception("локальная проверка доступности упала")
+            return
+        if not isinstance(fresh, dict):
+            return
+        self._last_live = fresh
+        self._last_live_mono = mono
+        self._liveness_probed_now = True
+
+        session = fresh.get("session")
+        generation = (
+            str(session.get("generation") or "") if isinstance(session, dict) else ""
+        )
+        if generation and generation != self._notice_generation:
+            # Новый явный on — это новый эпизод, даже если dead продолжается.
+            self._live_notice_sent = False
+            self._notice_generation = generation
+
+        dead = fresh.get("vpn") == "dead" and bool(fresh.get("vpn_confident"))
+        if dead:
+            if self._live_dead_streak == 0:
+                # Первое свежее измерение — уже 1, иначе четыре dead подряд
+                # навсегда оставались бы нулём (старый баг).
+                self._live_dead_streak = 1
+                self._live_dead_since = mono
+            elif mono - self._live_dead_last > 3 * self.liveness_interval:
+                # Проверки не были непрерывными (сон/пауза) — начинаем заново.
+                self._live_dead_streak = 1
+                self._live_dead_since = mono
+            else:
+                self._live_dead_streak += 1
+            self._live_dead_last = mono
+        else:
+            self._live_dead_streak = 0
+            self._live_dead_since = 0.0
+            self._live_dead_last = 0.0
+            # Эпизод закончился (VPN снова жив) — следующее падение снова
+            # получит одно уведомление.
+            self._live_notice_sent = False
+            self._notice_generation = ""
+            self._recovery_note = ""
+
+        view: dict[str, Any] = {
+            "version": int(fresh.get("version", liveness.PROBE_VERSION)),
+            "vpn": str(fresh.get("vpn", "unknown")),
+            "vpn_reason": str(fresh.get("vpn_reason", "")),
+            "vpn_confident": bool(fresh.get("vpn_confident")),
+            "vpn_mode": str(fresh.get("vpn_mode", "tun")),
+            "vpn_tun": bool(fresh.get("vpn_tun")),
+            "zapret": str(fresh.get("zapret", "unknown")),
+            "zapret_reason": str(fresh.get("zapret_reason", "")),
+            "zapret_intent": str(fresh.get("zapret_intent", "unknown")),
+            "recovery": self._recovery_view(enabled, mono, moment, settings),
+            "checked": float(section.get("checked", 0) or 0),
+        }
+        previous = snapshot.get("liveness")
+        if (
+            not isinstance(previous, dict)
+            or liveness.changed(previous, view)
+            or previous.get("recovery") != view["recovery"]
+        ):
+            view["checked"] = moment
+        snapshot["liveness"] = view
+
+    def _emit_dead_notice(
+        self, snapshot: dict[str, Any], enabled: bool
+    ) -> None:
+        """Одно уведомление на эпизод. Никаких скриптов и команд по событию."""
+        residual = (
+            "автоматический рестарт не подключён: безопасного чисто локального "
+            "пути в omavpn нет (restart делает внешние curl-пробы)"
+            if enabled
+            else "быстрое восстановление выключено (settings.local_recovery=false)"
+        )
+        try:
+            self.bus.emit(
+                {
+                    "type": "notice",
+                    "level": "warn",
+                    "source": "liveness",
+                    "title": "VPN не отвечает локально",
+                    "text": "процессы VPN отсутствуют несколько проверок подряд",
+                    "residual": residual,
+                    "vpn": str(snapshot.get("liveness", {}).get("vpn", "unknown")),
+                }
+            )
+        except Exception:
+            log.exception("не удалось отправить уведомление liveness")
+
+    def _maybe_local_recovery(
+        self,
+        snapshot: dict[str, Any],
+        settings: dict[str, Any],
+        moment: float,
+    ) -> None:
+        """Подтверждённая мёртвость: уведомление и одна opt-in попытка.
+
+        Разрешён только ``vpn.on`` текущего профиля (``actions["start"]``):
+        без подбора сервера, ``heal`` и route scans. ``vpn.restart`` и
+        ``actions["heal"]`` сюда намеренно не подключены: это более широкий
+        путь. Встроенные проверки ``_cmd_on`` после подъёма допустимы один раз,
+        но не на 5-секундном тике. Если ``start`` недоступен (read-only/нет
+        callback) — только наблюдение и ``notice``.
+        """
+        # Только свежее измерение этого тика. Если probe не запускался (jitter,
+        # редкий тик), серию и решение по старой записи не пересчитываем.
+        if not self._liveness_probed_now:
+            return
+        live = self._last_live
+        if not isinstance(live, dict):
+            return
+        if live.get("vpn") != "dead" or not live.get("vpn_confident"):
+            return
+
+        enabled = self._recovery_is_enabled(settings)
+        if (
+            self._live_dead_streak >= self.recovery_confirm
+            and not self._live_notice_sent
+        ):
+            self._live_notice_sent = True
+            session = live.get("session") if isinstance(live.get("session"), dict) else {}
+            self._notice_generation = str(session.get("generation") or "")
+            self._emit_dead_notice(snapshot, enabled)
+
+        action = self._recovery_action_for()
+        if not enabled or action is None:
+            return
+
+        mono = self._mono()
+        reason = ""
+        if self.dry_run:
+            reason = "read-only: действия запрещены"
+        elif not bool(settings.get("autoheal", True)):
+            reason = "autoheal=false"
+        elif str(snapshot.get("intent", {}).get("desired", "on")) != "on":
+            reason = "намерение не on"
+        elif self._live_dead_streak < self.recovery_confirm:
+            reason = "мало подтверждений"
+        elif mono < self._recovery_next_mono:
+            reason = "пауза/backoff"
+        elif self.fsm.needs_privileges:
+            # Реальный гейт, не только рендер: без прав action не зовём.
+            reason = "нужны права — автоматический старт не выполняю"
+        elif self.fsm.state != fsm.ON or self.fsm.pending_action:
+            reason = "FSM уже занят или не в рабочем состоянии"
+        else:
+            vpn_section = snapshot.get("vpn") if isinstance(snapshot.get("vpn"), dict) else {}
+            if not vpn_section.get("installed"):
+                reason = "VPN не установлен"
+            elif str(vpn_section.get("settings_error", "") or ""):
+                # Не даём vpn.on «починить» кривой индекс сменой профиля/ноды.
+                reason = "settings_error: профиль/нода невалидны — не трогаю"
+            # Старый vpn.state on/partial больше НЕ обязателен: после падения
+            # collector мог записать off, но session-on + fresh dead — уже
+            # доказательство. Явные переходы/FSM/права/off/intent проверены выше.
+        if reason:
+            self._recovery_note = reason
+            return
+
+        if self._recovery_running:
+            return
+        vpn_section = snapshot.get("vpn") if isinstance(snapshot.get("vpn"), dict) else {}
+        if not vpn_section.get("installed"):
+            return
+
+        with liveness.guard_lock(self.root) as acquired:
+            if not acquired:
+                self._recovery_note = "занят обычный прогон guard (flock)"
+                return
+            # Намерение могло измениться, пока мы ждали лок/проверку.
+            with config.settings_lock(self.root):
+                fresh_settings = config.load_settings(self.root).data
+            if (
+                self._recovery_override is None
+                and not bool(fresh_settings.get("local_recovery", False))
+            ):
+                self._recovery_note = "local_recovery выключили перед действием"
+                return
+            if not bool(fresh_settings.get("autoheal", True)) or str(
+                fresh_settings.get("desired_mode", "on")
+            ) != "on":
+                self._recovery_note = "намерение изменилось перед действием"
+                return
+            # Доказательство сессии — отдельный файл CLI, не running/last_error
+            # в общем state.json. Manual off переводит его в off; старые
+            # установки без файла не получают автоматический старт.
+            session = liveness.read_session(self.root)
+            generation = str(session.get("generation") or "")
+            if session.get("state") != "on" or not generation:
+                self._recovery_note = (
+                    "нет разрешённой сессии (manual off или старый запуск) — "
+                    "только наблюдение до явного on"
+                )
+                return
+            want_profile = _as_int(fresh_settings.get("profile_index"), 0)
+            want_node = _as_int(fresh_settings.get("node_index"), -1)
+            want_mode = str(fresh_settings.get("mode") or "tun")
+            if (
+                _as_int(session.get("profile_index"), -1) != want_profile
+                or _as_int(session.get("node_index"), -2) != want_node
+                or str(session.get("mode") or "") != want_mode
+            ):
+                self._recovery_note = "профиль/нода/режим сессии не совпал — не стартую"
+                return
+
+            if self._recovery_action is not None:
+                action = self._recovery_action
+            else:
+                # Штатный условный старт текущей сессии. CLI под ctrl_lock ещё
+                # раз проверит generation и неизменность профиля: manual off
+                # до исполнения отменяет попытку, #0 не подставляется.
+                from . import vpn
+
+                action = lambda: vpn.on(  # noqa: E731
+                    expect_session=generation,
+                    expect_profile=want_profile,
+                    expect_node=want_node,
+                    expect_mode=want_mode,
+                )
+            self._run_recovery_action(snapshot, enabled, moment, mono, action)
+
+    def _run_recovery_action(
+        self,
+        snapshot: dict[str, Any],
+        enabled: bool,
+        moment: float,
+        mono: float,
+        action: Action,
+    ) -> None:
+        """Один вызов заранее проверенного действия под тем же guard-lock."""
+        if action is None:
+            return
+        self._recovery_running = True
+        started_wall = float(moment)
+        ok = False
+        error = ""
+        try:
+            ok = action_ok(action())
+        except Exception as exc:  # действие не должно ронять цикл
+            error = f"{type(exc).__name__}: {exc}"
+            log.exception("быстрое восстановление упало")
+        finished_mono = self._mono()
+        finished_wall = started_wall + max(0.0, finished_mono - mono)
+        self._recovery_running = False
+
+        if ok:
+            self._recovery_fail_streak = 0
+            delay = self.recovery_cooldown
+        else:
+            self._recovery_fail_streak += 1
+            delay = min(
+                self.recovery_backoff_base
+                * (self.recovery_backoff_factor ** (self._recovery_fail_streak - 1)),
+                self.recovery_backoff_cap,
+            )
+        self._recovery_last_mono = finished_mono
+        self._recovery_last_wall = finished_wall
+        self._recovery_next_mono = finished_mono + max(0.0, delay)
+        self._recovery_last_record = {
+            "kind": "local_recovery",
+            "ok": bool(ok),
+            "at": finished_wall,
+            "started": started_wall,
+            "duration": max(0.0, finished_mono - mono),
+        }
+        if error:
+            self._recovery_last_record["error"] = error[:300]
+        # После попытки серия сбрасывается: следующий раз — только после паузы.
+        self._live_dead_streak = 0
+        self._live_dead_since = 0.0
+        self._live_dead_last = 0.0
+        # notice НЕ перевзводим на попытке: иначе при продолжающемся dead он
+        # повторялся бы каждые ~15 с во время cooldown/backoff. Эпизод
+        # заканчивается здоровым probe или новой generation сессии.
+        self._recovery_note = "попытка выполнена" if ok else "попытка не удалась"
+        if isinstance(snapshot.get("liveness"), dict):
+            snapshot["liveness"]["recovery"] = self._recovery_view(
+                enabled, finished_mono, finished_wall
+            )
 
     # --- память сети ------------------------------------------------------
     def _apply_net(self, snapshot: dict[str, Any], moment: float) -> None:

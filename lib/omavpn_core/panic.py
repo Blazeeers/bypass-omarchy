@@ -3,7 +3,8 @@
 Гасит обходы по шагам и честно отчитывается, что удалось: ``done``,
 ``skipped`` (например, системная служба zapret требует прав — это не сбой) или
 ``failed``. Порядок зафиксирован: сначала VPN (вместе с ним уходит TUN), затем
-tg-ws-proxy, zapret, настройка автоподключения и проба прямого интернета.
+tg-ws-proxy, zapret, снятие автоподключения и быстрого локального
+восстановления, проба прямого интернета.
 
 Железные правила:
 
@@ -12,7 +13,9 @@ tg-ws-proxy, zapret, настройка автоподключения и про
   ``needs_privileges``, шаг становится ``skipped`` с причиной;
 * чужой системный прокси не трогаем: модуль не меняет ``gsettings`` и
   переменные окружения прокси — он вообще о них не знает;
-* ничего не удаляем: только останавливаем процессы и снимаем флаг автозапуска.
+* ничего не удаляем: только останавливаем процессы и снимаем флаги
+  автозапуска и быстрого восстановления (иначе «Отключить всё» отменилось бы
+  через несколько секунд).
 
 По умолчанию действия реальные (:func:`default_actions`), но выполняются лишь
 при явном вызове. В тестах передаётся словарь фейков.
@@ -145,19 +148,34 @@ def _run_guard(name: str, callback: Callable[[], Any] | None) -> dict[str, str]:
 
 
 def _disable_autoconnect(root: str | os.PathLike[str] | None) -> dict[str, str]:
-    """Снять флаг автозапуска, чтобы после аварии VPN не поднялся сам."""
+    """Снять автозапуск и быстрое восстановление: после аварии VPN не поднимается сам.
+
+    ``local_recovery`` — новый opt-in-флаг 5-секундного ремонта. Panic обязан
+    его снимать: иначе «Отключить всё» через несколько секунд отменилось бы
+    локальным восстановлением, хотя пользователь попросил тишины.
+    """
     try:
         # Чтение и запись — под одним межпроцессным локом: иначе CLI или
         # панель могли записать свой снимок между ними и вернуть true.
         with config.settings_lock(root):
             settings = config.load_settings(root).data
-            if not settings.get("autoconnect"):
-                return _step("settings", "done", "autoconnect уже выключен")
-            settings["autoconnect"] = False
+            changed: list[str] = []
+            if settings.get("autoconnect"):
+                settings["autoconnect"] = False
+                changed.append("autoconnect")
+            if settings.get("local_recovery"):
+                settings["local_recovery"] = False
+                changed.append("local_recovery")
+            if not changed:
+                return _step(
+                    "settings",
+                    "done",
+                    "автоподключение и быстрое восстановление уже выключены",
+                )
             config.save_settings(settings, root)
     except (config.SettingsError, OSError) as exc:
         return _step("settings", "failed", f"настройки не записаны: {exc}")
-    return _step("settings", "done", "autoconnect выключен")
+    return _step("settings", "done", f"выключено: {', '.join(changed)}")
 
 
 def _probe_step(probe: Callable[..., Any] | None) -> tuple[dict[str, str], bool | None]:
