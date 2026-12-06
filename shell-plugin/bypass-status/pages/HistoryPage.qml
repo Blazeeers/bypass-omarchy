@@ -1,4 +1,4 @@
-// Вкладка «История» (Ф6b): сводка, график уровня и лента переходов.
+// Вкладка «История» (Ф6b): сводка, полоса уровней и лента переходов.
 //
 // Данные: history.get {hours} → {ok, rows[], summary, history_summary}.
 // Строка истории: {at, level, verdict, vpn, node, items{id: state}};
@@ -49,11 +49,21 @@ Item {
 
   readonly property int feedLimit: 12
 
+  // Сегмент полосы уровней под курсором: -1 — курсора нет.
+  property int hoverIndex: -1
+  property var hoverRow: null
+
   implicitHeight: column.implicitHeight
 
   Component.onCompleted: root.load()
 
-  onRowsChanged: graph.requestPaint()
+  onRowsChanged: {
+    root.hoverIndex = -1
+    root.hoverRow = null
+    graph.requestPaint()
+  }
+
+  onHoverIndexChanged: graph.requestPaint()
 
   Connections {
     target: Backend
@@ -152,12 +162,108 @@ Item {
   }
 
   // --- уровни -----------------------------------------------------------
+  // Семантические цвета полосы: не от темы, чтобы ok и degraded не сливались.
+  readonly property color okTone: "#3FB950"
+  readonly property color warnTone: "#D29922"
+  readonly property color badTone: "#F85149"
+  readonly property color unknownTone: "#6E7681"
+
   function levelColor(level) {
     if (level === "ok") return root.accent
     if (level === "degraded") return root.warning
     if (level === "down") return root.urgent
     return root.muted
   }
+
+  // Цвет сегмента полосы и легенды (явный, не из темы).
+  function semanticColor(level) {
+    if (level === "ok") return root.okTone
+    if (level === "degraded") return root.warnTone
+    if (level === "down") return root.badTone
+    return root.unknownTone
+  }
+
+  function cssColor(color, alpha) {
+    return "rgba(" + Math.round(color.r * 255) + ","
+      + Math.round(color.g * 255) + "," + Math.round(color.b * 255) + ","
+      + Number(alpha) + ")"
+  }
+
+  // Время записи: в данных поле at, ts оставлен на случай старых снимков.
+  function rowTs(row) {
+    if (!row) return 0
+    var value = Number(row.at || row.ts || 0)
+    return value > 0 ? value : 0
+  }
+
+  // Геометрия сегмента: один столбик на запись, не уже 1 px.
+  function segmentBox(index, totalWidth) {
+    var n = root.rows.length
+    var step = totalWidth / Math.max(1, n)
+    var gap = n > 1 ? Math.min(Style.space(2), Math.max(1, step * 0.3)) : 0
+    var segW = n === 1 ? totalWidth : Math.max(1, step - gap)
+    var x = n === 1 ? 0 : index * step + (step - segW) / 2
+    x = Math.min(Math.max(0, x), Math.max(0, totalWidth - segW))
+    return { x: x, width: segW }
+  }
+
+  // Наведение: x → индекс сегмента.
+  function updateHover(x) {
+    var n = root.rows.length
+    if (n === 0 || x < 0 || graph.width <= 0) {
+      root.hoverIndex = -1
+      root.hoverRow = null
+      return
+    }
+    var index = Math.floor(x / (graph.width / n))
+    index = Math.max(0, Math.min(n - 1, index))
+    root.hoverIndex = index
+    root.hoverRow = root.rows[index]
+  }
+
+  readonly property int downCount: {
+    var count = 0
+    for (let i = 0; i < root.rows.length; i++)
+      if (String((root.rows[i] || {}).level || "") === "down") count++
+    return count
+  }
+
+  readonly property int degradedCount: {
+    var count = 0
+    for (let i = 0; i < root.rows.length; i++)
+      if (String((root.rows[i] || {}).level || "") === "degraded") count++
+    return count
+  }
+
+  // Окно сводки: summary.window_hours, затем summary.window, затем root.hours.
+  function windowHours() {
+    var value = root.metric("window_hours")
+    if (value === null || value === undefined) value = root.metric("window")
+    if (value === null || value === undefined || value === "") return root.hours
+    return Number(value)
+  }
+
+  function windowSummaryText() {
+    return "за " + root.windowHours() + " ч · сбоев: " + root.downCount
+      + " · замечаний: " + root.degradedCount
+  }
+
+  // Подпись сегмента под полосой: время — уровень, узел, проблемные проверки.
+  function hoverCaption() {
+    var row = root.hoverRow
+    if (!row) return ""
+    var parts = root.timeText(root.rowTs(row)) + " — "
+      + root.levelLabel(String(row.level || ""))
+    var node = root.rowNode(row)
+    if (node !== "") parts += ", " + node
+    var problems = root.failedItems(row)
+    if (problems !== "") parts += ", " + problems
+    return parts
+  }
+
+  readonly property real firstTs: root.rows.length > 0 ? root.rowTs(root.rows[0]) : 0
+  readonly property real lastTs: root.rows.length > 0
+    ? root.rowTs(root.rows[root.rows.length - 1]) : 0
 
   function levelLabel(level) {
     if (level === "ok") return "в порядке"
@@ -307,7 +413,9 @@ Item {
       }
     }
 
-    // --- график уровня --------------------------------------------------
+    // --- полоса уровней -------------------------------------------------
+    // Как health timeline: один столбик на запись, старые слева, новые
+    // справа. Цвет столбика — сам уровень, а не «худший на участке».
     Card {
       width: parent.width
       title: "Уровень"
@@ -316,110 +424,132 @@ Item {
       accent: root.accent
       urgent: root.urgent
 
+      // Легенда: цвета те же, что у сегментов полосы.
       Row {
         width: parent.width
-        spacing: Style.space(10)
+        spacing: Style.space(12)
 
         Repeater {
-          model: [{ level: "ok", label: "в порядке" },
+          model: [{ level: "ok", label: root.levelLabel("ok") },
                   { level: "degraded", label: "замечания" },
-                  { level: "down", label: "сбой" }]
+                  { level: "down", label: root.levelLabel("down") }]
 
-          delegate: Text {
+          delegate: Row {
+            id: legendItem
             required property var modelData
-            text: "■ " + String(modelData.label)
-            textFormat: Text.PlainText
-            color: root.levelColor(String(modelData.level))
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.caption
+            spacing: Style.space(2)
+
+            Text {
+              text: "■"
+              textFormat: Text.PlainText
+              color: root.semanticColor(String(legendItem.modelData.level))
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+            }
+
+            Text {
+              text: String(legendItem.modelData.label)
+              textFormat: Text.PlainText
+              color: root.fg
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+            }
           }
         }
       }
 
-      Canvas {
-        id: graph
+      Item {
         width: parent.width
-        height: Style.space(56)
-        onWidthChanged: requestPaint()
+        height: Style.space(28)
+        visible: root.rows.length > 0
 
-        onPaint: {
-          var ctx = getContext("2d")
-          ctx.reset()
-          var w = width
-          var h = height
-          if (w <= 0 || h <= 0) return
+        Canvas {
+          id: graph
+          anchors.fill: parent
+          onWidthChanged: requestPaint()
 
-          var pad = Style.space(3)
-          var plotH = Math.max(1, h - pad * 2)
+          onPaint: {
+            var ctx = getContext("2d")
+            ctx.reset()
+            var w = width
+            var h = height
+            var n = root.rows.length
+            if (w <= 0 || h <= 0 || n === 0) return
 
-          ctx.strokeStyle = "rgba(" + Math.round(root.fg.r * 255) + ","
-            + Math.round(root.fg.g * 255) + "," + Math.round(root.fg.b * 255) + ",0.12)"
-          ctx.lineWidth = 1
-          for (var g = 0; g <= 2; g++) {
-            var gy = pad + plotH * g / 2
-            ctx.beginPath()
-            ctx.moveTo(0, gy)
-            ctx.lineTo(w, gy)
-            ctx.stroke()
-          }
+            var pad = Style.space(2)
+            var barH = Math.max(1, h - pad * 2)
 
-          var points = root.rows
-          var n = points.length
-          if (n === 0) return
+            // Дорожка под сегментами: зазоры читаются как «пусто», не как фон.
+            ctx.fillStyle = root.cssColor(root.fg, 0.06)
+            ctx.fillRect(0, pad, w, barH)
 
-          function xAt(index) {
-            return n <= 1 ? w / 2 : (index / (n - 1)) * w
-          }
-          // ok — низ, down — верх: рост уровня виден как подъём линии.
-          function yAt(rank) {
-            return pad + plotH - (rank / 2) * plotH
-          }
-          function colorOf(level, alpha) {
-            var value = root.levelColor(level)
-            return "rgba(" + Math.round(value.r * 255) + ","
-              + Math.round(value.g * 255) + "," + Math.round(value.b * 255) + "," + alpha + ")"
-          }
-
-          var previousRank = -1
-          var previousLevel = ""
-          for (var i = 0; i < n; i++) {
-            var row = points[i] || ({})
-            var rank = root.levelRank(String(row.level || ""))
-            var level = String(row.level || "")
-            if (rank < 0) {
-              previousRank = -1
-              previousLevel = ""
-              continue
+            for (let i = 0; i < n; i++) {
+              let row = root.rows[i] || ({})
+              let box = root.segmentBox(i, w)
+              let alpha = i === root.hoverIndex ? 1 : 0.92
+              ctx.fillStyle = root.cssColor(
+                root.semanticColor(String(row.level || "")), alpha)
+              ctx.fillRect(Math.round(box.x), pad,
+                Math.max(1, Math.round(box.width)), barH)
             }
-            if (previousRank >= 0) {
-              var worse = rank > previousRank ? level : previousLevel
-              ctx.beginPath()
-              ctx.moveTo(xAt(i - 1), yAt(previousRank))
-              ctx.lineTo(xAt(i), yAt(previousRank))
-              ctx.lineTo(xAt(i), yAt(rank))
-              ctx.strokeStyle = colorOf(worse, 0.9)
-              ctx.lineWidth = 1.6
-              ctx.lineJoin = "round"
-              ctx.stroke()
-            }
-            ctx.beginPath()
-            ctx.arc(xAt(i), yAt(rank), 1.8, 0, Math.PI * 2)
-            ctx.fillStyle = colorOf(level, 1)
-            ctx.fill()
-            previousRank = rank
-            previousLevel = level
-          }
 
-          if (n === 1) {
-            var single = String((points[0] || {}).level || "")
-            if (single !== "") {
-              ctx.beginPath()
-              ctx.arc(w / 2, yAt(root.levelRank(single)), 2.4, 0, Math.PI * 2)
-              ctx.fillStyle = colorOf(single, 1)
-              ctx.fill()
+            // Рамка вокруг сегмента под курсором.
+            if (root.hoverIndex >= 0 && root.hoverIndex < n) {
+              let hoverBox = root.segmentBox(root.hoverIndex, w)
+              ctx.strokeStyle = root.cssColor(root.fg, 0.85)
+              ctx.lineWidth = 1
+              ctx.strokeRect(Math.round(hoverBox.x) + 0.5, pad + 0.5,
+                Math.max(1, Math.round(hoverBox.width) - 1), barH - 1)
             }
           }
         }
+
+        MouseArea {
+          anchors.fill: parent
+          acceptedButtons: Qt.NoButton
+          hoverEnabled: true
+          onPositionChanged: (mouse) => root.updateHover(mouse.x)
+          onExited: root.updateHover(-1)
+        }
+      }
+
+      // Ось времени: слева самая старая запись, справа самая новая.
+      Item {
+        width: parent.width
+        height: Math.max(axisStart.implicitHeight, axisEnd.implicitHeight)
+        visible: root.rows.length > 0
+
+        Text {
+          id: axisStart
+          anchors.left: parent.left
+          text: root.timeText(root.firstTs)
+          textFormat: Text.PlainText
+          color: root.dim
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+        }
+
+        Text {
+          id: axisEnd
+          anchors.right: parent.right
+          text: root.timeText(root.lastTs)
+          textFormat: Text.PlainText
+          color: root.dim
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+        }
+      }
+
+      // Подпись: под курсором — запись, иначе сводка по окну.
+      Text {
+        width: parent.width
+        visible: root.rows.length > 0
+        text: root.hoverRow ? root.hoverCaption() : root.windowSummaryText()
+        textFormat: Text.PlainText
+        color: root.fg
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.bodySmall
+        elide: Text.ElideRight
       }
 
       Text {
