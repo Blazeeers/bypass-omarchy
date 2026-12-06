@@ -1075,26 +1075,42 @@ def health_items(app: str, cli: str) -> tuple[list, dict]:
                                 if not ds_code else
                                 "HTTP " + str(ds_code) + " — сервис сломан"})
 
-    # --- Telegram API (через HTTP-прокси VPN, если он включён) --------------
-    proxy = f"http://127.0.0.1:{_proxy_port(app)}" if v.get("running") else ""
-    tg_code, _, _ = _http("https://api.telegram.org/", 10, proxy)
-    data["telegram"] = {"code": tg_code, "proxy": bool(proxy)}
-    if _responsive(tg_code):
-        tg_state, tg_detail = "ok", "HTTP " + str(tg_code) + (" · через прокси VPN" if proxy else "")
-    elif v.get("running"):
-        # Ответ 5xx — это ответ, а не «нет ответа»: раньше 502 через прокси
-        # писался как «нет ответа через прокси VPN», и причину искали не там.
+    # --- Telegram API и tg-ws-мост ----------------------------------------
+    # Telegram у пользователя идёт через локальный tg-ws-мост (если он поднят):
+    # тогда недоступность api.telegram.org через выход VPN ничего не значит и
+    # не должна красить health/FSM. Статус моста нужен раньше пробы.
+    tg = tgwsproxy_status()
+    tgws_on = bool(tg.get("listening"))
+    running = bool(v.get("running"))
+    mode = str(v.get("mode") or "")
+    use_proxy = running and mode == "proxy"
+    proxy = f"http://127.0.0.1:{_proxy_port(app)}" if use_proxy else ""
+    if tgws_on:
+        # Реальный путь Telegram — мост; api через выход VPN не пробуем
+        # (это и 10 с лишнего ждёт, и флапает по нодам).
+        tg_code = 0
+    else:
+        tg_code, _, _ = _http("https://api.telegram.org/", 10, proxy)
+    data["telegram"] = {"code": tg_code, "proxy": bool(proxy), "mode": mode,
+                        "tgws": tgws_on}
+    via = " · через HTTP-прокси VPN" if use_proxy else (" · через туннель" if running else "")
+    if tgws_on:
+        tg_state = "ok"
+        tg_detail = "работает через tg-ws (порт " + str(tg.get("port")) + ")"
+    elif _responsive(tg_code):
+        tg_state, tg_detail = "ok", "HTTP " + str(tg_code) + via
+    elif running:
+        # Ответ 5xx — это ответ, а не «нет ответа».
         tg_state = "bad"
-        tg_detail = ("через прокси VPN ответ HTTP " + str(tg_code) + " — сервер ошибся"
-                     if tg_code else "нет ответа через прокси VPN")
+        tg_detail = ("ответ HTTP " + str(tg_code) + via + " — сервер ошибся"
+                     if tg_code else "нет ответа" + via)
     else:
         # без VPN Bot API в РФ и не должен открываться — это не поломка
         tg_state, tg_detail = "idle", "нет ответа (нужен VPN — включится при подключении)"
     items.append({"id": "telegram", "name": "Telegram API",
                   "state": tg_state, "detail": tg_detail})
 
-    # --- tg-ws-proxy --------------------------------------------------------
-    tg = tgwsproxy_status()
+    # --- tg-ws-proxy (статус уже снят выше) -------------------------------
     data["tgwsproxy"] = tg
     churn = tg.get("churn") or {}
     detail = ("порт " + str(tg.get("port")) + " слушает") if tg.get("listening") \
