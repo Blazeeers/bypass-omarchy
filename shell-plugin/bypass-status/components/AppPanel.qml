@@ -22,17 +22,24 @@ KeyboardPanel {
   property var snapshot: ({})
   property int currentIndex: 0
 
+  // Демо-данные профилей: если заданы, вкладка «Профили» работает без агента.
+  property var profilesPreview: null
+
   signal closed()
   signal settingsRequested()
 
-  readonly property int settingsIndex: 1
+  readonly property int settingsIndex: 2
   readonly property var tabs: [
     { id: "dashboard", label: "Главная" },
+    { id: "profiles", label: "Профили" },
     { id: "settings", label: "Настройки" }
   ]
-  readonly property var pages: [root.dashboardPage, root.settingsPage]
+  readonly property var pages: [root.dashboardPage, root.profilesPage, root.settingsPage]
   readonly property Component dashboardPage: Component {
     DashboardPage { snapshot: root.snapshot }
+  }
+  readonly property Component profilesPage: Component {
+    ProfilesPage { previewModel: root.profilesPreview }
   }
   readonly property Component settingsPage: Component {
     SettingsPage { snapshot: root.snapshot }
@@ -60,7 +67,8 @@ KeyboardPanel {
     }
     onTextKey: function(text) {
       if (text === "1") root.selectTab(0)
-      else if (text === "2") root.selectTab(root.settingsIndex)
+      else if (text === "2") root.selectTab(1)
+      else if (text === "3") root.selectTab(root.settingsIndex)
     }
   }
 
