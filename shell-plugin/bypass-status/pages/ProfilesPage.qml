@@ -1,17 +1,23 @@
 pragma ComponentBehavior: Bound
 
-// Вкладка «Профили» (Ф3b): шаблоны, список профилей, включение/снятие.
+// Вкладка «Профили» (Ф3b, переделка): компактная шапка, карточки в столбец,
+// своя форма профиля, экспорт/импорт JSON и шаблоны в выпадашке.
 //
-// Данные — profile.template (без id отдаёт все 10 шаблонов) и profile.list;
-// действия — profile.create/update/delete, а apply/remove живут в
-// ProfileCard. Своих таймеров и опросов нет: страница спрашивает список при
-// открытии и после каждого изменения.
+// Данные — profile.template (без id отдаёт все шаблоны) и profile.list;
+// запись — profile.create/update/delete, включение — profile.apply/remove.
+// Все вызовы идут отсюда: ProfileCard только показывает и отдаёт сигналы,
+// поэтому у списка один владелец состояния и один кэш.
+//
+// Экспорт собирается в QML из текущего списка и кладётся в буфер через
+// Quickshell.clipboardText; импорт разбирает JSON, пропускает дубликаты по
+// имени и пересечению доменов и создаёт остальное по одному.
 //
 // previewModel — демо-режим: {templates, profiles} подставляются вместо
 // invoke, правки меняют только локальный список. Ни агента, ни маршрутов
 // демо не трогает.
 import QtQuick
 import QtQuick.Controls
+import Quickshell
 import qs.Commons
 import qs.Commons as Commons
 import "../components"
@@ -24,28 +30,59 @@ Item {
 
   property var templates: []
   property var profiles: []
-  // id шаблона, который сейчас создаётся ("" — ничего не в работе).
-  property var templateBusy: ""
   property bool loading: false
   property string loadError: ""
   property string notice: ""
 
-  // Удаление и правка — по одному за раз, с явным подтверждением.
+  // Действие по одной карточке (apply/remove) и его ошибка.
+  property string actionId: ""
+  property string actionError: ""
+  property string actionErrorId: ""
+
+  // Удаление с подтверждением — по одному за раз.
   property string pendingDelete: ""
   property bool deleteBusy: false
-  property string editId: ""
-  property string editName: ""
-  property string editPath: "direct"
-  property string editDomains: ""
-  property string editError: ""
-  property bool editBusy: false
+
+  // Форма «добавить/изменить»: formId === "" — создание.
+  property bool formOpen: false
+  property string formId: ""
+  property string formName: ""
+  property string formKind: "game"
+  property string formPath: "direct"
+  property string formDomains: ""
+  property string formError: ""
+  property bool formBusy: false
+
+  property bool templatesOpen: false
+
+  // Экспорт/импорт.
+  property bool transferOpen: false
+  property string exportText: ""
+  property string importText: ""
+  property string transferReport: ""
+  property bool importBusy: false
+  property var importQueue: []
+  property int importAdded: 0
+  property int importSkipped: 0
+  property var importErrors: []
+
+  readonly property var kinds: [
+    { id: "game", label: "игра", glyph: "◈" },
+    { id: "stream", label: "стрим", glyph: "▷" },
+    { id: "voice", label: "голос", glyph: "◎" },
+    { id: "video", label: "видео", glyph: "▣" },
+    { id: "launcher", label: "лаунчер", glyph: "⌷" }
+  ]
+  readonly property var paths: [
+    { id: "direct", label: "напрямую" },
+    { id: "proxy", label: "через VPN" }
+  ]
 
   readonly property bool preview: root.previewModel !== null
     && root.previewModel !== undefined && typeof root.previewModel === "object"
   readonly property int enabledCount: root.countEnabled()
-  readonly property int processOnlyCount: root.countProcessOnly()
-  readonly property bool actionLocked: root.editId !== "" || root.pendingDelete !== ""
-    || root.deleteBusy || root.editBusy || root.templateBusy !== ""
+  readonly property bool actionLocked: root.actionId !== "" || root.formBusy
+    || root.deleteBusy || root.importBusy
 
   readonly property string fontFamily: Style.font.family
   readonly property color fg: Commons.Color.foreground
@@ -55,18 +92,103 @@ Item {
   readonly property color muted: Commons.Color.muted
   readonly property color dim: Qt.darker(root.fg, 1.55)
   readonly property color hairline: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.12)
+  readonly property color hoverFill: Style.hoverFillFor(root.fg, root.accent)
 
   readonly property string summary: {
     if (root.loading) return "загружаю…"
-    if (root.profiles.length === 0) return "профилей нет"
-    var text = root.profiles.length + " " + root.plural(root.profiles.length)
-    if (root.enabledCount > 0) text += " · включено " + root.enabledCount
-    if (root.processOnlyCount > 0) text += " · " + root.processOnlyCount
-      + " " + (root.processOnlyCount === 1 ? "требует" : "требуют") + " процессных правил"
-    return text
+    if (root.profiles.length === 0) return "пока пусто"
+    return root.profiles.length + " " + root.plural(root.profiles.length)
+      + " · включено " + root.enabledCount
   }
+  readonly property string formTitle: root.formId === ""
+    ? "Новый профиль" : "Правка профиля"
 
   implicitHeight: column.implicitHeight
+
+  // --- встроенные элементы интерфейса -----------------------------------
+  component ActionButton: Rectangle {
+    id: action
+    property string label: ""
+    property bool primary: false
+    signal activated()
+
+    implicitWidth: Math.max(Style.space(72), actionLabel.implicitWidth + Style.space(18))
+    implicitHeight: Style.space(26)
+    width: implicitWidth
+    height: implicitHeight
+    radius: Style.cornerRadius > 0 ? Style.space(7) : 0
+    color: action.primary
+      ? Style.selectedFillFor(Commons.Color.foreground, Commons.Color.accent)
+      : (actionHover.containsMouse && action.enabled
+         ? Style.hoverFillFor(Commons.Color.foreground, Commons.Color.accent)
+         : "transparent")
+    border.width: action.primary ? 0 : 1
+    border.color: Qt.rgba(Commons.Color.foreground.r, Commons.Color.foreground.g,
+                          Commons.Color.foreground.b, 0.16)
+    opacity: action.enabled ? 1 : 0.5
+
+    Behavior on color { ColorAnimation { duration: Style.duration(120) } }
+
+    Text {
+      id: actionLabel
+      anchors.centerIn: parent
+      text: action.label
+      textFormat: Text.PlainText
+      color: action.primary ? Commons.Color.accent : Commons.Color.foreground
+      font.family: Style.font.family
+      font.pixelSize: Style.font.bodySmall
+      font.bold: action.primary
+    }
+
+    MouseArea {
+      id: actionHover
+      anchors.fill: parent
+      enabled: action.enabled
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onClicked: action.activated()
+    }
+  }
+
+  component ChoiceChip: Rectangle {
+    id: chip
+    property string label: ""
+    property bool current: false
+    signal chosen()
+
+    width: chipText.implicitWidth + Style.space(16)
+    height: Style.space(23)
+    radius: Style.cornerRadius > 0 ? Style.space(6) : 0
+    color: chip.current
+      ? Style.selectedFillFor(Commons.Color.foreground, Commons.Color.accent)
+      : (chipHover.containsMouse
+         ? Style.hoverFillFor(Commons.Color.foreground, Commons.Color.accent)
+         : "transparent")
+    border.width: 1
+    border.color: chip.current
+      ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g,
+                Commons.Color.accent.b, 0.75)
+      : Qt.rgba(Commons.Color.foreground.r, Commons.Color.foreground.g,
+                Commons.Color.foreground.b, 0.16)
+
+    Text {
+      id: chipText
+      anchors.centerIn: parent
+      text: chip.label
+      textFormat: Text.PlainText
+      color: chip.current ? Commons.Color.accent : Commons.Color.foreground
+      font.family: Style.font.family
+      font.pixelSize: Style.font.caption
+    }
+
+    MouseArea {
+      id: chipHover
+      anchors.fill: parent
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onClicked: chip.chosen()
+    }
+  }
 
   // --- служебные --------------------------------------------------------
   function plural(count) {
@@ -81,14 +203,6 @@ Item {
     var count = 0
     for (let i = 0; i < root.profiles.length; i++) {
       if (root.profiles[i] && root.profiles[i].enabled === true) count += 1
-    }
-    return count
-  }
-
-  function countProcessOnly() {
-    var count = 0
-    for (let i = 0; i < root.profiles.length; i++) {
-      if (root.profiles[i] && root.profiles[i].process_only === true) count += 1
     }
     return count
   }
@@ -108,9 +222,8 @@ Item {
   function withChanges(changes) {
     var list = []
     for (let i = 0; i < root.profiles.length; i++) {
-      let source = root.profiles[i]
       let copy = {}
-      for (const key in source) copy[key] = source[key]
+      for (const key in root.profiles[i]) copy[key] = root.profiles[i][key]
       if (changes[String(copy.id)] !== undefined) {
         let patch = changes[String(copy.id)]
         for (const key in patch) copy[key] = patch[key]
@@ -121,13 +234,25 @@ Item {
   }
 
   function parseDomains(text) {
-    var parts = String(text || "").split(",")
+    var parts = String(text || "").split(/[\s,;]+/)
     var result = []
     for (let i = 0; i < parts.length; i++) {
-      let domain = parts[i].trim().toLowerCase()
+      let domain = parts[i].trim().toLowerCase().replace(/\.+$/, "")
       if (domain !== "" && result.indexOf(domain) < 0) result.push(domain)
     }
     return result
+  }
+
+  function validDomain(value) {
+    return /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$/
+      .test(String(value || ""))
+  }
+
+  function kindLabel(value) {
+    for (let i = 0; i < root.kinds.length; i++) {
+      if (root.kinds[i].id === String(value)) return root.kinds[i].label
+    }
+    return String(value || "профиль")
   }
 
   // --- загрузка ---------------------------------------------------------
@@ -173,16 +298,58 @@ Item {
     root.profiles = Array.isArray(model.profiles) ? model.profiles : []
     root.loading = false
     console.log("ProfilesPage preview: profiles=" + root.profiles.length
-      + " process_only=" + root.processOnlyCount + " templates=" + root.templates.length)
+      + " enabled=" + root.enabledCount + " templates=" + root.templates.length)
   }
 
-  // --- создание ---------------------------------------------------------
+  // --- тумблер (apply/remove) -------------------------------------------
+  function toggleProfile(id, enabled) {
+    if (root.actionLocked) return
+    root.notice = ""
+    root.actionError = ""
+    root.actionErrorId = ""
+    if (root.preview) {
+      let patch = {}
+      patch[String(id)] = { enabled: enabled }
+      root.profiles = root.withChanges(patch)
+      root.notice = enabled
+        ? "«" + root.nameOf(id) + "» включён — домены уведены на его маршрут"
+        : "«" + root.nameOf(id) + "» выключен — маршруты профиля сняты"
+      return
+    }
+    root.actionId = String(id)
+    Backend.invoke(enabled ? "profile.apply" : "profile.remove", { id: String(id) },
+      function(result, error) {
+        root.actionId = ""
+        if (error) {
+          root.actionError = error
+          root.actionErrorId = String(id)
+          return
+        }
+        if (result && result.ok === false) {
+          let code = String(result.error || "")
+          if (code === "unsupported_process_rules") {
+            root.actionError = "нужны процессные правила — недоступно"
+          } else {
+            root.actionError = code !== "" ? code : "профиль не изменён"
+          }
+          root.actionErrorId = String(id)
+          return
+        }
+        root.notice = enabled
+          ? "«" + root.nameOf(id) + "» включён"
+          : "«" + root.nameOf(id) + "» выключен"
+        root.loadProfiles()
+      })
+  }
+
+  // --- шаблоны ----------------------------------------------------------
   function createFromTemplate(tpl) {
     if (root.loading || root.actionLocked) return
     var templateId = String(tpl.id || "")
     if (templateId === "") return
     root.notice = ""
     root.loadError = ""
+    root.templatesOpen = false
     if (root.preview) {
       let used = {}
       for (let i = 0; i < root.profiles.length; i++) used[String(root.profiles[i].id)] = true
@@ -207,11 +374,9 @@ Item {
       root.notice = "демо: профиль «" + String(tpl.name || templateId) + "» добавлен"
       return
     }
-    root.templateBusy = templateId
     Backend.invoke("profile.create",
       { template: templateId, name: String(tpl.name || templateId) },
       function(result, error) {
-        root.templateBusy = ""
         if (error) {
           root.loadError = error
           return
@@ -227,24 +392,124 @@ Item {
       })
   }
 
-  // --- включение --------------------------------------------------------
-  function onToggled(id, enabled) {
-    root.notice = enabled
-      ? "«" + root.nameOf(id) + "» включён — домены уведены на его маршрут"
-      : "«" + root.nameOf(id) + "» выключен — маршруты профиля сняты"
-    if (!root.preview) {
-      root.loadProfiles()
+  // --- форма ------------------------------------------------------------
+  function openCreate() {
+    root.pendingDelete = ""
+    root.transferOpen = false
+    root.templatesOpen = false
+    root.formId = ""
+    root.formName = ""
+    root.formKind = "game"
+    root.formPath = "direct"
+    root.formDomains = ""
+    root.formError = ""
+    root.formOpen = true
+  }
+
+  function openEdit(profile) {
+    if (!profile) return
+    root.pendingDelete = ""
+    root.transferOpen = false
+    root.formId = String(profile.id || "")
+    root.formName = String(profile.name || "")
+    root.formKind = String(profile.kind || "game")
+    root.formPath = String(profile.path || "direct")
+    root.formDomains = (Array.isArray(profile.domains) ? profile.domains : []).join(", ")
+    root.formError = ""
+    root.formOpen = true
+  }
+
+  function closeForm() {
+    if (root.formBusy) return
+    root.formOpen = false
+    root.formError = ""
+  }
+
+  function uniqueId(base) {
+    var used = {}
+    for (let i = 0; i < root.profiles.length; i++) used[String(root.profiles[i].id)] = true
+    var key = String(base || "profile")
+    if (!used[key]) return key
+    var suffix = 2
+    while (used[key + "-" + suffix]) suffix += 1
+    return key + "-" + suffix
+  }
+
+  function saveForm() {
+    if (root.formBusy) return
+    var name = root.formName.trim()
+    if (name === "") {
+      root.formError = "имя профиля не должно быть пустым"
       return
     }
-    var patch = {}
-    patch[String(id)] = { enabled: enabled }
-    root.profiles = root.withChanges(patch)
+    var domains = root.parseDomains(root.formDomains)
+    for (let i = 0; i < domains.length; i++) {
+      if (!root.validDomain(domains[i])) {
+        root.formError = "домен «" + domains[i] + "» не похож на домен: нужен вид example.com"
+        return
+      }
+    }
+    root.formError = ""
+    if (root.preview) {
+      let list = root.profiles.slice()
+      if (root.formId === "") {
+        list.push({
+          id: root.uniqueId(root.formKind + "-" + name.toLowerCase().replace(/\s+/g, "-")),
+          name: name, kind: root.formKind, path: root.formPath, domains: domains,
+          process_only: domains.length === 0, builtin: false, enabled: false
+        })
+      } else {
+        for (let i = 0; i < list.length; i++) {
+          if (String(list[i].id) !== root.formId) continue
+          let copy = {}
+          for (const key in list[i]) copy[key] = list[i][key]
+          copy.name = name
+          copy.kind = root.formKind
+          copy.path = root.formPath
+          copy.domains = domains
+          copy.process_only = domains.length === 0
+          copy.builtin = false
+          list[i] = copy
+        }
+      }
+      root.profiles = list
+      root.notice = "демо: профиль «" + name + "» сохранён"
+      root.formOpen = false
+      return
+    }
+    root.formBusy = true
+    var params = root.formId === ""
+      ? { name: name, kind: root.formKind, path: root.formPath, domains: domains }
+      : { id: root.formId, name: name, kind: root.formKind, path: root.formPath,
+          domains: domains }
+    Backend.invoke(root.formId === "" ? "profile.create" : "profile.update", params,
+      function(result, error) {
+        root.formBusy = false
+        if (error) {
+          root.formError = error
+          return
+        }
+        if (result && result.ok === false) {
+          let code = String(result.error || "")
+          if (code === "profile_active") {
+            root.formError = "сначала выключите профиль: его маршруты сейчас активны"
+          } else {
+            root.formError = code !== "" ? code : "профиль не сохранён"
+          }
+          return
+        }
+        root.formOpen = false
+        root.notice = root.formId === ""
+          ? "профиль «" + name + "» создан — включите его тумблером"
+          : "профиль «" + name + "» сохранён"
+        root.loadProfiles()
+      })
   }
 
   // --- удаление ---------------------------------------------------------
   function requestDelete(id) {
-    root.editId = ""
-    root.editError = ""
+    if (root.actionLocked) return
+    root.formOpen = false
     root.pendingDelete = String(id)
   }
 
@@ -279,61 +544,206 @@ Item {
     })
   }
 
-  // --- правка -----------------------------------------------------------
-  function startEdit(id) {
-    var item = root.findProfile(id)
-    if (!item) return
-    root.pendingDelete = ""
-    root.editId = String(id)
-    root.editName = String(item.name || "")
-    root.editPath = String(item.path || "direct")
-    root.editDomains = (Array.isArray(item.domains) ? item.domains : []).join(", ")
-    root.editError = ""
-  }
-
-  function cancelEdit() {
-    root.editId = ""
-    root.editError = ""
-  }
-
-  function saveEdit() {
-    var id = root.editId
-    if (id === "" || root.editBusy) return
-    var name = root.editName.trim()
-    if (name === "") {
-      root.editError = "имя профиля не должно быть пустым"
-      return
-    }
-    var domains = root.parseDomains(root.editDomains)
-    root.editError = ""
-    if (root.preview) {
-      let patch = {}
-      patch[id] = { name: name, path: root.editPath, domains: domains }
-      root.profiles = root.withChanges(patch)
-      root.notice = "демо: профиль «" + name + "» сохранён"
-      root.editId = ""
-      return
-    }
-    root.editBusy = true
-    Backend.invoke("profile.update",
-      { id: id, name: name, path: root.editPath, domains: domains },
-      function(result, error) {
-        root.editBusy = false
-        if (error) {
-          root.editError = error
-          return
-        }
-        if (result && result.ok === false) {
-          let code = String(result.error || "")
-          root.editError = code === "profile_active"
-            ? "сначала выключите профиль: его маршруты сейчас активны"
-            : (code !== "" ? code : "профиль не сохранён")
-          return
-        }
-        root.editId = ""
-        root.notice = "профиль «" + name + "» сохранён"
-        root.loadProfiles()
+  // --- экспорт/импорт ---------------------------------------------------
+  function exportProfiles() {
+    var list = []
+    for (let i = 0; i < root.profiles.length; i++) {
+      let item = root.profiles[i]
+      list.push({
+        name: String(item.name || ""),
+        kind: String(item.kind || "game"),
+        path: String(item.path || "direct"),
+        domains: Array.isArray(item.domains) ? item.domains.slice() : [],
+        process_only: item.process_only === true
       })
+    }
+    root.exportText = JSON.stringify({ version: 1, profiles: list }, null, 2)
+    Quickshell.clipboardText = root.exportText
+    root.transferReport = list.length === 0
+      ? "профилей нет — экспорт пустой"
+      : "скопировано в буфер: " + list.length + " " + root.plural(list.length)
+    root.notice = root.transferReport
+  }
+
+  function copyExport() {
+    if (root.exportText === "") root.exportProfiles()
+    else {
+      Quickshell.clipboardText = root.exportText
+      root.transferReport = "JSON ещё раз скопирован в буфер"
+    }
+  }
+
+  function pasteImport() {
+    var text = String(Quickshell.clipboardText || "")
+    if (text.trim() === "") {
+      root.transferReport = "в буфере нет текста"
+      return
+    }
+    root.importText = text
+    root.transferReport = "JSON вставлен из буфера — проверьте и нажмите «Импорт»"
+  }
+
+  function parseImport(text) {
+    var raw = String(text || "").trim()
+    if (raw === "") return { ok: false, error: "поле пустое — вставьте JSON профилей" }
+    var data = null
+    try {
+      data = JSON.parse(raw)
+    } catch (e) {
+      return { ok: false, error: "JSON не разобран: " + String(e.message || e) }
+    }
+    var list = Array.isArray(data) ? data
+      : (data && Array.isArray(data.profiles) ? data.profiles : null)
+    if (!list) {
+      return { ok: false,
+               error: "нужен массив профилей или объект {\"profiles\": [...]}" }
+    }
+    var items = []
+    var bad = []
+    for (let i = 0; i < list.length; i++) {
+      let source = list[i]
+      let line = "строка " + (i + 1)
+      if (!source || typeof source !== "object" || Array.isArray(source)) {
+        bad.push(line + ": не объект профиля")
+        continue
+      }
+      let name = String(source.name || "").trim()
+      if (name === "") {
+        bad.push(line + ": нет имени")
+        continue
+      }
+      let kind = String(source.kind || "game").trim().toLowerCase()
+      let kindOk = false
+      for (let k = 0; k < root.kinds.length; k++) {
+        if (root.kinds[k].id === kind) kindOk = true
+      }
+      if (!kindOk) {
+        bad.push(line + ": неизвестный вид «" + kind + "»")
+        continue
+      }
+      let path = String(source.path || "direct").trim().toLowerCase()
+      if (path !== "direct" && path !== "proxy") {
+        bad.push(line + ": маршрут должен быть direct или proxy")
+        continue
+      }
+      let rawDomains = source.domains === undefined ? [] : source.domains
+      if (!Array.isArray(rawDomains)) {
+        bad.push(line + ": domains должен быть массивом")
+        continue
+      }
+      let domains = []
+      let domainBad = ""
+      for (let d = 0; d < rawDomains.length; d++) {
+        let domain = String(rawDomains[d] || "").trim().toLowerCase().replace(/\.+$/, "")
+        if (domain === "") continue
+        if (!root.validDomain(domain)) {
+          domainBad = domain
+          break
+        }
+        if (domains.indexOf(domain) < 0) domains.push(domain)
+      }
+      if (domainBad !== "") {
+        bad.push(line + ": домен «" + domainBad + "» не похож на домен")
+        continue
+      }
+      items.push({ name: name, kind: kind, path: path, domains: domains })
+    }
+    return { ok: true, items: items, bad: bad }
+  }
+
+  function duplicateOf(item) {
+    var name = String(item.name || "").trim().toLowerCase()
+    var keys = {}
+    for (let i = 0; i < item.domains.length; i++) keys[item.domains[i]] = true
+    for (let i = 0; i < root.profiles.length; i++) {
+      let existing = root.profiles[i]
+      if (String(existing.name || "").trim().toLowerCase() === name) {
+        return "имя уже есть"
+      }
+      let domains = Array.isArray(existing.domains) ? existing.domains : []
+      for (let d = 0; d < domains.length; d++) {
+        if (keys[String(domains[d])] === true) {
+          return "домены пересекаются с «" + String(existing.name || existing.id) + "»"
+        }
+      }
+    }
+    return ""
+  }
+
+  function startImport() {
+    if (root.importBusy) return
+    root.transferReport = ""
+    var parsed = root.parseImport(root.importText)
+    if (!parsed.ok) {
+      root.transferReport = parsed.error
+      return
+    }
+    if (parsed.items.length === 0) {
+      root.transferReport = "в JSON нет пригодных профилей"
+        + (parsed.bad.length > 0 ? "\n" + parsed.bad.join("\n") : "")
+      return
+    }
+    root.importAdded = 0
+    root.importSkipped = 0
+    root.importErrors = parsed.bad.slice()
+    root.importQueue = parsed.items.slice()
+    root.importBusy = true
+    root.transferReport = "импортирую…"
+    root.importNext()
+  }
+
+  function importNext() {
+    if (root.importQueue.length === 0) {
+      root.finishImport()
+      return
+    }
+    var item = root.importQueue[0]
+    root.importQueue = root.importQueue.slice(1)
+    var duplicate = root.duplicateOf(item)
+    if (duplicate !== "") {
+      root.importSkipped += 1
+      root.importErrors.push("пропущен «" + item.name + "»: " + duplicate)
+      root.importNext()
+      return
+    }
+    if (root.preview) {
+      let list = root.profiles.slice()
+      list.push({
+        id: root.uniqueId(item.kind + "-" + item.name.toLowerCase().replace(/\s+/g, "-")),
+        name: item.name, kind: item.kind, path: item.path, domains: item.domains.slice(),
+        process_only: item.domains.length === 0, builtin: false, enabled: false
+      })
+      root.profiles = list
+      root.importAdded += 1
+      root.importNext()
+      return
+    }
+    Backend.invoke("profile.create",
+      { name: item.name, kind: item.kind, path: item.path, domains: item.domains },
+      function(result, error) {
+        if (error) {
+          root.importErrors.push(item.name + ": " + error)
+        } else if (result && result.ok === false) {
+          root.importErrors.push(item.name + ": " + String(result.error || "не создан"))
+        } else {
+          root.importAdded += 1
+          let created = (result && result.profile) ? result.profile : null
+          if (created) root.profiles = root.profiles.concat([created])
+        }
+        root.importNext()
+      })
+  }
+
+  function finishImport() {
+    root.importBusy = false
+    var parts = ["добавлено: " + root.importAdded]
+    if (root.importSkipped > 0) parts.push("пропущено: " + root.importSkipped)
+    if (root.importErrors.length > 0) parts.push("ошибок: " + root.importErrors.length)
+    root.transferReport = parts.join(" · ")
+      + (root.importErrors.length > 0 ? "\n" + root.importErrors.join("\n") : "")
+    root.notice = "импорт: добавлено " + root.importAdded
+      + ", пропущено " + root.importSkipped
+    if (!root.preview && root.importAdded > 0) root.loadProfiles()
   }
 
   Component.onCompleted: root.load()
@@ -350,12 +760,13 @@ Item {
     }
   }
 
-  // --- оформление -------------------------------------------------------
+  // --- разметка ---------------------------------------------------------
   Column {
     id: column
     width: parent.width
     spacing: Style.space(10)
 
+    // Шапка: заголовок, сводка, действия.
     Item {
       width: parent.width
       height: Style.space(24)
@@ -375,32 +786,39 @@ Item {
       Text {
         anchors.left: heading.right
         anchors.leftMargin: Style.space(8)
+        anchors.right: parent.right
         anchors.verticalCenter: parent.verticalCenter
         text: root.summary
         textFormat: Text.PlainText
         color: root.dim
         font.family: root.fontFamily
         font.pixelSize: Style.font.caption
+        horizontalAlignment: Text.AlignRight
         elide: Text.ElideRight
       }
+    }
 
-      Text {
-        anchors.right: parent.right
-        anchors.verticalCenter: parent.verticalCenter
-        text: "обновить"
-        textFormat: Text.PlainText
-        color: reloadHover.containsMouse ? root.accent : root.dim
-        font.family: root.fontFamily
-        font.pixelSize: Style.font.caption
+    Row {
+      width: parent.width
+      spacing: Style.space(6)
 
-        MouseArea {
-          id: reloadHover
-          anchors.fill: parent
-          hoverEnabled: true
-          enabled: !root.loading
-          cursorShape: Qt.PointingHandCursor
-          onClicked: root.load()
-        }
+      ActionButton {
+        label: "＋ Добавить"
+        primary: true
+        enabled: !root.actionLocked
+        onActivated: root.openCreate()
+      }
+
+      ActionButton {
+        label: "Экспорт/Импорт"
+        enabled: !root.importBusy
+        onActivated: root.transferOpen = !root.transferOpen
+      }
+
+      ActionButton {
+        label: (root.templatesOpen ? "▴ " : "▾ ") + "из шаблона"
+        enabled: !root.actionLocked && root.templates.length > 0
+        onActivated: root.templatesOpen = !root.templatesOpen
       }
     }
 
@@ -426,14 +844,11 @@ Item {
       wrapMode: Text.WordWrap
     }
 
-    // --- шаблоны --------------------------------------------------------
-    Card {
+    // --- шаблоны (компактная выпадашка) ---------------------------------
+    Column {
       width: parent.width
-      title: "Шаблоны"
-      icon: "＋"
-      foreground: root.fg
-      accent: root.accent
-      urgent: root.urgent
+      spacing: Style.space(5)
+      visible: root.templatesOpen
 
       Text {
         width: parent.width
@@ -447,8 +862,7 @@ Item {
 
       Flow {
         width: parent.width
-        spacing: Style.space(6)
-        visible: root.templates.length > 0
+        spacing: Style.space(5)
 
         Repeater {
           model: root.templates
@@ -456,26 +870,22 @@ Item {
           delegate: Rectangle {
             id: chip
             required property var modelData
-            readonly property bool pending: String(root.templateBusy)
-              === String(chip.modelData.id)
             readonly property bool unsupported: chip.modelData.process_only === true
-            width: chipLabel.implicitWidth + Style.space(16)
+            width: chipLabel.implicitWidth + Style.space(14)
             height: Style.space(22)
             radius: Style.cornerRadius > 0 ? Style.space(6) : 0
-            color: chipHover.containsMouse && !root.actionLocked
-              ? Style.hoverFillFor(root.fg, root.accent) : "transparent"
+            color: chipHover.containsMouse ? root.hoverFill : "transparent"
             border.width: 1
-            border.color: chip.pending
-              ? Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.75) : root.hairline
-            opacity: root.actionLocked && !chip.pending ? 0.55 : 1
+            border.color: chip.unsupported
+              ? Qt.rgba(root.warning.r, root.warning.g, root.warning.b, 0.40)
+              : root.hairline
 
             Text {
               id: chipLabel
               anchors.centerIn: parent
-              text: (chip.unsupported ? "◌ " : "＋ ")
-                + String(chip.modelData.name || chip.modelData.id)
+              text: "＋ " + String(chip.modelData.name || chip.modelData.id)
               textFormat: Text.PlainText
-              color: chip.pending ? root.accent : (chip.unsupported ? root.dim : root.fg)
+              color: chip.unsupported ? root.warning : root.fg
               font.family: root.fontFamily
               font.pixelSize: Style.font.caption
             }
@@ -490,26 +900,6 @@ Item {
             }
           }
         }
-      }
-
-      Text {
-        width: parent.width
-        visible: root.templates.length === 0 && !root.loading
-        text: "шаблоны не загружены"
-        textFormat: Text.PlainText
-        color: root.dim
-        font.family: root.fontFamily
-        font.pixelSize: Style.font.bodySmall
-      }
-
-      Text {
-        width: parent.width
-        visible: root.loading
-        text: "загружаю шаблоны…"
-        textFormat: Text.PlainText
-        color: root.dim
-        font.family: root.fontFamily
-        font.pixelSize: Style.font.bodySmall
       }
     }
 
@@ -570,12 +960,12 @@ Item {
       }
     }
 
-    // --- правка ---------------------------------------------------------
+    // --- форма добавления/правки ----------------------------------------
     Card {
       width: parent.width
-      visible: root.editId !== ""
-      title: "Правка профиля"
-      icon: "✎"
+      visible: root.formOpen
+      title: root.formTitle
+      icon: root.formId === "" ? "＋" : "✎"
       foreground: root.fg
       accent: root.accent
       urgent: root.urgent
@@ -592,9 +982,10 @@ Item {
       TextField {
         id: nameField
         width: parent.width
-        text: root.editName
-        placeholderText: "Имя профиля"
+        text: root.formName
+        placeholderText: "Например, Twitch-стрим"
         color: root.fg
+        placeholderTextColor: root.dim
         font.family: root.fontFamily
         font.pixelSize: Style.font.bodySmall
         selectByMouse: true
@@ -605,7 +996,32 @@ Item {
             ? Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.70) : root.hairline
           radius: Style.cornerRadius > 0 ? Style.space(6) : 0
         }
-        onTextEdited: root.editName = nameField.text
+        onTextEdited: root.formName = nameField.text
+      }
+
+      Text {
+        width: parent.width
+        text: "вид"
+        textFormat: Text.PlainText
+        color: root.dim
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+      }
+
+      Flow {
+        width: parent.width
+        spacing: Style.space(5)
+
+        Repeater {
+          model: root.kinds
+
+          delegate: ChoiceChip {
+            required property var modelData
+            label: String(modelData.glyph) + " " + String(modelData.label)
+            current: root.formKind === String(modelData.id)
+            onChosen: root.formKind = String(modelData.id)
+          }
+        }
       }
 
       Text {
@@ -618,75 +1034,70 @@ Item {
       }
 
       Row {
-        spacing: Style.space(6)
+        spacing: Style.space(5)
 
         Repeater {
-          model: [{ id: "direct", label: "напрямую" }, { id: "proxy", label: "через туннель" }]
+          model: root.paths
 
-          delegate: Rectangle {
-            id: pathChip
+          delegate: ChoiceChip {
             required property var modelData
-            readonly property bool current: root.editPath === String(pathChip.modelData.id)
-            width: pathLabel.implicitWidth + Style.space(16)
-            height: Style.space(22)
-            radius: Style.cornerRadius > 0 ? Style.space(6) : 0
-            color: pathChip.current
-              ? Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.18) : "transparent"
-            border.width: 1
-            border.color: pathChip.current
-              ? Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.75) : root.hairline
-
-            Text {
-              id: pathLabel
-              anchors.centerIn: parent
-              text: String(pathChip.modelData.label)
-              textFormat: Text.PlainText
-              color: pathChip.current ? root.accent : root.fg
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.caption
-            }
-
-            MouseArea {
-              anchors.fill: parent
-              cursorShape: Qt.PointingHandCursor
-              onClicked: root.editPath = String(pathChip.modelData.id)
-            }
+            label: String(modelData.label)
+            current: root.formPath === String(modelData.id)
+            onChosen: root.formPath = String(modelData.id)
           }
         }
       }
 
       Text {
         width: parent.width
-        text: "домены через запятую"
+        text: "домены — по одному или через запятую"
         textFormat: Text.PlainText
         color: root.dim
         font.family: root.fontFamily
         font.pixelSize: Style.font.caption
       }
 
-      TextField {
+      TextArea {
         id: domainsField
         width: parent.width
-        text: root.editDomains
-        placeholderText: "example.com, cdn.example.com"
-        color: root.fg
-        font.family: root.fontFamily
-        font.pixelSize: Style.font.bodySmall
+        height: Style.space(62)
+        text: root.formDomains
+        placeholderText: "twitch.tv\nttvnw.net\njtvnw.net"
+        wrapMode: TextArea.Wrap
         selectByMouse: true
+        color: root.fg
+        placeholderTextColor: root.dim
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+        leftPadding: Style.space(8)
+        rightPadding: Style.space(8)
+        topPadding: Style.space(6)
+        bottomPadding: Style.space(6)
         background: Rectangle {
+          radius: Style.cornerRadius > 0 ? Style.space(6) : 0
           color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.06)
           border.width: 1
           border.color: domainsField.activeFocus
             ? Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.70) : root.hairline
-          radius: Style.cornerRadius > 0 ? Style.space(6) : 0
         }
-        onTextEdited: root.editDomains = domainsField.text
+        onTextEdited: root.formDomains = domainsField.text
       }
 
       Text {
         width: parent.width
-        visible: root.editError !== ""
-        text: root.editError
+        text: "пусто — профиль станет «только процессные правила» и не включится "
+          + "тумблером: нужен process_name в build_singbox"
+        textFormat: Text.PlainText
+        color: root.dim
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+        wrapMode: Text.WordWrap
+      }
+
+      Text {
+        width: parent.width
+        visible: root.formError !== ""
+        text: root.formError
         textFormat: Text.PlainText
         color: root.urgent
         font.family: root.fontFamily
@@ -695,46 +1106,166 @@ Item {
       }
 
       Row {
-        spacing: Style.space(10)
+        spacing: Style.space(6)
 
-        Text {
-          text: root.editBusy ? "сохраняю…" : "сохранить"
-          textFormat: Text.PlainText
-          color: root.editBusy ? root.dim : root.accent
-          font.family: root.fontFamily
-          font.pixelSize: Style.font.bodySmall
-          font.bold: true
-
-          MouseArea {
-            anchors.fill: parent
-            enabled: !root.editBusy
-            cursorShape: Qt.PointingHandCursor
-            onClicked: root.saveEdit()
-          }
+        ActionButton {
+          label: root.formBusy ? "сохраняю…"
+            : (root.formId === "" ? "Создать" : "Сохранить")
+          primary: true
+          enabled: !root.formBusy
+          onActivated: root.saveForm()
         }
 
-        Text {
-          text: "отмена"
-          textFormat: Text.PlainText
-          color: root.dim
-          font.family: root.fontFamily
-          font.pixelSize: Style.font.bodySmall
-
-          MouseArea {
-            anchors.fill: parent
-            enabled: !root.editBusy
-            cursorShape: Qt.PointingHandCursor
-            onClicked: root.cancelEdit()
-          }
+        ActionButton {
+          label: "Отмена"
+          enabled: !root.formBusy
+          onActivated: root.closeForm()
         }
       }
     }
 
-    // --- список ---------------------------------------------------------
+    // --- экспорт/импорт -------------------------------------------------
+    Card {
+      width: parent.width
+      visible: root.transferOpen
+      title: "Экспорт и импорт"
+      icon: "⇅"
+      foreground: root.fg
+      accent: root.accent
+      urgent: root.urgent
+
+      Text {
+        width: parent.width
+        text: "Профили переносятся JSON: имя, вид, маршрут и домены. "
+          + "Включённость и id не переносятся — на новом месте профиль "
+          + "появится выключенным."
+        textFormat: Text.PlainText
+        color: root.dim
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+        wrapMode: Text.WordWrap
+      }
+
+      Row {
+        spacing: Style.space(6)
+
+        ActionButton {
+          label: "Экспорт в буфер"
+          primary: true
+          onActivated: {
+            root.exportProfiles()
+            root.transferOpen = true
+          }
+        }
+
+        ActionButton {
+          label: "Вставить из буфера"
+          enabled: !root.importBusy
+          onActivated: root.pasteImport()
+        }
+      }
+
+      TextArea {
+        id: exportArea
+        width: parent.width
+        height: Style.space(84)
+        text: root.exportText
+        placeholderText: "Здесь появится JSON профилей"
+        wrapMode: TextArea.Wrap
+        selectByMouse: true
+        color: root.fg
+        placeholderTextColor: root.dim
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+        leftPadding: Style.space(8)
+        rightPadding: Style.space(8)
+        topPadding: Style.space(6)
+        bottomPadding: Style.space(6)
+        background: Rectangle {
+          radius: Style.cornerRadius > 0 ? Style.space(6) : 0
+          color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.04)
+          border.width: 1
+          border.color: root.hairline
+        }
+        onTextChanged: {
+          if (root.exportText !== text) root.exportText = text
+        }
+      }
+
+      Text {
+        width: parent.width
+        text: "импорт: вставьте JSON"
+        textFormat: Text.PlainText
+        color: root.dim
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+      }
+
+      TextArea {
+        id: importArea
+        width: parent.width
+        height: Style.space(84)
+        text: root.importText
+        placeholderText: "{\"profiles\": [{\"name\": \"Twitch\", \"kind\": \"stream\", "
+          + "\"path\": \"proxy\", \"domains\": [\"twitch.tv\"]}]}"
+        wrapMode: TextArea.Wrap
+        selectByMouse: true
+        color: root.fg
+        placeholderTextColor: root.dim
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+        leftPadding: Style.space(8)
+        rightPadding: Style.space(8)
+        topPadding: Style.space(6)
+        bottomPadding: Style.space(6)
+        background: Rectangle {
+          radius: Style.cornerRadius > 0 ? Style.space(6) : 0
+          color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.04)
+          border.width: 1
+          border.color: root.hairline
+        }
+        onTextChanged: {
+          if (root.importText !== text) root.importText = text
+        }
+      }
+
+      Row {
+        spacing: Style.space(6)
+
+        ActionButton {
+          label: root.importBusy ? "импортирую…" : "Импорт"
+          primary: true
+          enabled: !root.importBusy && root.importText.trim() !== ""
+          onActivated: root.startImport()
+        }
+
+        ActionButton {
+          label: "Очистить"
+          enabled: !root.importBusy
+          onActivated: {
+            root.importText = ""
+            root.transferReport = ""
+          }
+        }
+      }
+
+      Text {
+        width: parent.width
+        visible: root.transferReport !== ""
+        text: root.transferReport
+        textFormat: Text.PlainText
+        color: root.importErrors.length > 0 && !root.importBusy ? root.warning : root.accent
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+        wrapMode: Text.WordWrap
+      }
+    }
+
+    // --- пустое состояние -----------------------------------------------
     Card {
       width: parent.width
       visible: root.profiles.length === 0 && !root.loading
-      title: "Профилей нет"
+      title: "Профилей пока нет"
       icon: "◇"
       foreground: root.fg
       accent: root.accent
@@ -742,8 +1273,9 @@ Item {
 
       Text {
         width: parent.width
-        text: "Добавьте профиль из шаблона выше: он появится здесь и будет "
-          + "ждать включения тумблером."
+        text: "Добавьте свой профиль кнопкой «Добавить» (имя, вид, маршрут и "
+          + "домены) или возьмите готовый из «из шаблона». Профиль появится "
+          + "здесь и будет ждать включения тумблером."
         textFormat: Text.PlainText
         color: root.dim
         font.family: root.fontFamily
@@ -757,19 +1289,19 @@ Item {
 
       delegate: ProfileCard {
         required property var modelData
-        required property int index
         width: column.width
         profile: modelData
         preview: root.preview
-        busy: root.actionLocked
+        busy: root.actionId === String(modelData.id)
+        actionError: root.actionErrorId === String(modelData.id) ? root.actionError : ""
         foreground: root.fg
         accent: root.accent
         urgent: root.urgent
         warning: root.warning
         muted: root.muted
-        onChanged: function(id, enabled) { root.onToggled(id, enabled) }
-        onEditRequested: function(id) { root.startEdit(id) }
-        onDeleteRequested: function(id) { root.requestDelete(id) }
+        onToggle: function(id, enabled) { root.toggleProfile(id, enabled) }
+        onEdit: function(profile) { root.openEdit(profile) }
+        onRemove: function(id) { root.requestDelete(id) }
       }
     }
   }

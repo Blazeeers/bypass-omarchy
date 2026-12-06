@@ -134,7 +134,8 @@ ShellRoot {
   })
 
   // Профили (Ф3b): демо-набор из шаблонов profiles.py — 4 профиля, один из
-  // них process_only (OBS), чтобы страница показала пометку «недоступно».
+  // них process_only (OBS), у Twitch длинный список доменов, чтобы карточка
+  // показала «+N ещё» и раскрывался по клику.
   readonly property var profilesPreview: ({
     templates: [
       { id: "cs2", name: "CS2", kind: "game", path: "direct", domains: [], process_only: true },
@@ -154,7 +155,8 @@ ShellRoot {
     ],
     profiles: [
       { id: "twitch", name: "Twitch-стрим", kind: "stream", path: "proxy",
-        domains: ["twitch.tv", "ttvnw.net", "jtvnw.net", "twitchcdn.net", "ext-twitch.tv"],
+        domains: ["twitch.tv", "ttvnw.net", "jtvnw.net", "twitchcdn.net",
+                  "ext-twitch.tv", "twitchsvc.net", "twitchvideo.com"],
         process_only: false, builtin: true, enabled: true },
       { id: "steam-downloads", name: "Steam-загрузки", kind: "launcher", path: "direct",
         domains: ["steamcontent.com", "steampowered.com", "steamstatic.com",
@@ -172,6 +174,13 @@ ShellRoot {
     var count = 0
     var list = root.profilesPreview.profiles
     for (var i = 0; i < list.length; i++) if (list[i].process_only === true) count += 1
+    return count
+  }
+
+  readonly property int previewEnabled: {
+    var count = 0
+    var list = root.profilesPreview.profiles
+    for (var i = 0; i < list.length; i++) if (list[i].enabled === true) count += 1
     return count
   }
 
@@ -452,6 +461,9 @@ ShellRoot {
           updateRows: Object.keys(root.sample.updates.components).length + 1,
           connected: Backend.connected
         }))
+        console.log("profiles=" + root.profilesPreview.profiles.length
+          + ", enabled=" + root.previewEnabled
+          + ", hasProcessOnly=" + (root.previewProcessOnly > 0))
       }
       if (root.ticks === 3) {
         // Гасим мастер, чтобы был виден экран настроек под ним.
