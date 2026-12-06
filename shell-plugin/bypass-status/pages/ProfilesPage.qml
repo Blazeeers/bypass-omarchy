@@ -202,6 +202,27 @@ Item {
   }
 
   // --- служебные --------------------------------------------------------
+  // Понятный текст отказа агента: голый код («domain_taken») пользователю
+  // ничего не говорит, а профили теперь честно отказывают — занятый домен,
+  // конфликт с чужими правилами, нечитаемые маршруты.
+  function resultError(result, fallback) {
+    if (!result) return String(fallback || "не получилось")
+    var hint = String(result.hint || "")
+    if (hint !== "") return hint
+    var code = String(result.error || "")
+    var known = {
+      "domain_taken": "домен уже занят другим профилем",
+      "domain_conflict": "домены заняты чужими правилами — профиль не включён",
+      "route_list_unreadable": "не удалось прочитать маршруты — повторите позже",
+      "route_unset_failed": "не удалось снять старый маршрут профиля",
+      "profile_active": "сначала выключите профиль: его маршруты сейчас активны",
+      "no_domains": "у профиля нет доменов",
+      "unsupported_process_rules": "нужны процессные правила — недоступно"
+    }
+    if (known[code] !== undefined) return known[code]
+    return code !== "" ? code : String(fallback || "профиль не изменён")
+  }
+
   function plural(count) {
     var m10 = count % 10
     var m100 = count % 100
@@ -380,12 +401,7 @@ Item {
           return
         }
         if (result && result.ok === false) {
-          let code = String(result.error || "")
-          if (code === "unsupported_process_rules") {
-            root.actionError = "нужны процессные правила — недоступно"
-          } else {
-            root.actionError = code !== "" ? code : "профиль не изменён"
-          }
+          root.actionError = root.resultError(result, "профиль не изменён")
           root.actionErrorId = String(id)
           return
         }
@@ -437,7 +453,7 @@ Item {
           return
         }
         if (result && result.ok === false) {
-          root.loadError = String(result.error || "профиль не создан")
+          root.loadError = root.resultError(result, "профиль не создан")
           return
         }
         var name = (result && result.profile && result.profile.name)

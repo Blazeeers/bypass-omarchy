@@ -212,7 +212,7 @@ def test_create_update_delete_persist_in_settings(settings):
     assert renamed["profile"]["name"] == "Стримы"
     assert renamed["profile"]["builtin"] is False
 
-    second = profiles.create(settings, "Копия", "stream", "proxy", ["twitch.tv"],
+    second = profiles.create(settings, "Копия", "stream", "proxy", ["twitchsvc.net"],
                              template_id="twitch")
     assert second["profile"]["id"] == "twitch-2"
 
@@ -231,6 +231,80 @@ def test_create_rejects_garbage(settings):
     with pytest.raises(profiles.ProfileError):
         profiles.create(settings, "x", "game", "proxy", ["https://a.com/x"])
     assert config.load_settings().data["profiles"] == []
+
+
+def test_create_refuses_taken_domain(settings):
+    """Домен одного профиля нельзя занять вторым: оверрайд живёт по домену."""
+    first = profiles.create(settings, "A", "game", "proxy", ["shared.example"])["profile"]
+    result = profiles.create(settings, "B", "game", "direct",
+                             ["shared.example", "b.example"])
+
+    assert result["ok"] is False and result["error"] == "domain_taken"
+    assert result["domains"] == ["shared.example"]
+    assert result["taken_by"] == {"shared.example": first["id"]}
+    assert "shared.example" in result["hint"]
+    assert [item["id"] for item in config.load_settings().data["profiles"]] == [first["id"]]
+
+
+def test_update_refuses_taken_domain_but_ignores_own(settings):
+    first = profiles.create(settings, "A", "game", "proxy", ["shared.example"])["profile"]
+    second = profiles.create(settings, "B", "game", "direct", ["b.example"])["profile"]
+
+    own = profiles.update(settings, second["id"], domains=["b.example", "b2.example"])
+    assert own["ok"] is True
+    assert own["profile"]["domains"] == ["b.example", "b2.example"]
+
+    taken = profiles.update(settings, second["id"],
+                            domains=["b.example", "shared.example"])
+    assert taken["ok"] is False and taken["error"] == "domain_taken"
+    assert taken["taken_by"] == {"shared.example": first["id"]}
+    assert profiles.find(settings, second["id"])["domains"] == ["b.example", "b2.example"]
+
+
+def test_update_removes_stale_own_override(settings, monkeypatch):
+    """Замена domains снимает свои оверрайды со старых доменов."""
+    profile = profiles.create(settings, "Twitch", "stream", "proxy",
+                              ["old.example", "keep.example"])["profile"]
+    reason = f"{PROFILE_REASON}{profile['id']}"
+    fake = FakeRun(route_list(override("old.example", "proxy", reason)),
+                   '{"ok": true}')
+    monkeypatch.setattr(vpn, "run_omavpn", fake)
+
+    result = profiles.update(settings, profile["id"], domains=["keep.example"])
+
+    assert result["ok"] is True and result["removed"] == ["old.example"]
+    assert result["profile"]["domains"] == ["keep.example"]
+    unsets = fake.commands("route", "unset")
+    assert len(unsets) == 1 and "old.example" in unsets[0]
+
+
+def test_update_keeps_domains_when_stale_unset_fails(settings, monkeypatch):
+    """Не удалось снять старый маршрут — набор доменов не меняется, ошибка честная."""
+    profile = profiles.create(settings, "Twitch", "stream", "proxy",
+                              ["old.example", "keep.example"])["profile"]
+    reason = f"{PROFILE_REASON}{profile['id']}"
+    fake = FakeRun(route_list(override("old.example", "proxy", reason)),
+                   (1, "", "boom"))
+    monkeypatch.setattr(vpn, "run_omavpn", fake)
+
+    result = profiles.update(settings, profile["id"], domains=["keep.example"])
+
+    assert result["ok"] is False and result["error"] == "route_unset_failed"
+    assert profiles.find(settings, profile["id"])["domains"] == ["old.example",
+                                                                 "keep.example"]
+
+
+def test_update_refuses_when_route_list_unreadable(settings, monkeypatch):
+    profile = profiles.create(settings, "Twitch", "stream", "proxy",
+                              ["old.example", "keep.example"])["profile"]
+    fake = FakeRun((1, "", "boom"))
+    monkeypatch.setattr(vpn, "run_omavpn", fake)
+
+    result = profiles.update(settings, profile["id"], domains=["keep.example"])
+
+    assert result["ok"] is False and result["error"] == "route_list_unreadable"
+    assert profiles.find(settings, profile["id"])["domains"] == ["old.example",
+                                                                 "keep.example"]
 
 
 def test_update_unknown_and_active_profile(settings):
@@ -302,13 +376,14 @@ def test_apply_keeps_foreign_override(settings, monkeypatch):
 
     result = profiles.apply(settings, created["id"])
 
-    assert result["ok"] is True
+    assert result["ok"] is False
+    assert result["error"] == "domain_conflict"
     assert result["applied"] == [] and result["changed"] is False
     assert result["kept"] == ["twitch.tv"] and result["kept_count"] == 1
     assert fake.commands("route", "set") == []
     # ни одного своего правила не поставлено — профиль не «включён»
     assert config.load_settings().data["profiles"][0]["enabled"] is False
-    assert "чужими оверрайдами" in result["warning"]
+    assert "twitch.tv" in result["hint"]
 
 
 def test_apply_keeps_domain_of_another_profile(settings, monkeypatch):

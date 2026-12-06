@@ -429,6 +429,43 @@ def _unique_id(settings: dict[str, Any], base: str) -> str:
     return f"{base}-{suffix}"
 
 
+def _domains_taken_by(
+    settings: dict[str, Any], domains: Iterable[Any], *, ignore_id: str = ""
+) -> dict[str, str]:
+    """Домен → ``id`` чужого профиля, который его уже занимает.
+
+    Домен — ключ оверрайда в ``route_overrides.json``, поэтому два профиля с
+    одним доменом конфликтуют по записи: второй либо молча проигрывает первому,
+    либо (если бы перезаписывал) отбирает её при снятии. Свой профиль
+    ``ignore_id`` не считается — при правке домены остаются у него же.
+    """
+    wanted = {str(dom) for dom in domains if isinstance(dom, str)}
+    taken: dict[str, str] = {}
+    if not wanted:
+        return taken
+    for item in list_profiles(settings):
+        pid = str(item.get("id") or "")
+        if not pid or pid == ignore_id:
+            continue
+        for dom in item.get("domains") or []:
+            if isinstance(dom, str) and dom in wanted:
+                taken.setdefault(dom, pid)
+    return taken
+
+
+def _domain_taken_error(taken: dict[str, str]) -> dict[str, Any]:
+    """Отказ занять чужой домен: код, виновники и понятная подсказка."""
+    pairs = dict(sorted(taken.items()))
+    holders = ", ".join(f"{dom} → {pid}" for dom, pid in pairs.items())
+    return {
+        "ok": False,
+        "error": "domain_taken",
+        "domains": sorted(taken),
+        "taken_by": pairs,
+        "hint": "домен уже занят другим профилем: " + holders,
+    }
+
+
 # --------------------------------------------------------------------------- #
 # Первичный засев профилей из шаблонов
 # --------------------------------------------------------------------------- #
@@ -584,11 +621,20 @@ def create(
     Новый профиль выключен: маршруты ставит только явный :func:`apply`.
     ``template_id`` задаёт основу ``id`` (``twitch``, ``twitch-2``), чтобы
     причина ``profile:twitch`` читалась человеком.
+
+    Домены других профилей занимать нельзя: оверрайд хранится по домену, и
+    второй владелец либо молча проигрывает, либо отбирает запись при снятии.
+    Ответ — ``{"ok": False, "error": "domain_taken", "taken_by": {...}}``.
+    Засев из шаблонов (:func:`_seed_profiles`) пишет записи напрямую и этой
+    проверкой не задет.
     """
     clean_name = _check_name(name)
     clean_kind = _check_kind(kind)
     clean_path = _check_path(path)
     clean_domains = normalize_domains(domains)
+    taken = _domains_taken_by(settings, clean_domains)
+    if taken:
+        return _domain_taken_error(taken)
     base = str(template_id or "").strip() or f"{clean_kind}-{uuid.uuid4().hex[:8]}"
     profile = {
         "id": _unique_id(settings, base),
@@ -619,11 +665,20 @@ def update(
     path: Any = None,
     domains: Iterable[Any] | None = None,
     root: str | os.PathLike[str] | None = None,
+    cli_path: str | os.PathLike[str] | None = None,
 ) -> dict[str, Any]:
     """Изменить профиль. Применяемый профиль менять нельзя: сначала :func:`remove`.
 
     Иначе пришлось бы гадать, какие записи остались от старого набора и
     какие поставил пользователь между вызовами.
+
+    При замене ``domains`` свои оверрайды ``profile:<id>`` со старых доменов,
+    которых нет в новом наборе, снимаются здесь же — через ``route unset`` и
+    только со своей причиной. Иначе после ``remove``/``delete`` они остались бы
+    сиротами: перебор идёт по новому списку, а старая запись жила бы вечно.
+    Чужие записи не трогаются. Сбой чтения маршрутов или снятия — отказ
+    (``route_list_unreadable``/``route_unset_failed``) без смены набора:
+    тихий мусор хуже честной ошибки. Снятые домены — в ``removed``.
     """
     profile = find(settings, profile_id)
     if profile is None:
@@ -636,20 +691,55 @@ def update(
             "id": profile["id"],
             "hint": "сначала снимите профиль (enabled=false / profile.remove)",
         }
+    removed: list[str] = []
+    if domains is not None:
+        clean_domains = normalize_domains(domains)
+        taken = _domains_taken_by(settings, clean_domains, ignore_id=profile["id"])
+        if taken:
+            return _domain_taken_error(taken)
+        old_domains = [
+            str(item) for item in (profile.get("domains") or []) if isinstance(item, str)
+        ]
+        stale = [dom for dom in old_domains if dom not in clean_domains]
+        if stale:
+            current, read_error = _overrides(path=cli_path)
+            if current is None:
+                return {
+                    "ok": False,
+                    "error": "route_list_unreadable",
+                    "id": profile["id"],
+                    "removed": [],
+                    "hint": "маршруты не прочитаны "
+                            f"({read_error or 'route list'}) — набор доменов не изменён",
+                }
+            reason = _reason(profile["id"])
+            for dom in stale:
+                entry = current.get(dom)
+                if not entry or entry.get("reason") != reason:
+                    continue      # чужая запись: не наше дело
+                ok, error = _route_unset(dom, cli_path=cli_path)
+                if not ok:
+                    return {
+                        "ok": False,
+                        "error": "route_unset_failed",
+                        "id": profile["id"],
+                        "removed": removed,
+                        "hint": f"{dom}: {error} — набор доменов не изменён",
+                    }
+                removed.append(dom)
+        profile["domains"] = clean_domains
     if name is not None:
         profile["name"] = _check_name(name)
     if kind is not None:
         profile["kind"] = _check_kind(kind)
     if path is not None:
         profile["path"] = _check_path(path)
-    if domains is not None:
-        profile["domains"] = normalize_domains(domains)
     if "domains" in profile and not profile.get("domains"):
         profile["process_only"] = True
     if name is not None or kind is not None or path is not None or domains is not None:
         profile["builtin"] = False
     _save(settings, root)
-    return {"ok": True, "profile": copy.deepcopy(profile)}
+    return {"ok": True, "profile": copy.deepcopy(profile), "removed": removed}
 
 
 def delete(
@@ -722,6 +812,21 @@ def _reason(profile_id: str) -> str:
     return f"{REASON_PREFIX}{profile_id}"
 
 
+def _conflict_hint(kept: list[str], current: dict[str, dict[str, str]]) -> str:
+    """Кто именно держит домены: другой профиль, аудит маршрутов или человек."""
+    parts: list[str] = []
+    for dom in kept:
+        reason = str((current.get(dom) or {}).get("reason") or "")
+        if reason.startswith(REASON_PREFIX):
+            where = "профилем " + reason[len(REASON_PREFIX):]
+        elif reason:
+            where = f"чужим правилом ({reason})"
+        else:
+            where = "ручным правилом"
+        parts.append(f"{dom} — занят {where}")
+    return "; ".join(parts)
+
+
 def _route_set(
     domain: str,
     path: str,
@@ -769,7 +874,14 @@ def apply(
     не перезаписывается: он сильнее профиля, а перезапись ещё и сделала бы его
     «своим» — :func:`remove` потом снял бы настройку человека. Такие домены
     идут в ``kept`` с подсчётом ``kept_count``; профиль включается, только если
-    хотя бы один домен реально его (``applied``/``skipped``).
+    хотя бы один домен реально его (``applied``/``skipped``). Если заняты ВСЕ
+    домены, это честный отказ ``domain_conflict`` с ``hint``: вызывающему
+    (виджет, агент) нельзя показывать его как успешное включение. Частичный
+    случай остаётся ``ok=True`` и виден по ``kept``.
+
+    Если ``route list`` не читается, ничего не ставим: вслепую можно затереть
+    ручной оверрайд, которого мы не видели. Ответ —
+    ``{"ok": False, "error": "route_list_unreadable"}``, ``enabled`` не трогаем.
     ``process_only`` не применяется: процессных правил в этой фазе нет.
     """
     profile = find(settings, profile_id)
@@ -790,13 +902,27 @@ def apply(
     reason = _reason(profile["id"])
     target = str(profile.get("path") or "")
     current, read_error = _overrides(path=cli_path)
+    if current is None:
+        return {
+            "ok": False,
+            "error": "route_list_unreadable",
+            "id": profile["id"],
+            "applied": [],
+            "skipped": [],
+            "kept": [],
+            "failed": [],
+            "changed": False,
+            "hint": "маршруты не прочитаны "
+                    f"({read_error or 'route list'}) — профиль не применён, "
+                    "чтобы не затереть чужие правила",
+        }
 
     applied: list[str] = []
     skipped: list[str] = []
     kept: list[str] = []
     failed: list[dict[str, str]] = []
     for dom in domains:
-        entry = (current or {}).get(dom)
+        entry = current.get(dom)
         if entry and entry.get("reason") != reason:
             # Чужое решение (человек, аудит, другой профиль) не трогаем.
             kept.append(dom)
@@ -821,13 +947,14 @@ def apply(
         "failed": failed,
         "changed": bool(applied),
     }
-    if read_error:
-        result["warning"] = f"route list: {read_error}"
-    elif kept and not applied and not skipped:
-        result["warning"] = ("все домены заняты чужими оверрайдами: "
-                             + ", ".join(kept))
     if failed:
         result["error"] = failed[0]["error"] or "route_set_failed"
+        return result
+    if kept and not applied and not skipped:
+        # Ни одного своего правила не поставлено: это конфликт, а не успех.
+        result["ok"] = False
+        result["error"] = "domain_conflict"
+        result["hint"] = _conflict_hint(kept, current)
         return result
 
     profile["enabled"] = bool(applied or skipped)
@@ -845,8 +972,11 @@ def remove(
     """Снять только свои маршруты: записи с ``reason="profile:<id>"``.
 
     Чужой оверрайд на тот же домен (ручной или от аудита) не трогается — он
-    сильнее профиля по смыслу. Если список маршрутов прочитать нельзя, ничего
-    не снимаем: вслепую можно стереть правило пользователя.
+    сильнее профиля по смыслу. Со своей причиной снимаются и записи, которых
+    уже нет в списке доменов профиля (сироты прежних ``update``): удалять их
+    некому, а жить без владельца они не должны. Если список маршрутов
+    прочитать нельзя, ничего не снимаем: вслепую можно стереть правило
+    пользователя.
     """
     profile = find(settings, profile_id)
     if profile is None:
@@ -866,10 +996,17 @@ def remove(
     removed: list[str] = []
     kept: list[str] = []
     failed: list[dict[str, str]] = []
-    for dom in domains:
+    # Домены профиля плюс осиротевшие записи с нашей же причиной (могли
+    # остаться от прежних версий update, когда старый набор не чистился):
+    # для remove они такие же «свои», и оставлять их без владельца нельзя.
+    candidates = list(domains)
+    for dom, entry in current.items():
+        if dom not in candidates and entry.get("reason") == reason:
+            candidates.append(dom)
+    for dom in candidates:
         entry = current.get(dom)
         if not entry or entry.get("reason") != reason:
-            if entry:
+            if entry and dom in domains:
                 kept.append(dom)
             continue
         ok, error = _route_unset(dom, cli_path=cli_path)

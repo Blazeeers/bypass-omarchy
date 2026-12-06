@@ -69,6 +69,28 @@ updates, jobs, net, fsm, netmap, degraded`. Секреты (ссылки `vless:
 | `wizard.status/next/back/skip/finish/reset/test` | мастер 8 шагов (strategy не пропустить) |
 | `transfer.export {include_secrets}`, `transfer.import {payload}` | экспорт/импорт с отчётом и бэкапом |
 
+### Профили: ответы и коды ошибок
+
+`profile.apply {id}` ставит домены профиля на его путь без перезапуска и
+возвращает `{ok, id, path, applied, skipped, kept, kept_count, failed, changed}`
+(при отказе добавляются `error` и `hint`).
+
+| Ситуация | Ответ |
+|---|---|
+| домены поставлены полностью или частично | `ok=true`; занятые чужими правилами — в `kept` |
+| все домены заняты чужими оверрайдами | `ok=false`, `error=domain_conflict`, `kept`, `hint` |
+| `route list` не читается | `ok=false`, `error=route_list_unreadable`, маршруты не тронуты |
+| `route set` отказал | `ok=false`, `error=route_set_failed` (или код CLI), `failed[{domain,error}]` |
+
+`profile.create`/`profile.update` не дают занять домен другого профиля:
+`ok=false`, `error=domain_taken`, `domains[]`, `taken_by{домен: id профиля}`,
+`hint`. `profile.update {id, domains}` при замене набора снимает свои
+оверрайды со старых доменов и отдаёт их в `removed[]`; сбой снятия —
+`ok=false`, `error=route_unset_failed`, набор доменов не меняется;
+нечитаемый `route list` — `error=route_list_unreadable`.
+`profile.remove {id}` возвращает `{ok, id, removed, kept, failed, changed}`,
+снимает только записи `profile:<id>`, включая осиротевшие от прежних правок.
+
 ### Проверки, обновления, авария, настройки
 | Метод | Назначение |
 |---|---|
