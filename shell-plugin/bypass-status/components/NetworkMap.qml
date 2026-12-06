@@ -26,6 +26,13 @@ Item {
   readonly property color hairline: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.14)
   readonly property color boxFill: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.05)
   readonly property color tgwsColor: Qt.rgba(0.36, 0.67, 0.92, 1)
+  readonly property color directColor: Qt.rgba(0.45, 0.78, 0.5, 1)
+  function laneActive(i) {
+    if (i === 0) return true
+    if (i === 1) return root.zapretOn
+    if (i === 2) return root.vpnOn
+    return root.tgwsOn
+  }
 
   readonly property var targets: (root.netmap && root.netmap.targets) ? root.netmap.targets : []
   readonly property bool vpnOn: root.netmap ? root.netmap.vpn_on === true : false
@@ -67,10 +74,11 @@ Item {
   }
 
   function pathColor(p, active) {
-    if (p === "dpi") return active ? root.warning : Qt.darker(root.warning, 2.4)
-    if (p === "vpn") return active ? root.accent : Qt.darker(root.accent, 2.4)
-    if (p === "tgws") return active ? root.tgwsColor : Qt.darker(root.tgwsColor, 2.4)
-    return active ? root.foreground : root.dim
+    if (!active) return root.dim
+    if (p === "dpi") return root.warning
+    if (p === "vpn") return root.accent
+    if (p === "tgws") return root.tgwsColor
+    return root.directColor
   }
 
   readonly property real baseW: 640
@@ -143,17 +151,15 @@ Item {
   component Mover: Item {
     id: mv
     property real x0: 0; property real y0: 0; property real x1: 0; property real y1: 0
-    property color col: root.accent; property real dur: 1300
-    width: 8; height: 8
-    Rectangle { anchors.centerIn: parent; width: 5 * root.s; height: 5 * root.s
+    property color col: root.accent; property real dur: 1400
+    width: 10; height: 10
+    Rectangle { anchors.centerIn: parent; width: 6 * root.s; height: 6 * root.s
                 radius: width / 2; color: mv.col }
     property real t: 0
     x: (mv.x0 + (mv.x1 - mv.x0) * mv.t) * root.s - width / 2
     y: (mv.y0 + (mv.y1 - mv.y0) * mv.t) * root.s - height / 2
     NumberAnimation on t { from: 0; to: 1; duration: mv.dur; loops: Animation.Infinite; running: mv.visible }
   }
-  Mover { x0: 158; y0: 39; x1: 158; y1: 249; col: root.accent; dur: 2400 }
-  Mover { x0: 158; y0: 39; x1: 158; y1: 249; col: root.accent; dur: 2400 }
 
   // --- WAN -------------------------------------------------------------
   Rectangle {
@@ -205,7 +211,8 @@ Item {
       radius: height / 2
       color: lane.on ? Qt.rgba(lane.tone.r, lane.tone.g, lane.tone.b, 0.16)
                     : Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.04)
-      border.width: 1; border.color: Qt.rgba(lane.tone.r, lane.tone.g, lane.tone.b, 0.6)
+      border.width: 1
+      border.color: lane.on ? Qt.rgba(lane.tone.r, lane.tone.g, lane.tone.b, 0.6) : root.hairline
       Text { anchors.centerIn: parent; width: parent.width - 8 * root.s
              text: lane.chipLabel; color: lane.on ? lane.tone : root.dim
              font.family: root.fontFamily; font.pixelSize: Style.font.caption
@@ -219,7 +226,8 @@ Item {
       x: 300 * root.s; y: 0; width: 150 * root.s; height: root.rowH * root.s
       radius: Style.cornerRadius > 0 ? Style.space(9) : 0
       color: root.boxFill
-      border.width: 1; border.color: Qt.rgba(lane.tone.r, lane.tone.g, lane.tone.b, lane.on ? 0.6 : 0.2)
+      border.width: 1
+      border.color: lane.on ? Qt.rgba(lane.tone.r, lane.tone.g, lane.tone.b, 0.6) : root.hairline
       Column {
         anchors.left: parent.left; anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
         anchors.margins: Style.space(9); spacing: Style.space(2)
@@ -260,7 +268,7 @@ Item {
                                  : modelData.path === "tgws" ? root.tgwsOn : true) }
             Text { text: String(modelData.label || modelData.id || "")
                      + (Number(modelData.count || 0) > 0 ? " · " + Number(modelData.count) : "")
-                   color: root.foreground; font.family: root.fontFamily
+                   color: lane.on ? root.foreground : root.dim; font.family: root.fontFamily
                    font.pixelSize: Style.font.caption
                    anchors.verticalCenter: parent.verticalCenter
                    elide: Text.ElideRight; width: (root.baseW - 486) * root.s }
@@ -275,7 +283,7 @@ Item {
   }
 
   Lane { idx: 0; title: "Напрямую"; chipLabel: "Прямой путь"; chipEnabled: false
-         tone: root.foreground; on: true; targetsList: root.directList
+         tone: root.directColor; on: true; targetsList: root.directList
          metric: "↓ " + root.fmtRate(root.traffic.rx) + "  ↑ " + root.fmtRate(root.traffic.tx) }
   Lane { idx: 1; title: "Через обход DPI"
          chipLabel: root.zapretOn ? "Выключить обход" : "Включить обход"
@@ -317,6 +325,19 @@ Item {
              anchors.verticalCenter: parent.verticalCenter }
     }
   }
+
+  // бегущие точки по активным полосам: WAN → тумблер → узел → адресаты
+  Mover { x0: 156; y0: root.rowCenter(0); x1: 456; y1: root.rowCenter(0)
+          col: root.pathColor("direct", true); dur: 1300 }
+  Mover { x0: 156; y0: root.rowCenter(1); x1: 456; y1: root.rowCenter(1)
+          col: root.pathColor("dpi", root.zapretOn); dur: 1400
+          visible: root.zapretOn && root.dpiList.length > 0 }
+  Mover { x0: 156; y0: root.rowCenter(2); x1: 456; y1: root.rowCenter(2)
+          col: root.pathColor("vpn", root.vpnOn); dur: 1400
+          visible: root.vpnOn && root.vpnList.length > 0 }
+  Mover { x0: 156; y0: root.rowCenter(3); x1: 456; y1: root.rowCenter(3)
+          col: root.pathColor("tgws", root.tgwsOn); dur: 1400
+          visible: root.tgwsOn && root.tgwsList.length > 0 }
 
   Text { x: 8 * root.s; y: 352 * root.s; text: root.note; color: root.dim
          visible: text !== ""; font.family: root.fontFamily; font.pixelSize: Style.font.caption }
