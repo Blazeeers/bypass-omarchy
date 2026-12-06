@@ -68,8 +68,18 @@ def test_discord_via_vpn_is_vpn():
     assert _target(result, "discord")["path"] == "vpn"
 
 
-def test_blocked_with_refilter_goes_to_vpn():
+def test_blocked_prefers_dpi_when_zapret_on():
     result = build_map(_state(), {"youtube_via_vpn": True})
+
+    blocked = _target(result, "blocked")
+    assert blocked["intended"] == "vpn"
+    assert blocked["path"] == "dpi"
+
+
+def test_blocked_goes_vpn_when_zapret_off():
+    state = _state(zapret={"active": False, "strategy": ""})
+
+    result = build_map(state, {"youtube_via_vpn": True})
 
     assert _target(result, "blocked")["path"] == "vpn"
 
@@ -170,10 +180,15 @@ def test_youtube_falls_back_to_direct_when_vpn_and_zapret_off():
     assert yt["path"] == "direct"
 
 
-def test_blocked_falls_back_to_direct_when_vpn_off():
+def test_blocked_falls_back_to_dpi_when_vpn_off():
     blocked = _target(build_map(_state_vpn_off(), {}), "blocked")
     assert blocked["intended"] == "vpn"
-    assert blocked["path"] == "direct"
+    assert blocked["path"] == "dpi"
+
+
+def test_blocked_direct_when_vpn_and_zapret_off():
+    state = _state_vpn_off(zapret={"active": False, "strategy": ""})
+    assert _target(build_map(state, {}), "blocked")["path"] == "direct"
 
 
 def test_discord_falls_back_to_vpn_when_zapret_off():
@@ -206,8 +221,16 @@ def test_profile_proxy_falls_back_when_vpn_off():
     assert prof["path"] == "dpi"
 
 
-def test_telegram_goes_to_vpn_when_tgws_off():
+def test_telegram_prefers_dpi_when_tgws_off():
     state = _state()
+    state["tgwsproxy"] = {"running": False}
+    state["routes"]["telegram_path"] = {"now": "direct", "reason": "tg-ws"}
+    tg = _target(build_map(state, {}), "telegram")
+    assert tg["path"] == "dpi"
+
+
+def test_telegram_goes_vpn_when_tgws_and_zapret_off():
+    state = _state(zapret={"active": False, "strategy": ""})
     state["tgwsproxy"] = {"running": False}
     state["routes"]["telegram_path"] = {"now": "direct", "reason": "tg-ws"}
     tg = _target(build_map(state, {}), "telegram")

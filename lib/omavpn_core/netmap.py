@@ -139,20 +139,39 @@ def build_map(
     paths: dict[str, dict] = {}
 
     def _effective(path: str, target_id: str) -> str:
-        """Фактический путь: если выбранный обход выключен — уходим на резерв.
+        """Фактический путь: сперва лёгкий инструмент, VPN — только если он недоступен.
 
-        VPN выключен → проблемное уходит на обход DPI, а если и он выключен —
-        напрямую. Заблокированные (Re:filter) без VPN — напрямую. Обход DPI
-        выключен → его адресаты идут напрямую.
+        Правило: для проблемных ресурсов сначала обход DPI (или свой мост —
+        tg-ws для Telegram), а VPN берём лишь когда лёгкий инструмент выключен.
+        Если недоступно ничего — идём напрямую.
         """
-        if path == "vpn" and not vpn_on:
-            if target_id == "blocked":
-                return "direct"
-            return "dpi" if zapret_active else "direct"
-        if path == "dpi" and not zapret_active:
-            # Обход DPI недоступен — пробуем туннель, иначе напрямую.
+        if target_id == "telegram":
+            if path == "vpn":
+                # Telegram явно настроен через VPN — уважаем.
+                return "vpn" if vpn_on else ("dpi" if zapret_active else "direct")
+            if tgws_on:
+                return "direct"  # локальный мост: путь «напрямую» через tg-ws
+            if zapret_active:
+                return "dpi"
             return "vpn" if vpn_on else "direct"
-        return path
+        if target_id == "blocked":
+            # Заблокированные: сперва DPI, затем VPN, иначе напрямую.
+            if path == "direct":
+                return "direct"  # Re:filter выключен — ведём напрямую
+            if zapret_active:
+                return "dpi"
+            return "vpn" if vpn_on else "direct"
+        if path == "direct":
+            return "direct"
+        if path == "dpi":
+            if zapret_active:
+                return "dpi"
+            return "vpn" if vpn_on else "direct"
+        if path == "vpn":
+            if vpn_on:
+                return "vpn"
+            return "dpi" if zapret_active else "direct"
+        return "direct"
 
     def add(target_id: str, label: str, path: str, reason: str, domain: str = "") -> None:
         intended = path if path in _PATHS else "direct"
@@ -181,9 +200,6 @@ def build_map(
         add("discord", "Discord", "dpi", "настройка discord_via=zapret")
 
     tg_path, tg_reason = _telegram_path(snapshot)
-    if not tgws_on and tg_path == "direct" and vpn_on:
-        tg_path = "vpn"
-        tg_reason = (tg_reason + "; tg-ws выключен — через VPN").lstrip("; ")
     add("telegram", "Telegram", tg_path, tg_reason)
 
     if _bool(refilter.get("enabled"), True):

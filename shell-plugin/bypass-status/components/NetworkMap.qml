@@ -90,20 +90,24 @@ Item {
     return root.directColor
   }
 
-  // Фактический путь адресата с резервом при выключенных ветках.
-  // VPN выкл → обход DPI, а без него → напрямую; DPI выкл → напрямую;
-  // Telegram → tg-ws, пока мост включён, иначе напрямую.
+  // Фактический путь: сперва лёгкий инструмент (DPI или свой мост tg-ws),
+  // VPN — только если он недоступен; если ничего нет — напрямую.
   function effectivePath(intended, id) {
     if (id === "telegram") {
+      if (intended === "vpn") return root.vpnOn ? "vpn" : (root.zapretOn ? "dpi" : "direct")
       if (root.tgwsOn) return "tgws"
-      // Мост выключен — Telegram как заблокированный сайт: в туннель.
+      if (root.zapretOn) return "dpi"
       return root.vpnOn ? "vpn" : "direct"
     }
-    if (intended === "vpn" && !root.vpnOn)
-      return id === "blocked" ? "direct" : (root.zapretOn ? "dpi" : "direct")
-    if (intended === "dpi" && !root.zapretOn)
+    if (id === "blocked") {
+      if (intended === "direct") return "direct"
+      if (root.zapretOn) return "dpi"
       return root.vpnOn ? "vpn" : "direct"
-    return intended
+    }
+    if (intended === "direct") return "direct"
+    if (intended === "dpi") return root.zapretOn ? "dpi" : (root.vpnOn ? "vpn" : "direct")
+    if (intended === "vpn") return root.vpnOn ? "vpn" : (root.zapretOn ? "dpi" : "direct")
+    return "direct"
   }
 
   readonly property real baseW: 640
