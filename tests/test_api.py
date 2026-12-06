@@ -781,3 +781,42 @@ def test_updates_auto_falls_back_to_cli(tmp_path, monkeypatch):
     assert kwargs["start_new_session"] is True
     assert "/usr/bin" in kwargs["env"]["PATH"]
 
+
+
+def _write_tgws_config(root: Path, secret: str, port: int = 1443) -> None:
+    tgws_dir = root / ".config" / "TgWsProxy"
+    tgws_dir.mkdir(parents=True, exist_ok=True)
+    (tgws_dir / "config.json").write_text(
+        json.dumps({"secret": secret, "port": port}), encoding="utf-8"
+    )
+
+
+def test_telegram_secret_returns_real_key(agent):
+    """telegram.secret — явный локальный запрос: ключ из TgWsProxy/config.json."""
+    secret = "deadbeef" * 4  # 32 hex, тестовый, не боевой
+    _write_tgws_config(Path(os.environ["OMAVPN_ROOT"]), secret, port=1443)
+
+    res = rpc(agent.socket_path, "telegram.secret")["result"]
+
+    assert res["ok"] is True
+    assert res["configured"] is True
+    assert res["secret"] == secret
+    assert res["tg_port"] == 1443
+    assert res["tg_host"] == "127.0.0.1"
+    assert res["tg_url"] == (
+        "tg://proxy?server=127.0.0.1&port=1443&secret=dd" + secret
+    )
+
+
+def test_telegram_config_keeps_secret_masked(tmp_path):
+    """telegram.config по-прежнему не отдаёт открытый ключ — только маску."""
+    secret = "cafebabe" * 4
+    _write_tgws_config(tmp_path, secret)
+
+    res = Api(root=tmp_path).call("telegram.config")
+
+    assert res["ok"] is True
+    assert res["secret_configured"] is True
+    assert "secret" not in res
+    assert secret not in json.dumps(res)
+    assert secret[:2] in res["tg_url"]  # узнаваемая голова ключа, не весь ключ

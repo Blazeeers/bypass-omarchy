@@ -18,8 +18,9 @@
 ``updates.*``, ``panic.disable_all`` и сеттеры поведения (``theme.set``,
 ``autoconnect.set``, ``autoheal.set``, ``quiet.set``, ``youtube.via_vpn``,
 ``discord.via``): сеть и установка инъектируются, тесты работают на фейках.
-Ф7b добавляет два чтения: ``telegram.config`` (готовый конфиг Telegram, секрет
-MTProto маскируется) и ``app.uninstall_plan`` (только список путей, без
+Ф7b добавляет чтения: ``telegram.config`` (готовый конфиг Telegram, секрет
+маскируется) и ``telegram.secret`` (реальный ключ по явному локальному запросу),
+``app.uninstall_plan`` (только список путей, без
 удаления). Ф8 закрывает последние методы (:data:`STUB_METHODS` пуст):
 ``health.get``, ``refilter.*``, ``route.*``, ``telegram.mode``, ``tgws.*``,
 ``zapret.*`` и ``wizard.test`` — тонкими обёртками :mod:`actions`; в тестах
@@ -879,8 +880,9 @@ class Api:
         """``(running, port, secret)`` из состояния и конфига tg-ws-proxy.
 
         Порт и секрет живут в ``~/.config/TgWsProxy/config.json`` (его пишет
-        tg-ws-proxy). Секрет нужен только чтобы понять, настроен ли прокси, и
-        наружу уходит маской — целиком он не отдаётся ни при каких условиях.
+        tg-ws-proxy). Секрет нужен, чтобы понять, настроен ли прокси. Наружу он
+        уходит только по явному локальному ``telegram.secret`` (настройка
+        Telegram тем же пользователем); в снапшоте, экспорте и логах — маска.
         """
         snapshot = state.load_state(self.root)
         section = snapshot.get("tgwsproxy")
@@ -904,13 +906,34 @@ class Api:
         return running, port, secret
 
     def _telegram_call(self, method: str, params: dict[str, Any]) -> Any:
-        """Готовый конфиг Telegram: режим, адреса, ссылка и шаги.
+        """Готовый конфиг Telegram и ключ MTProto для локальной настройки.
 
-        Секрет MTProto маскируется (:data:`secrets.MASK`): панель показывает
-        только то, что не является ключом. Чтение — без сети и без записи.
+        ``telegram.config`` отдаёт режим, адреса, ссылку с маской и шаги —
+        секрет в нём не появляется. ``telegram.secret`` — явное исключение:
+        реальный ключ и полная ``tg://proxy``-ссылка для того же пользователя.
+        Чтение — без сети и без записи.
         """
-        if method != "telegram.config":
+        if method not in ("telegram.config", "telegram.secret"):
             raise RpcError(ERROR_CODES["method_not_found"], f"метод не найден: {method}")
+        running, tg_port, secret = self._tgws_settings()
+        if method == "telegram.secret":
+            if not secret:
+                return {
+                    "ok": False,
+                    "error": "секрет не найден: запустите tg-ws-proxy",
+                    "configured": False,
+                }
+            tg_url = "tg://proxy?server={host}&port={port}&secret=dd{secret}".format(
+                host=self.TGWS_HOST, port=tg_port, secret=secret
+            )
+            return {
+                "ok": True,
+                "secret": secret,
+                "tg_host": self.TGWS_HOST,
+                "tg_port": tg_port,
+                "tg_url": tg_url,
+                "configured": True,
+            }
         snapshot = state.load_state(self.root)
         vpn = snapshot.get("vpn")
         vpn = vpn if isinstance(vpn, dict) else {}
@@ -918,7 +941,6 @@ class Api:
         if not isinstance(socks_port, int) or isinstance(socks_port, bool) \
                 or socks_port <= 0:
             socks_port = self.SOCKS_PORT
-        running, tg_port, secret = self._tgws_settings()
         mode = "tgws" if running else "xray"
 
         tg_url = "tg://proxy?server={host}&port={port}".format(
@@ -1179,7 +1201,7 @@ class Api:
             return self._updates_call(method, params)
         if method == "panic.disable_all":
             return self._panic_call(method, params)
-        if method == "telegram.config":
+        if method in ("telegram.config", "telegram.secret"):
             return self._telegram_call(method, params)
         if method in SERVICE_METHODS:
             return self._service_call(method, params)

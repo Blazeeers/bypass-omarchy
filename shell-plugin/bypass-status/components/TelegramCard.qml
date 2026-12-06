@@ -1,9 +1,10 @@
 // Карточка Telegram (Ф7b, G2): готовый конфиг для Telegram Desktop.
 //
 // Данные — ответ `telegram.config`: режим (Xray SOCKS5 или мост tg-ws), адрес,
-// маскированная ссылка `tg://proxy` и пошаговая инструкция. Секрет MTProto
-// панель не получает: агент отдаёт его только маской, поэтому здесь его нет
-// ни в одном поле. Копирование — через Quickshell.clipboardText (Wayland).
+// маскированная ссылка `tg://proxy` и пошаговая инструкция. Ключ MTProto
+// показывается отдельно: его отдаёт `telegram.secret` по явному запросу
+// панели (локально, тот же пользователь) — в снапшоте и конфиге он маскирован.
+// Копирование — через Quickshell.clipboardText (Wayland).
 //
 // `previewModel` — демо-режим: объект конфига подставляется вместо invoke.
 // Ни агент, ни файлы в демо не трогаются.
@@ -31,6 +32,13 @@ Card {
   property string errorText: ""
   property string copyNote: ""
 
+  // Ключ MTProto и полная ссылка приходят отдельным методом telegram.secret;
+  // в telegram.config их нет — там только маска.
+  property string secret: ""
+  property bool secretBusy: false
+  property string secretError: ""
+  property string fullTgUrl: ""
+
   readonly property bool preview: root.previewModel !== null
     && root.previewModel !== undefined && typeof root.previewModel === "object"
   readonly property var cfg: root.preview ? root.previewModel : (root.config || {})
@@ -48,7 +56,13 @@ Card {
     ? root.cfg.instructions : []
 
   Component.onCompleted: {
-    if (!root.preview && !root.hasData) root.load()
+    if (root.preview) {
+      // Демо: Backend не зовём, ключ берём из previewModel, если он там есть.
+      if (root.previewModel.secret) root.secret = String(root.previewModel.secret)
+      if (root.previewModel.full_tg_url) root.fullTgUrl = String(root.previewModel.full_tg_url)
+    } else if (!root.hasData) {
+      root.load()
+    }
   }
 
   // --- данные -----------------------------------------------------------
@@ -68,6 +82,29 @@ Card {
         return
       }
       root.config = result
+      // В мосте tg-ws ключ нужен для настройки — подтягиваем сразу.
+      if (root.hasData && root.tgws && root.secretConfigured) root.loadSecret()
+    })
+  }
+
+  function loadSecret() {
+    if (root.preview || root.secretBusy) return
+    root.secretBusy = true
+    root.secretError = ""
+    Backend.invoke("telegram.secret", {}, function(result, error) {
+      root.secretBusy = false
+      if (error) {
+        root.secretError = String(error)
+        return
+      }
+      if (!result || result.ok !== true || !result.secret) {
+        root.secretError = (result && result.error)
+          ? String(result.error) : "ключ не получен"
+        return
+      }
+      root.secret = String(result.secret)
+      root.fullTgUrl = String(result.tg_url || "")
+      root.secretError = ""
     })
   }
 
@@ -217,26 +254,74 @@ Card {
 
     Text {
       width: parent.width
-      visible: root.hasData && root.tgUrl !== ""
+      visible: root.hasData && root.tgws
+      text: root.secret !== ""
+        ? "ключ показан ниже (из ~/.config/TgWsProxy/config.json)"
+        : (root.secretConfigured
+          ? "секрет настроен, ключ ещё не загружен"
+          : "секрет не найден — запустите tg-ws-proxy, он создаст его сам")
+      textFormat: Text.PlainText
+      color: (root.secret !== "" || root.secretConfigured) ? root.dim : root.warning
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.caption
+      wrapMode: Text.WordWrap
+    }
+
+    Text {
+      width: parent.width
+      visible: root.hasData && root.tgws && root.secretConfigured && root.secretBusy
+      text: "читаю ключ…"
+      textFormat: Text.PlainText
+      color: root.dim
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.caption
+    }
+
+    AddressRow {
+      visible: root.hasData && root.tgws && root.secret !== ""
+      label: "Ключ"
+      address: root.secret
+      foreground: root.foreground
+      muted: root.muted
+      accent: root.accent
+      fontFamily: root.fontFamily
+      onCopyRequested: root.copy(root.secret)
+    }
+
+    Text {
+      width: parent.width
+      visible: root.hasData && root.tgws && root.secret === ""
+        && root.secretError !== ""
+      text: root.secretError
+      textFormat: Text.PlainText
+      color: root.warning
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.caption
+      wrapMode: Text.WordWrap
+    }
+
+    // Полная ссылка с реальным ключом — её и вставлять в Telegram.
+    AddressRow {
+      visible: root.hasData && root.fullTgUrl !== ""
+      label: "Ссылка"
+      address: root.fullTgUrl
+      foreground: root.foreground
+      muted: root.muted
+      accent: root.accent
+      fontFamily: root.fontFamily
+      onCopyRequested: root.copy(root.fullTgUrl)
+    }
+
+    // Маскированная ссылка — запасной вариант, пока ключ не загружен.
+    Text {
+      width: parent.width
+      visible: root.hasData && root.tgUrl !== "" && root.fullTgUrl === ""
       text: root.tgUrl
       textFormat: Text.PlainText
       color: root.dim
       font.family: root.fontFamily
       font.pixelSize: Style.font.caption
       wrapMode: Text.WrapAnywhere
-    }
-
-    Text {
-      width: parent.width
-      visible: root.hasData
-      text: root.secretConfigured
-        ? "секрет настроен (панель показывает только маску)"
-        : "секрет не найден — запустите tg-ws-proxy, он создаст его сам"
-      textFormat: Text.PlainText
-      color: root.secretConfigured ? root.dim : root.warning
-      font.family: root.fontFamily
-      font.pixelSize: Style.font.caption
-      wrapMode: Text.WordWrap
     }
 
     // --- инструкция ----------------------------------------------------
