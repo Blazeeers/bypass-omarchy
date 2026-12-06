@@ -145,7 +145,13 @@ def initial_state() -> dict[str, Any]:
             "action": None,
             "facts": [],
         },
-        "wizard": {"needed": True, "step": "transfer", "done_at": 0},
+        "wizard": {
+            "needed": True,
+            "step": "transfer",
+            "done": [],
+            "skipped": [],
+            "done_at": 0,
+        },
         "updates": {"checked": 0, "components": {}, "outdated": []},
         "jobs": [],
         "net": {

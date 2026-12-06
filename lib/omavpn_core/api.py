@@ -9,7 +9,10 @@
 идут в ``bin/omavpn`` отдельным процессом, ``best``/``probe`` — задачами
 :class:`~omavpn_core.jobs.JobManager`. Ф3 закрывает группу ``profile.*``
 через :mod:`profiles`: профиль — набор доменных маршрутов, применение идёт
-командами ``route set/unset --no-restart``. Всё, что относится к Ф4+, пока
+командами ``route set/unset --no-restart``. Ф5 добавляет ``preset.*``
+(сценарии), ``transfer.*`` (экспорт/импорт настроек) и ``wizard.*`` (мастер
+восьми шагов): чтения синхронны, запись — через ``config.save_settings`` и
+``state.save_state`` под ``root``. Всё, что относится к Ф6+, по-прежнему
 возвращает честную заглушку ``{"ok": false, "error": "not_implemented"}``:
 агент не должен делать вид, что умеет то, чего ещё нет.
 """
@@ -24,7 +27,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from . import config, paths, profiles, state, vpn
+from . import config, paths, presets, profiles, state, transfer, vpn, wizard
 from .events import EventBus, state_event
 from .jobs import JobManager
 
@@ -77,20 +80,10 @@ STUB_METHODS = frozenset(
         "youtube.via_vpn",
         "telegram.mode",
         # профили (Ф3) реализованы в profiles.py и сюда не входят.
-        # сценарии (Ф5)
-        "preset.apply",
-        "preset.state",
-        # мастер (Ф5)
-        "wizard.status",
-        "wizard.next",
-        "wizard.back",
-        "wizard.skip",
+        # сценарии (Ф5) реализованы в presets.py и сюда не входят.
+        # мастер (Ф5) реализован в wizard.py; вне его — только wizard.test.
         "wizard.test",
-        "wizard.finish",
-        "wizard.reset",
         # сервис (Ф7)
-        "transfer.export",
-        "transfer.import",
         "theme.set",
         "autoconnect.set",
         "autoheal.set",
@@ -108,6 +101,21 @@ STUB_METHODS = frozenset(
 def not_implemented() -> dict[str, Any]:
     """Копия заглушки: вызывающий не должен случайно менять общий словарь."""
     return dict(_STUB_RESULT)
+
+
+#: Реализованные группы Ф5: вынесены из :data:`STUB_METHODS`.
+PRESET_METHODS = frozenset({"preset.apply", "preset.state"})
+TRANSFER_METHODS = frozenset({"transfer.export", "transfer.import"})
+WIZARD_METHODS = frozenset(
+    {
+        "wizard.status",
+        "wizard.next",
+        "wizard.back",
+        "wizard.skip",
+        "wizard.finish",
+        "wizard.reset",
+    }
+)
 
 
 def default_socket_path(root: str | os.PathLike[str] | None = None) -> Path:
@@ -294,6 +302,90 @@ class Api:
             raise RpcError(ERROR_CODES["invalid_params"], str(exc)) from None
         raise RpcError(ERROR_CODES["method_not_found"], f"метод не найден: {method}")
 
+    # --- сценарии (Ф5) ----------------------------------------------------
+    def _preset_call(self, method: str, params: dict[str, Any]) -> Any:
+        """``preset.state`` — чтение, ``preset.apply`` — сценарий + запись.
+
+        Сценарий меняет только ``routing_mode``/``youtube_via_vpn``/
+        ``blocked_list_enabled``/``discord_via`` и кладёт снимок в
+        ``scenario_snapshot``; сохранение — здесь, после успешной правки.
+        """
+        settings = config.load_settings(self.root).data
+        if method == "preset.state":
+            return {
+                "ok": True,
+                "active": presets.active(settings),
+                "presets": presets.presets(),
+            }
+        preset_id = params.get("id", params.get("preset"))
+        if not isinstance(preset_id, str) or not preset_id.strip():
+            raise RpcError(ERROR_CODES["invalid_params"], "нужен строковый id сценария")
+        try:
+            result = presets.apply(settings, preset_id)
+        except presets.PresetError as exc:
+            raise RpcError(ERROR_CODES["invalid_params"], str(exc)) from None
+        try:
+            config.save_settings(settings, self.root)
+        except config.SettingsError as exc:
+            raise RpcError(
+                ERROR_CODES["internal"], f"настройки не записаны: {exc}"
+            ) from None
+        return result
+
+    # --- перенос настроек (Ф5) --------------------------------------------
+    def _transfer_call(self, method: str, params: dict[str, Any]) -> Any:
+        """Экспорт возвращает словарь для файла, импорт пишет под ``root``."""
+        settings = config.load_settings(self.root).data
+        if method == "transfer.export":
+            include = params.get("include_secrets", False)
+            if not isinstance(include, bool):
+                raise RpcError(
+                    ERROR_CODES["invalid_params"],
+                    "include_secrets должен быть true/false",
+                )
+            return {"ok": True, **transfer.export(settings, include_secrets=include)}
+        payload = params.get("payload", params.get("data"))
+        if payload is None:
+            raise RpcError(
+                ERROR_CODES["invalid_params"], "нужен payload: объект или JSON-строка"
+            )
+        return transfer.import_settings(settings, payload, root=self.root)
+
+    # --- мастер (Ф5) ------------------------------------------------------
+    def _wizard_call(self, method: str, params: dict[str, Any]) -> Any:
+        """Переходы мастера: состояние живёт в ``state.wizard``.
+
+        ``status`` не пишет на диск; все переходы сохраняют снапшот, чтобы
+        перезапуск агента не откатывал шаг.
+        """
+        current = state.load_state(self.root)
+        if method == "wizard.status":
+            return wizard.status(current)
+        if method == "wizard.reset":
+            current["wizard"] = wizard.reset()
+            result = wizard.status(current)
+            state.save_state(current, self.root)
+            return result
+
+        step = params.get("step")
+        if step is not None and not isinstance(step, str):
+            raise RpcError(ERROR_CODES["invalid_params"], "step должен быть строкой")
+        try:
+            if method == "wizard.next":
+                result = wizard.next(current, step)
+            elif method == "wizard.back":
+                result = wizard.back(current, step)
+            elif method == "wizard.skip":
+                if step is None:
+                    raise RpcError(ERROR_CODES["invalid_params"], "нужен step")
+                result = wizard.skip(current, step)
+            else:  # wizard.finish
+                result = wizard.finish(current)
+        except wizard.WizardError as exc:
+            raise RpcError(ERROR_CODES["invalid_params"], str(exc)) from None
+        state.save_state(current, self.root)
+        return result
+
     # --- вызовы -----------------------------------------------------------
     def call(self, method: Any, params: Any = None) -> Any:
         """Выполнить метод. Ошибки — :class:`RpcError`."""
@@ -333,6 +425,12 @@ class Api:
             return self._vpn_call(method, params)
         if method.startswith("profile."):
             return self._profile_call(method, params)
+        if method in PRESET_METHODS:
+            return self._preset_call(method, params)
+        if method in TRANSFER_METHODS:
+            return self._transfer_call(method, params)
+        if method in WIZARD_METHODS:
+            return self._wizard_call(method, params)
         if method in STUB_METHODS:
             return not_implemented()
         raise RpcError(ERROR_CODES["method_not_found"], f"метод не найден: {method}")

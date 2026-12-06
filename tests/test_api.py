@@ -345,3 +345,91 @@ def test_profile_update_and_delete_via_api(agent, monkeypatch):
     assert deleted["ok"] is True and deleted["deleted"] is True
     assert rpc(agent.socket_path, "profile.list")["result"]["profiles"] == []
     assert fake.calls == [["--json", "route", "list"]]
+
+
+# --- сценарии, перенос и мастер (Ф5): реальные вызовы вместо заглушек -----
+
+
+def test_f5_methods_are_not_stubs():
+    for method in (
+        "preset.apply",
+        "preset.state",
+        "transfer.export",
+        "transfer.import",
+        "wizard.status",
+        "wizard.next",
+        "wizard.back",
+        "wizard.skip",
+        "wizard.finish",
+        "wizard.reset",
+    ):
+        assert method not in STUB_METHODS, method
+    assert "wizard.test" in STUB_METHODS
+
+
+def test_preset_apply_and_state_via_api(agent):
+    initial = rpc(agent.socket_path, "preset.state")["result"]
+    assert initial["ok"] is True
+    assert len(initial["presets"]) == 4
+    assert initial["active"]["id"] == "" and initial["active"]["active"] is False
+
+    applied = rpc(agent.socket_path, "preset.apply", {"id": "streams"})["result"]
+    assert applied["ok"] is True and applied["id"] == "streams"
+
+    saved = config.load_settings().data
+    assert saved["youtube_via_vpn"] is False
+    assert saved["scenario_snapshot"]["youtube_via_vpn"] is False
+
+    current = rpc(agent.socket_path, "preset.state")["result"]
+    assert current["active"]["id"] == "streams"
+    assert current["active"]["changed"] is False
+
+    assert rpc(agent.socket_path, "preset.apply", {"id": "нет"})["error"]["code"] == -32602
+    assert rpc(agent.socket_path, "preset.apply", {})["error"]["code"] == -32602
+
+
+def test_transfer_export_and_import_via_api(agent):
+    config.save_settings({"mtu": 1400})
+
+    exported = rpc(agent.socket_path, "transfer.export")["result"]
+    assert exported["ok"] is True
+    assert exported["version"] == 1 and "settings" in exported
+    assert rpc(
+        agent.socket_path, "transfer.export", {"include_secrets": "yes"}
+    )["error"]["code"] == -32602
+
+    report = rpc(
+        agent.socket_path,
+        "transfer.import",
+        {"payload": {"version": 1, "app": "omavpn", "settings": {"mtu": 1500}}},
+    )["result"]
+    assert report["ok"] is True and report["applied"] == ["mtu"]
+    assert Path(report["backup"]).exists()
+    assert config.load_settings().data["mtu"] == 1500
+
+    no_payload = rpc(agent.socket_path, "transfer.import", {})
+    assert no_payload["error"]["code"] == -32602
+
+
+def test_wizard_via_api(agent):
+    fresh = rpc(agent.socket_path, "wizard.status")["result"]
+    assert fresh["ok"] is True and fresh["step"] == "transfer" and fresh["total"] == 8
+
+    for _ in range(5):
+        rpc(agent.socket_path, "wizard.next")
+
+    at_strategy = rpc(agent.socket_path, "wizard.status")["result"]
+    assert at_strategy["step"] == "strategy"
+    refused = rpc(agent.socket_path, "wizard.skip", {"step": "strategy"})
+    assert refused["error"]["code"] == -32602
+
+    finished = rpc(agent.socket_path, "wizard.finish")["result"]
+    assert finished["step"] == "done" and finished["needed"] is False
+    assert state_mod.load_state()["wizard"]["step"] == "done"
+
+    reset = rpc(agent.socket_path, "wizard.reset")["result"]
+    assert reset["step"] == "transfer"
+    assert state_mod.load_state()["wizard"]["step"] == "transfer"
+
+    stub = rpc(agent.socket_path, "wizard.test")["result"]
+    assert stub == {"ok": False, "error": "not_implemented"}
