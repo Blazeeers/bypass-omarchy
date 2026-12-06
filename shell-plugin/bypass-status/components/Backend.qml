@@ -1,0 +1,333 @@
+// Связь QML-панели с агентом omavpn (Ф0).
+//
+// Транспорт — unix-socket агента, JSON-RPC 2.0, одна строка = один объект
+// (план 3.4). Нативные JsonAdapter в Quickshell 0.3.2 нет, поэтому строки
+// разбираются через JSON.parse в JS, а читаются через SplitParser.
+//
+// Почему два сокета, а не один: сервер, получив `events.watch`, уходит в
+// поток событий и больше не читает запросы с этого соединения
+// (lib/omavpn_core/api.py::_serve_events). Поэтому запросы (`status.snapshot`,
+// действия) идут по rpcSocket, а подписка на события — по watchSocket.
+//
+// Фолбэк: если сокет агента недоступен (агент не запущен/старая установка),
+// поднимается `omavpnctl watch` и те же NDJSON-события читаются из stdout.
+// Никаких таймеров лечения/оптимизации/аудита здесь нет и быть не должно:
+// это работа агента (план, Ф4).
+pragma Singleton
+
+import QtQuick
+import Quickshell
+import Quickshell.Io
+
+QtObject {
+  id: root
+
+  // --- пути -------------------------------------------------------------
+  // OMAVPN_SOCKET — прямой override; OMAVPN_ROOT — песочница (совпадает с
+  // lib/omavpn_core/paths.py: <root>/.run/omavpn/agent.sock).
+  property string socketPath: {
+    var explicit = root._env("OMAVPN_SOCKET")
+    if (explicit !== "") return explicit
+    var sandbox = root._env("OMAVPN_ROOT")
+    if (sandbox !== "") return sandbox + "/.run/omavpn/agent.sock"
+    var runtime = root._env("XDG_RUNTIME_DIR")
+    return (runtime !== "" ? runtime : "/run/user/0") + "/omavpn/agent.sock"
+  }
+
+  // OMAVPN_CTL — override для установки; иначе клиент лежит в репозитории
+  // рядом с плагином (bin/omavpnctl). ~/.local/bin не хардкодим.
+  property string ctlPath: {
+    var explicit = root._env("OMAVPN_CTL")
+    if (explicit !== "") return explicit
+    var local = Qt.resolvedUrl("../../../bin/omavpnctl").toString()
+    return local.indexOf("file://") === 0 ? decodeURIComponent(local.slice(7)) : local
+  }
+
+  // --- публичное состояние ---------------------------------------------
+  // Есть живой канал данных: сокет или фолбэк-watch.
+  readonly property bool connected: root._rpcUp || root.fallbackActive
+  property var snapshot: ({})
+  property string lastError: ""
+  property var pending: ({})
+  property int pendingCount: 0
+  // Последние события по типам: traffic/health/audit/activity/job/notice.
+  property var queues: ({})
+  // Последнее job-событие отдельно: по нему Ф1 рисует busy/прогресс.
+  property var job: null
+  property int rev: 0
+  // Источник данных: true — omavpnctl watch (сокет недоступен).
+  property bool fallbackActive: false
+
+  // --- настройки --------------------------------------------------------
+  readonly property int queueLimit: 60
+  readonly property int requestTimeoutMs: 10000
+  readonly property int reconnectMs: 1500
+  readonly property int fallbackCooldownMs: 5000
+
+  // --- служебное --------------------------------------------------------
+  property bool _rpcUp: false
+  property int _nextId: 0
+  property int _lastFallbackAt: 0
+
+  function _env(name) {
+    var value = Quickshell.env(name)
+    return (value === undefined || value === null) ? "" : String(value)
+  }
+
+  // --- RPC --------------------------------------------------------------
+  property Socket rpcSocket: Socket {
+    path: root.socketPath
+    parser: SplitParser {
+      onRead: function(line) { root._onRpcLine(line) }
+    }
+    onConnectionStateChanged: root._onRpcState()
+    onError: function(error) { root._onSocketError(error) }
+  }
+
+  property Socket watchSocket: Socket {
+    path: root.socketPath
+    parser: SplitParser {
+      onRead: function(line) { root._onWatchLine(line) }
+    }
+    onConnectionStateChanged: {
+      if (!root.watchSocket.connected) return
+      root.watchSocket.write('{"jsonrpc":"2.0","id":"watch","method":"events.watch"}\n')
+      root.watchSocket.flush()
+    }
+  }
+
+  property Timer reconnectTimer: Timer {
+    interval: root.reconnectMs
+    repeat: true
+    onTriggered: root._reconnect()
+  }
+
+  // Проверка дедлайнов запросов; не лечение и не опрос — только pending.
+  property Timer timeoutTimer: Timer {
+    interval: 500
+    repeat: true
+    running: root.pendingCount > 0
+    onTriggered: root._expirePending()
+  }
+
+  // Фолбэк без сокета: stdout omavpnctl watch — тот же NDJSON.
+  property Process fallbackWatch: Process {
+    command: [root.ctlPath, "--socket", root.socketPath, "watch"]
+    running: root.fallbackActive
+    stdout: SplitParser {
+      onRead: function(line) { root._onWatchLine(line) }
+    }
+    onExited: {
+      if (root.fallbackActive) root.fallbackActive = false
+      root._startReconnect()
+    }
+  }
+
+  Component.onCompleted: {
+    root.rpcSocket.connected = true
+    root._startReconnect()
+  }
+
+  // --- публичные методы -------------------------------------------------
+  function invoke(method, params, callback) {
+    if (!root._rpcUp) {
+      const message = "агент недоступен: " + root.socketPath
+      root.lastError = message
+      if (callback) callback(null, message)
+      return 0
+    }
+    var id = ++root._nextId
+    var entry = {
+      id: id,
+      method: method,
+      callback: callback || null,
+      deadline: Date.now() + root.requestTimeoutMs
+    }
+    var map = {}
+    for (const key in root.pending) map[key] = root.pending[key]
+    map[String(id)] = entry
+    root.pending = map
+    root.pendingCount = Object.keys(map).length
+    var request = { jsonrpc: "2.0", id: id, method: method }
+    if (params !== undefined && params !== null) request.params = params
+    root.rpcSocket.write(JSON.stringify(request) + "\n")
+    root.rpcSocket.flush()
+    return id
+  }
+
+  function requestStatus() {
+    return root.invoke("status.snapshot", {}, function(result, error) {
+      if (error) {
+        root.lastError = error
+        return
+      }
+      if (result && typeof result === "object") root._applyState(result, result.rev)
+    })
+  }
+
+  // --- разбор строк -----------------------------------------------------
+  function _onRpcLine(line) {
+    var message = root._parse(line)
+    if (!message) return
+    if (message.id !== undefined && message.id !== null
+        && ("result" in message || "error" in message)) {
+      root._resolve(message)
+      return
+    }
+    root._dispatch(message)
+  }
+
+  function _onWatchLine(line) {
+    var message = root._parse(line)
+    if (!message) return
+    root._dispatch(message)
+  }
+
+  function _parse(line) {
+    var text = String(line).trim()
+    if (text === "") return null
+    try {
+      const message = JSON.parse(text)
+      return (message && typeof message === "object") ? message : null
+    } catch (e) {
+      root.lastError = "битый JSON от агента: " + e.message
+      return null
+    }
+  }
+
+  function _dispatch(message) {
+    if (message.method === "event" && message.params) {
+      root._onEvent(message.params)
+      return
+    }
+    if (message.type) root._onEvent(message)
+  }
+
+  function _resolve(message) {
+    var key = String(message.id)
+    var entry = root.pending[key]
+    if (!entry) return
+    var map = {}
+    for (const id in root.pending) if (id !== key) map[id] = root.pending[id]
+    root.pending = map
+    root.pendingCount = Object.keys(map).length
+    if (message.error) {
+      const text = String(message.error.message || "ошибка RPC")
+      root.lastError = text
+      if (entry.callback) entry.callback(null, text)
+      return
+    }
+    if (entry.callback) entry.callback(message.result, null)
+  }
+
+  function _onEvent(event) {
+    var type = String(event.type || "")
+    if (type === "") return
+    if (type === "state" && event.state && typeof event.state === "object") {
+      root._applyState(event.state, event.rev)
+      return
+    }
+    var queues = {}
+    for (const key in root.queues) queues[key] = root.queues[key]
+    var list = queues[type] ? queues[type].slice() : []
+    list.push(event)
+    if (list.length > root.queueLimit) list = list.slice(list.length - root.queueLimit)
+    queues[type] = list
+    root.queues = queues
+    if (type === "job") root.job = event
+  }
+
+  function _applyState(value, rev) {
+    root.snapshot = value
+    root.rev = (rev !== undefined && rev !== null) ? Number(rev) : Number(value.rev || 0)
+    root.lastError = ""
+  }
+
+  // --- соединение -------------------------------------------------------
+  function _onRpcState() {
+    root._rpcUp = root.rpcSocket.connected
+    if (root._rpcUp) {
+      root.reconnectTimer.stop()
+      root._stopFallback()
+      root.requestStatus()
+      if (!root.watchSocket.connected) root.watchSocket.connected = true
+      return
+    }
+    root._failAllPending("соединение с агентом потеряно")
+    if (root.watchSocket.connected) root.watchSocket.connected = false
+    root._maybeStartFallback()
+    root._startReconnect()
+  }
+
+  function _onSocketError(error) {
+    // Код QLocalSocket в тексте не нужен пользователю: путь информативнее.
+    root.lastError = "сокет агента недоступен: " + root.socketPath
+    root._maybeStartFallback()
+    root._startReconnect()
+  }
+
+  function _startReconnect() {
+    if (!root.reconnectTimer.running) root.reconnectTimer.start()
+  }
+
+  function _reconnect() {
+    if (!root._rpcUp) {
+      // Target state уже true после неудачи — без toggle повторного connect нет
+      // (см. docs Quickshell.Io/Socket).
+      root.rpcSocket.connected = false
+      root.rpcSocket.connected = true
+      return
+    }
+    if (!root.watchSocket.connected) {
+      root.watchSocket.connected = false
+      root.watchSocket.connected = true
+      return
+    }
+    root.reconnectTimer.stop()
+  }
+
+  // --- фолбэк через omavpnctl watch -------------------------------------
+  function _maybeStartFallback() {
+    if (root.fallbackActive) return
+    if (root.ctlPath === "") return
+    var now = Date.now()
+    if (root._lastFallbackAt > 0 && now - root._lastFallbackAt < root.fallbackCooldownMs) return
+    root._lastFallbackAt = now
+    root.fallbackActive = true
+  }
+
+  function _stopFallback() {
+    if (root.fallbackActive) root.fallbackActive = false
+  }
+
+  // --- pending ----------------------------------------------------------
+  function _expirePending() {
+    var now = Date.now()
+    var expired = []
+    var map = {}
+    for (const id in root.pending) {
+      const entry = root.pending[id]
+      if (entry.deadline <= now) expired.push(entry)
+      else map[id] = entry
+    }
+    if (expired.length === 0) return
+    root.pending = map
+    root.pendingCount = Object.keys(map).length
+    for (let i = 0; i < expired.length; i++) {
+      const text = "агент не ответил на " + expired[i].method
+      root.lastError = text
+      if (expired[i].callback) expired[i].callback(null, text)
+    }
+  }
+
+  function _failAllPending(message) {
+    var entries = []
+    for (const id in root.pending) entries.push(root.pending[id])
+    if (entries.length === 0) return
+    root.pending = ({})
+    root.pendingCount = 0
+    for (let i = 0; i < entries.length; i++) {
+      if (entries[i].callback) entries[i].callback(null, message)
+    }
+  }
+}
