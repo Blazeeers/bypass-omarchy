@@ -381,4 +381,104 @@ def test_real_actions_still_fail_without_result(tmp_path):
     assert sup.fsm.backoff_until > NOW
 
 
+# --- B17: лечим только подтверждённое плохое здоровье ---------------------
+
+
+def _set_health(root, level, checked):
+    st = state.load_state(root)
+    st["health"]["level"] = level
+    st["health"]["verdict"] = level
+    st["health"]["checked"] = checked
+    state.save_state(st, root)
+
+
+def _heal_watch(tmp_path):
+    calls = []
+    sup = _sup(
+        tmp_path,
+        dry_run=False,
+        fsm_instance=_on_guard(),
+        actions={"heal": lambda: calls.append("heal") or True},
+    )
+    return sup, calls
+
+
+def test_single_degraded_report_does_not_heal(tmp_path):
+    _seed_health(tmp_path, "degraded", NOW, vpn_state="on")
+    sup, calls = _heal_watch(tmp_path)
+
+    sup.tick(NOW)
+
+    assert calls == []
+    assert sup.fsm.state == fsm.ON
+    assert sup.fsm.health_level == "unknown"   # не подтверждено
+
+
+def test_two_distinct_degraded_reports_confirm_and_heal(tmp_path):
+    _seed_health(tmp_path, "degraded", NOW, vpn_state="on")
+    sup, calls = _heal_watch(tmp_path)
+
+    sup.tick(NOW)
+    assert calls == []
+
+    _set_health(tmp_path, "degraded", NOW + 20)
+    sup.tick(NOW + 20)
+
+    assert calls == ["heal"]
+    assert sup.fsm.health_level == "degraded"
+
+
+def test_two_distinct_down_reports_confirm(tmp_path):
+    _seed_health(tmp_path, "down", NOW, vpn_state="on")
+    sup, calls = _heal_watch(tmp_path)
+
+    sup.tick(NOW)
+    assert calls == [] and sup.fsm.health_level == "unknown"
+
+    _set_health(tmp_path, "down", NOW + 20)
+    sup.tick(NOW + 20)
+
+    assert calls == ["heal"]
+    assert sup.fsm.health_level == "down"
+
+
+def test_ok_level_applies_immediately_from_first_report(tmp_path):
+    _seed_health(tmp_path, "degraded", NOW, vpn_state="on")
+    sup, calls = _heal_watch(tmp_path)
+    sup.tick(NOW)                              # degraded не подтверждён
+
+    _set_health(tmp_path, "ok", NOW + 10)
+    sup.tick(NOW + 10)
+
+    assert sup.fsm.health_level == "ok"        # восстановление не задерживаем
+    assert sup.fsm.state == fsm.ON
+    assert calls == []
+
+
+def test_same_checked_report_is_counted_once_for_degraded(tmp_path):
+    _seed_health(tmp_path, "degraded", NOW, vpn_state="on")
+    sup, calls = _heal_watch(tmp_path)
+
+    sup.tick(NOW)
+    sup.tick(NOW + 5)                          # тот же отчёт, другой тик
+    assert sup._health_down_streak == 1
+    assert calls == []
+
+
+def test_ok_resets_bad_series(tmp_path):
+    _seed_health(tmp_path, "down", NOW, vpn_state="on")
+    sup, calls = _heal_watch(tmp_path)
+
+    sup.tick(NOW)                              # streak 1
+    _set_health(tmp_path, "ok", NOW + 10)
+    sup.tick(NOW + 10)                         # серия сброшена
+    _set_health(tmp_path, "down", NOW + 20)
+    sup.tick(NOW + 20)                         # это снова первый отчёт
+
+    assert sup._health_down_streak == 1
+    assert sup.fsm.health_level == "unknown"
+    assert calls == []
+
+
+
 

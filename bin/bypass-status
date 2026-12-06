@@ -1020,8 +1020,9 @@ def health_items(app: str, cli: str) -> tuple[list, dict]:
                       "detail": "сеть чистая, обход не нужен"})
     elif z.get("mode") == "vpn":
         # autotune в этой сети выбрал режим VPN: zapret выключен намеренно.
-        # Это не поломка — иначе виджет краснел бы всегда, хотя всё работает.
-        items.append({"id": "zapret", "name": "zapret", "state": "warn",
+        # Это НЕ поломка и не повод лечить: держим состояние нейтральным
+        # (idle), иначе verdict=warn → degraded → FSM зря перезапускает VPN.
+        items.append({"id": "zapret", "name": "zapret", "state": "idle",
                       "detail": "в этой сети выбран режим VPN, обход не используется"})
     elif z.get("service") != "active":
         items.append({"id": "zapret", "name": "zapret", "state": "bad",

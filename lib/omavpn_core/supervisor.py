@@ -59,10 +59,13 @@ DEFAULT_TRAFFIC_INTERVAL = 1.0
 DEFAULT_HEALTH_INTERVAL = 600.0
 #: Период чтения журнала действий.
 DEFAULT_ACTIVITY_INTERVAL = 30.0
-#: Перепровод health при ``down``: один отчёт — ещё не приговор, ждём второй.
-HEALTH_DOWN_RECHECK = 120.0
-#: Сколько подряд идущих разных отчётов ``down`` нужно, чтобы лечить.
-HEALTH_DOWN_CONFIRM = 2
+#: Перепровод health при плохом уровне: один отчёт — ещё не приговор.
+HEALTH_BAD_RECHECK = 120.0
+#: Сколько подряд идущих разных отчётов плохого уровня нужно, чтобы лечить.
+HEALTH_BAD_CONFIRM = 2
+#: Прежние имена (совместимость со старыми ссылками).
+HEALTH_DOWN_RECHECK = HEALTH_BAD_RECHECK
+HEALTH_DOWN_CONFIRM = HEALTH_BAD_CONFIRM
 #: Порог ротации ``agent.log``: 256 КБ (G8). Старый лог уходит в ``.1``.
 LOG_MAX_BYTES = 256 * 1024
 
@@ -299,9 +302,10 @@ class Supervisor:
         self._last_activity = 0.0
         self._last_health = 0.0
         self._pending_health: dict | None = None
-        #: Подтверждение down: сколько разных отчётов подряд и какой из них.
+        #: Подтверждение плохого health: сколько разных отчётов подряд и какой.
         self._health_down_streak = 0
         self._health_down_checked = 0.0
+        self._health_bad_level = ""
         self._fsm_bootstrapped = False
 
     # --- один шаг ---------------------------------------------------------
@@ -429,27 +433,44 @@ class Supervisor:
         return level, checked, fresh
 
     def _update_health_confirmation(self, snapshot: dict[str, Any], moment: float) -> None:
-        """Считать разные отчёты ``down`` подряд, не накручивая один и тот же."""
+        """Считать разные отчёты плохого уровня подряд, не накручивая один.
+
+        Подтверждение общее для ``down`` и ``degraded``: разовый флап пробы
+        (Telegram через прокси, троттлинг YouTube) не должен запускать restart.
+        Серия считается по паре ``(level, checked)``; ``ok``/``unknown`` или
+        смена уровня её сбрасывают.
+        """
         level, checked, fresh = self._health_view(snapshot, moment)
-        if not fresh or level != "down":
+        if not fresh or level in ("ok", "unknown"):
             self._health_down_streak = 0
             self._health_down_checked = 0.0
+            self._health_bad_level = ""
             return
-        if checked == self._health_down_checked:
+        if checked == self._health_down_checked and level == self._health_bad_level:
             return  # тот же отчёт повторно не считаем
-        if self._health_down_checked > 0 and checked > self._health_down_checked:
+        if (
+            level == self._health_bad_level
+            and self._health_down_checked > 0
+            and checked > self._health_down_checked
+        ):
             self._health_down_streak += 1
         else:
+            # Новый уровень (в том числе лучше) — серия начинается заново.
             self._health_down_streak = 1
         self._health_down_checked = checked
+        self._health_bad_level = level
 
     def _fsm_health_level(self, snapshot: dict[str, Any], moment: float) -> str:
-        """Уровень для FSM: ``down`` — только после подтверждения двумя отчётами."""
+        """Уровень для FSM: плохой — только после подтверждения двумя отчётами."""
         level, _checked, fresh = self._health_view(snapshot, moment)
         if not fresh:
             return "unknown"
-        if level == "down" and self._health_down_streak < HEALTH_DOWN_CONFIRM:
-            return "unknown"
+        if level in ("down", "degraded"):
+            if (
+                self._health_bad_level != level
+                or self._health_down_streak < HEALTH_BAD_CONFIRM
+            ):
+                return "unknown"
         return level
 
     # --- FSM надзора ------------------------------------------------------
@@ -672,10 +693,10 @@ class Supervisor:
         if thread is not None and thread.is_alive():
             return
         due = self._last_health <= 0 or moment - self._last_health >= self.health_interval
-        if not due and level == "down":
+        if not due and level in ("down", "degraded"):
             # Плохой отчёт без подтверждения: перепроверяем раньше обычного
-            # периода, чтобы не лечить по разовому сбою и не держать красный бар.
-            due = moment - self._last_health >= HEALTH_DOWN_RECHECK
+            # периода, чтобы не лечить по разовому флапу пробы.
+            due = moment - self._last_health >= HEALTH_BAD_RECHECK
         if not due:
             return
         self._last_health = moment
