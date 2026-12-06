@@ -52,7 +52,7 @@ Item {
   property bool transferBusy: false
   property var transferReport: null
 
-  readonly property int sectionCount: 6
+  readonly property int sectionCount: 7
 
   readonly property string fontFamily: Style.font.family
   readonly property color fg: Commons.Color.foreground
@@ -843,6 +843,26 @@ Item {
         font.family: root.fontFamily
         font.pixelSize: Style.font.caption
         wrapMode: Text.WordWrap
+      }
+    }
+
+    // --- свои проверки -------------------------------------------------
+    Card {
+      width: parent.width
+      title: "Свои проверки"
+      icon: "✓"
+      foreground: root.fg
+      accent: root.accent
+      urgent: root.urgent
+
+      ChecksEditor {
+        width: parent.width
+        previewModel: root.preview ? (root.model.checks || null) : null
+        foreground: root.fg
+        accent: root.accent
+        warning: root.warning
+        urgent: root.urgent
+        muted: root.muted
       }
     }
 
