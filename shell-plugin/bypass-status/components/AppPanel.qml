@@ -75,8 +75,11 @@ KeyboardPanel {
   // панель бара, отступы темы и предел экрана.
   contentWidth: root.fittedContentWidth(Style.space(440))
   contentHeight: root.fittedContentHeight(root.desiredHeight, Style.space(640))
+  // +16 px запаса: «Главная» упиралась в край и включала полосу прокрутки
+  // из-за долей пикселя. При реальном переполнении Flickable по-прежнему
+  // сам включает прокрутку (contentHeight > height), лишний запас её не глушит.
   readonly property real desiredHeight: header.implicitHeight + strip.implicitHeight
-    + view.implicitHeight + column.spacing * 2
+    + view.implicitHeight + column.spacing * 2 + Style.space(16)
 
   function selectTab(index) {
     if (index >= 0 && index < root.tabs.length) root.currentIndex = index
