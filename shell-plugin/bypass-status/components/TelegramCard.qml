@@ -1,10 +1,9 @@
-// Карточка Telegram (Ф7b, G2): готовый конфиг для Telegram Desktop.
+// Карточка Telegram (Ф7b, G2): два способа подключения в одном месте.
 //
-// Данные — ответ `telegram.config`: режим (Xray SOCKS5 или мост tg-ws), адреса
-// и пошаговая инструкция. Ключ MTProto показывается отдельной строкой «Секрет»:
-// его отдаёт `telegram.secret` по явному запросу панели (локально, тот же
-// пользователь) — в снапшоте и конфиге он маскирован.
-// Копирование — через Quickshell.clipboardText (Wayland).
+// Данные — ответ `telegram.config`: адреса SOCKS5 (Xray) и моста tg-ws,
+// признак запущенного моста, наличие ключа. Ключ MTProto приходит отдельным
+// запросом `telegram.secret` (локально, тот же пользователь) — в снапшоте
+// и конфиге он маскирован. Тексты инструкций живут здесь, в карточке.
 //
 // `previewModel` — демо-режим: объект конфига подставляется вместо invoke.
 // Ни агент, ни файлы в демо не трогаются.
@@ -43,15 +42,15 @@ Card {
   readonly property var cfg: root.preview ? root.previewModel : (root.config || {})
   readonly property bool hasData: root.cfg.ok === true
   readonly property string mode: String(root.cfg.mode || "xray")
-  readonly property bool tgws: root.mode === "tgws"
-  readonly property string modeText: root.tgws ? "мост tg-ws (MTProto)" : "Xray SOCKS5"
-  readonly property string socksAddress: String(root.cfg.socks_host || "127.0.0.1")
-    + ":" + String(root.cfg.socks_port || 10818)
+  // Признак живого моста: явное поле из конфига важнее производного режима.
+  readonly property bool tgws: root.cfg.tgws_running !== undefined
+    && root.cfg.tgws_running !== null
+    ? root.cfg.tgws_running === true : root.mode === "tgws"
+  readonly property string socksHost: String(root.cfg.socks_host || "127.0.0.1")
+  readonly property string socksPort: String(root.cfg.socks_port || 10818)
   readonly property string tgHost: String(root.cfg.tg_host || "127.0.0.1")
   readonly property string tgPort: String(root.cfg.tg_port || 1443)
   readonly property bool secretConfigured: root.cfg.secret_configured === true
-  readonly property var instructions: Array.isArray(root.cfg.instructions)
-    ? root.cfg.instructions : []
 
   Component.onCompleted: {
     if (root.preview) {
@@ -79,8 +78,9 @@ Card {
         return
       }
       root.config = result
-      // В мосте tg-ws ключ нужен для настройки — подтягиваем сразу.
-      if (root.hasData && root.tgws && root.secretConfigured) root.loadSecret()
+      // Ключ нужен для настройки MTProto — подтягиваем сразу, даже если
+      // мост сейчас выключен: ключ от этого не пропадает.
+      if (root.hasData && root.secretConfigured) root.loadSecret()
     })
   }
 
@@ -108,7 +108,9 @@ Card {
     var value = String(text || "")
     if (value === "") return
     Quickshell.clipboardText = value
-    root.copyNote = "скопировано: " + value
+    // Ключ не показываем в подтверждении: он не должен светиться в панели.
+    root.copyNote = (value === root.secret) ? "секрет скопирован"
+      : "скопировано: " + value
   }
 
   // --- адрес с кнопкой «копировать» -------------------------------------
@@ -177,6 +179,74 @@ Card {
     }
   }
 
+  // --- один шаг нумерованного списка ------------------------------------
+  component StepRow: Row {
+    id: step
+    property int number: 0
+    property string text: ""
+
+    width: parent.width
+    spacing: Style.space(6)
+
+    Text {
+      width: Style.space(16)
+      text: String(step.number) + "."
+      textFormat: Text.PlainText
+      color: root.accent
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.caption
+    }
+
+    Text {
+      width: Math.max(0, step.width - Style.space(16) - step.spacing)
+      text: step.text
+      textFormat: Text.PlainText
+      color: root.dim
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.caption
+      wrapMode: Text.WordWrap
+    }
+  }
+
+  // Список шагов: массив строк → нумерованные строки.
+  component StepList: Column {
+    id: list
+    property var steps: []
+
+    width: parent.width
+    spacing: Style.space(3)
+
+    Repeater {
+      model: list.steps
+
+      delegate: StepRow {
+        required property var modelData
+        required property int index
+        number: index + 1
+        text: String(modelData)
+      }
+    }
+  }
+
+  component SectionTitle: Text {
+    width: parent.width
+    textFormat: Text.PlainText
+    color: root.foreground
+    font.family: root.fontFamily
+    font.pixelSize: Style.font.bodySmall
+    font.bold: true
+    wrapMode: Text.WordWrap
+  }
+
+  component SectionNote: Text {
+    width: parent.width
+    textFormat: Text.PlainText
+    color: root.dim
+    font.family: root.fontFamily
+    font.pixelSize: Style.font.caption
+    wrapMode: Text.WordWrap
+  }
+
   // --- содержимое -------------------------------------------------------
   Column {
     id: body
@@ -215,143 +285,175 @@ Card {
       wrapMode: Text.WordWrap
     }
 
-    Text {
-      width: parent.width
+    SectionNote {
       visible: root.hasData
-      text: "режим: " + root.modeText
-      textFormat: Text.PlainText
-      color: root.foreground
-      font.family: root.fontFamily
-      font.pixelSize: Style.font.bodySmall
+      text: "Два способа подключить Telegram. Обычно достаточно MTProto "
+        + "(мост tg-ws); SOCKS5 — запасной, через VPN."
     }
 
-    // SOCKS5 Xray полезен всегда: даже при мосте tg-ws это запасной путь.
-    AddressRow {
-      visible: root.hasData
-      label: "SOCKS5"
-      address: root.socksAddress
-      foreground: root.foreground
-      muted: root.muted
-      accent: root.accent
-      fontFamily: root.fontFamily
-      onCopyRequested: root.copy(root.socksAddress)
-    }
-
-    // Поля как в Telegram при добавлении MTProto-прокси: Сервер, Порт, Секрет.
-    AddressRow {
-      visible: root.hasData && root.tgws
-      label: "Сервер"
-      address: root.tgHost
-      foreground: root.foreground
-      muted: root.muted
-      accent: root.accent
-      fontFamily: root.fontFamily
-      onCopyRequested: root.copy(root.tgHost)
-    }
-
-    AddressRow {
-      visible: root.hasData && root.tgws
-      label: "Порт"
-      address: root.tgPort
-      foreground: root.foreground
-      muted: root.muted
-      accent: root.accent
-      fontFamily: root.fontFamily
-      onCopyRequested: root.copy(root.tgPort)
-    }
-
-    Text {
-      width: parent.width
-      visible: root.hasData && root.tgws
-        && (root.secret !== "" || !root.secretConfigured)
-      text: root.secret !== ""
-        ? "ключ (поле «Секрет» в Telegram) — ниже"
-        : "секрет не найден — запустите tg-ws-proxy"
-      textFormat: Text.PlainText
-      color: root.secret !== "" ? root.dim : root.warning
-      font.family: root.fontFamily
-      font.pixelSize: Style.font.caption
-      wrapMode: Text.WordWrap
-    }
-
-    Text {
-      width: parent.width
-      visible: root.hasData && root.tgws && root.secretConfigured && root.secretBusy
-      text: "читаю ключ…"
-      textFormat: Text.PlainText
-      color: root.dim
-      font.family: root.fontFamily
-      font.pixelSize: Style.font.caption
-    }
-
-    AddressRow {
-      visible: root.hasData && root.tgws && root.secret !== ""
-      label: "Секрет"
-      address: root.secret
-      foreground: root.foreground
-      muted: root.muted
-      accent: root.accent
-      fontFamily: root.fontFamily
-      onCopyRequested: root.copy(root.secret)
-    }
-
-    Text {
-      width: parent.width
-      visible: root.hasData && root.tgws && root.secret === ""
-        && root.secretError !== ""
-      text: root.secretError
-      textFormat: Text.PlainText
-      color: root.warning
-      font.family: root.fontFamily
-      font.pixelSize: Style.font.caption
-      wrapMode: Text.WordWrap
-    }
-
-    // --- инструкция ----------------------------------------------------
+    // --- MTProto: локальный мост tg-ws ----------------------------------
     Column {
       width: parent.width
-      visible: root.hasData && root.instructions.length > 0
-      spacing: Style.space(3)
+      visible: root.hasData
+      spacing: Style.space(4)
+
+      SectionTitle {
+        text: "MTProto — мост tg-ws (основной)"
+      }
+
+      SectionNote {
+        text: "Локальный мост tg-ws-proxy. Telegram ходит через него напрямую — "
+          + "VPN для этого не нужен. Работает, пока запущен tg-ws."
+      }
 
       Text {
         width: parent.width
-        text: "Как подключить"
+        text: root.tgws ? "мост работает"
+          : "мост сейчас выключен — включите tg-ws"
         textFormat: Text.PlainText
-        color: root.foreground
+        color: root.tgws ? root.accent : root.warning
         font.family: root.fontFamily
         font.pixelSize: Style.font.caption
+        wrapMode: Text.WordWrap
+      }
+
+      AddressRow {
+        label: "Сервер"
+        address: root.tgHost
+        foreground: root.foreground
+        muted: root.muted
+        accent: root.accent
+        fontFamily: root.fontFamily
+        onCopyRequested: root.copy(root.tgHost)
+      }
+
+      AddressRow {
+        label: "Порт"
+        address: root.tgPort
+        foreground: root.foreground
+        muted: root.muted
+        accent: root.accent
+        fontFamily: root.fontFamily
+        onCopyRequested: root.copy(root.tgPort)
+      }
+
+      Text {
+        width: parent.width
+        visible: root.secretBusy && root.secret === ""
+        text: "читаю ключ…"
+        textFormat: Text.PlainText
+        color: root.dim
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+      }
+
+      AddressRow {
+        visible: root.secret !== ""
+        label: "Секрет"
+        address: root.secret
+        foreground: root.foreground
+        muted: root.muted
+        accent: root.accent
+        fontFamily: root.fontFamily
+        onCopyRequested: root.copy(root.secret)
+      }
+
+      Text {
+        width: parent.width
+        visible: root.secret === "" && !root.secretBusy
+          && (root.secretError !== "" || !root.secretConfigured)
+        text: root.secretError !== "" ? root.secretError
+          : "секрет не найден — запустите tg-ws-proxy"
+        textFormat: Text.PlainText
+        color: root.warning
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+        wrapMode: Text.WordWrap
+      }
+
+      SectionNote {
+        text: "Как подключить"
+        color: root.foreground
         font.bold: true
       }
 
-      Repeater {
-        model: root.instructions
+      StepList {
+        steps: [
+          "Telegram → Настройки → Продвинутые → Тип подключения → Добавить прокси.",
+          "Выберите MTProto.",
+          "Укажите: Сервер — " + root.tgHost + ", Порт — " + root.tgPort
+            + ", Секрет — скопируйте из поля «Секрет» выше.",
+          "Сохраните и включите прокси."
+        ]
+      }
 
-        delegate: Row {
-          id: step
-          required property var modelData
-          required property int index
-          width: parent.width
-          spacing: Style.space(6)
+      SectionNote {
+        text: "Если не грузятся фото и видео — очистите поле DC→IP "
+          + "в настройках прокси."
+      }
+    }
 
-          Text {
-            width: Style.space(16)
-            text: String(step.index + 1) + "."
-            textFormat: Text.PlainText
-            color: root.accent
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.caption
-          }
+    // Тонкий разделитель между способами.
+    Rectangle {
+      width: parent.width
+      height: 1
+      visible: root.hasData
+      color: root.hairline
+    }
 
-          Text {
-            width: Math.max(0, step.width - Style.space(16) - step.spacing)
-            text: String(step.modelData)
-            textFormat: Text.PlainText
-            color: root.dim
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.caption
-            wrapMode: Text.WordWrap
-          }
-        }
+    // --- SOCKS5: запасной путь через Xray -------------------------------
+    Column {
+      width: parent.width
+      visible: root.hasData
+      spacing: Style.space(4)
+
+      SectionTitle {
+        text: "SOCKS5 — через VPN (запасной)"
+      }
+
+      SectionNote {
+        text: "Это SOCKS5-прокси от Xray. Работает ТОЛЬКО когда включён VPN "
+          + "(прокси поднимается вместе с ним). Нужен, если мост tg-ws недоступен."
+      }
+
+      AddressRow {
+        label: "Сервер"
+        address: root.socksHost
+        foreground: root.foreground
+        muted: root.muted
+        accent: root.accent
+        fontFamily: root.fontFamily
+        onCopyRequested: root.copy(root.socksHost)
+      }
+
+      AddressRow {
+        label: "Порт"
+        address: root.socksPort
+        foreground: root.foreground
+        muted: root.muted
+        accent: root.accent
+        fontFamily: root.fontFamily
+        onCopyRequested: root.copy(root.socksPort)
+      }
+
+      SectionNote {
+        text: "Логин и пароль не нужны."
+      }
+
+      SectionNote {
+        text: "Как подключить"
+        color: root.foreground
+        font.bold: true
+      }
+
+      StepList {
+        steps: [
+          "Telegram → Настройки → Продвинутые → Тип подключения → Добавить прокси.",
+          "Выберите SOCKS5.",
+          "Укажите: Сервер — " + root.socksHost + ", Порт — " + root.socksPort
+            + "; логин и пароль оставьте пустыми.",
+          "Сохраните и включите. Прокси оживёт, только когда VPN включён."
+        ]
       }
     }
 
