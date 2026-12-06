@@ -207,3 +207,63 @@ def test_installer_ships_root_owned_binaries_and_uses_them_in_hook():
     assert "setcap cap_net_admin,cap_net_raw+ep '$SYS_BIN/sing-box'" in install
     hook = (REPO / "system" / "95-omavpn-net").read_text(encoding="utf-8")
     assert "OMAVPN=@OMAVPN@" in hook
+
+
+@pytest.fixture(scope="module")
+def updater_cli():
+    return _load("omavpn_updater_fix_test", "bin/omavpn-updater")
+
+
+def test_release_ref_pins_tag_and_commit(updater_cli, monkeypatch):
+    sha = "a" * 40
+
+    def fake_http(url, api=False):
+        if url == updater_cli.RELEASES_API:
+            return json.dumps([
+                {"tag_name": "v9.9.9", "draft": True},
+                {"tag_name": "v4.0.0-rc.2", "draft": False},
+            ])
+        if url.startswith(updater_cli.COMMIT_BY_REF):
+            return json.dumps({"sha": sha})
+        return ""
+
+    monkeypatch.setattr(updater_cli, "_http_text", fake_http)
+    assert updater_cli._release_ref() == ("v4.0.0-rc.2", sha)
+
+
+def test_release_ref_requires_release(updater_cli, monkeypatch):
+    monkeypatch.setattr(updater_cli, "_http_text", lambda url, api=False: "[]")
+    assert updater_cli._release_ref() == ("", "")
+
+
+def test_gather_updates_uses_release_commit_for_manifest_and_install(
+    updater_cli, sandbox, monkeypatch,
+):
+    sha = "b" * 40
+    seen = []
+
+    def fake_http(url, api=False):
+        if url == updater_cli.RELEASES_API:
+            return json.dumps([{"tag_name": "v4.0.0-rc.2", "draft": False}])
+        if url.startswith(updater_cli.COMMIT_BY_REF):
+            return json.dumps({"sha": sha})
+        seen.append(url)
+        if url.endswith("/manifest.json"):
+            return json.dumps({"version": "4.0.1"})
+        if url.endswith("/install.sh"):
+            return 'XRAY_VER="26.3.27"\nSB_VER="1.14.1"\n'
+        return ""
+
+    monkeypatch.setattr(updater_cli, "_http_text", fake_http)
+    monkeypatch.setattr(updater_cli, "_gh_latest", lambda repo: "1.0.0")
+    monkeypatch.setattr(updater_cli, "_components_meta", lambda: {})
+    monkeypatch.setattr(updater_cli, "_bin_version", lambda *a, **k: "1.0.0")
+    monkeypatch.setattr(updater_cli, "HOME", str(sandbox))
+    monkeypatch.setattr(updater_cli, "PLUGIN_DIR", str(sandbox / "plugin"))
+    monkeypatch.setattr(updater_cli, "BIN_DIR", str(sandbox / "bin"))
+
+    updates = updater_cli._gather_updates()
+    raw = f"{updater_cli.RAW_BY_SHA}{sha}"
+    assert f"{raw}/manifest.json" in seen
+    assert f"{raw}/install.sh" in seen
+    assert updates["widget"]["release"] == "v4.0.0-rc.2"
