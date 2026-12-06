@@ -31,7 +31,11 @@ JSON-RPC 2.0), единый `state.json` как источник правды, �
 - `status/traffic/activity/netmap` — статус, трафик, журнал, карта путей.
 - `vpn/actions` — подписка, профили/ноды, probe/best, refilter/route/telegram/
   tgws/zapret/wizard.test обёртки.
-- `profiles` — профили-наборы доменных маршрутов, 10 шаблонов.
+- `profiles` — профили-наборы доменных маршрутов, 36 шаблонов: 10 базовых
+  (CS2, Dota 2, …), 11 лаунчеров/магазинов (Epic, EA, Ubisoft, Battle.net, GOG,
+  Rockstar, Riot, PSN, Xbox, Bethesda, Wargaming) + War Thunder, 14 сервисов
+  (Perplexity, Midjourney, Poe, Suno, Character.AI, Runway, Reddit, Pinterest,
+  Tumblr, Binance, Coinbase, Figma, Duolingo, Zoom); новый вид `service`.
 - `presets/secrets/transfer/wizard` — 4 сценария, маскирование, перенос, мастер.
 - `history/checks/diagnose` — история, свои проверки, диагностика списком.
 - `updater/panic` — обновления (SHA256+откат, G5), «Отключить всё».

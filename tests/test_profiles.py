@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -59,13 +60,14 @@ def settings(sandbox):
 # --- шаблоны ---------------------------------------------------------------
 
 
-def test_ten_templates_are_valid():
+def test_builtin_templates_are_valid():
     items = profiles.templates()
-    assert len(items) == 10
+    assert len(items) == len(profiles.BUILTIN_TEMPLATES)
     ids = [item["id"] for item in items]
-    assert len(set(ids)) == 10
+    assert len(set(ids)) == len(ids)
+    # первый десяток остался на месте
     assert {"cs2", "dota2", "valorant", "roblox", "warframe", "minecraft",
-            "steam-downloads", "twitch", "obs", "discord-voice"} == set(ids)
+            "steam-downloads", "twitch", "obs", "discord-voice"} <= set(ids)
     for item in items:
         assert item["kind"] in profiles.KINDS, item["id"]
         assert item["path"] in profiles.PATHS, item["id"]
@@ -73,14 +75,36 @@ def test_ten_templates_are_valid():
         assert isinstance(item["description"], str) and item["description"]
         # домены в шаблоне уже нормализованы и валидны
         assert item["domains"] == profiles.normalize_domains(item["domains"])
-    # все пять видов представлены
+    # все виды представлены, включая service
     kinds = {item["kind"] for item in items}
     assert kinds == set(profiles.KINDS)
+    assert "service" in kinds
     # процессные профили не притворяются доменными
     for name in ("cs2", "valorant", "obs", "discord-voice"):
         item = profiles.template(name)
         assert item["process_only"] is True
         assert item["domains"] == []
+
+
+def test_template_ids_and_domains_are_clean():
+    """id — kebab-case; домены нормализуемы, у доменных шаблонов непусты."""
+    for item in profiles.BUILTIN_TEMPLATES:
+        assert re.fullmatch(r"[a-z0-9-]+", item["id"]), item["id"]
+        assert isinstance(item["domains"], list), item["id"]
+        assert item["domains"] == profiles.normalize_domains(item["domains"])
+        if not item["process_only"]:
+            assert item["domains"], item["id"]
+
+
+def test_templates_do_not_share_domains():
+    """Один домен — максимум в одном шаблоне: профили не пересекаются."""
+    owner: dict[str, str] = {}
+    for item in profiles.BUILTIN_TEMPLATES:
+        for domain in item["domains"]:
+            assert domain not in owner, (
+                f"домен {domain} есть и в {owner.get(domain)}, и в {item['id']}"
+            )
+            owner[domain] = item["id"]
 
 
 def test_template_lookup_returns_copy():

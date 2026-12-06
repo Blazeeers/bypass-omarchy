@@ -60,8 +60,9 @@ __all__ = [
     "active",
 ]
 
-#: Виды профилей (SPEC 2.5, как в Windows-версии).
-KINDS = ("game", "stream", "voice", "video", "launcher")
+#: Виды профилей (SPEC 2.5, как в Windows-версии) плюс ``service`` —
+#: веб-сервисы, доступные только через туннель (ИИ, соцсети, биржи).
+KINDS = ("game", "stream", "voice", "video", "launcher", "service")
 #: Куда уводить домены профиля: прямо или через туннель.
 PATHS = ("direct", "proxy")
 #: Причина, которой помечаются записи профиля в ``route_overrides.json``.
@@ -111,10 +112,10 @@ BUILTIN_TEMPLATES: tuple[dict[str, Any], ...] = (
         "name": "Roblox",
         "kind": "game",
         "path": "proxy",
-        "domains": ["roblox.com", "rbxcdn.com", "robloxlabs.com"],
+        "domains": ["robloxlabs.com"],
         "process_only": False,
-        "description": "Клиент и ассеты качаются с доменов Roblox — маршрут "
-                       "доменный, через туннель.",
+        "description": "roblox.com и rbxcdn.com уже приходят из Re:filter — "
+                       "шаблон добавляет только то, чего в списке нет.",
     },
     {
         "id": "warframe",
@@ -180,6 +181,263 @@ BUILTIN_TEMPLATES: tuple[dict[str, Any], ...] = (
         "process_only": True,
         "description": "Голос — UDP на медиасерверы Discord, доменом не "
                        "описывается: нужен process_name.",
+    },
+    # --- лаунчеры и магазины -------------------------------------------------
+    {
+        "id": "epic-games",
+        "name": "Epic Games / Fortnite",
+        "kind": "launcher",
+        "path": "proxy",
+        "domains": ["epicgames.com", "epicgames.dev", "fortnite.com",
+                    "unrealengine.com", "easyanticheat.net"],
+        "process_only": False,
+        "description": "Магазин, авторизация и загрузки Epic через туннель; "
+                       "игровая сессия идёт по UDP — её охватят только "
+                       "процессные правила (TODO).",
+    },
+    {
+        "id": "ea-app",
+        "name": "EA app / Origin",
+        "kind": "launcher",
+        "path": "proxy",
+        "domains": ["ea.com", "origin.com"],
+        "process_only": False,
+        "description": "Магазин, авторизация EA app/Origin и загрузки через "
+                       "туннель; игровая сессия — UDP, нужны процессные "
+                       "правила (TODO).",
+    },
+    {
+        "id": "ubisoft-connect",
+        "name": "Ubisoft Connect",
+        "kind": "launcher",
+        "path": "proxy",
+        "domains": ["ubisoft.com", "ubi.com", "ubisoftconnect.com"],
+        "process_only": False,
+        "description": "Лаунчер, авторизация и загрузки Ubisoft через туннель; "
+                       "игровая сессия — UDP, нужны процессные правила (TODO).",
+    },
+    {
+        "id": "battlenet",
+        "name": "Battle.net / Blizzard",
+        "kind": "launcher",
+        "path": "proxy",
+        "domains": ["blizzard.com", "battle.net", "battlenet.com"],
+        "process_only": False,
+        "description": "Лаунчер, авторизация и обновления Blizzard через "
+                       "туннель; игровые сессии — UDP, нужны процессные "
+                       "правила (TODO).",
+    },
+    {
+        "id": "gog-galaxy",
+        "name": "GOG Galaxy",
+        "kind": "launcher",
+        "path": "proxy",
+        "domains": ["gog.com", "gog-statics.com", "gogalaxy.com"],
+        "process_only": False,
+        "description": "Магазин, авторизация и загрузки GOG через туннель; "
+                       "игровая сессия — UDP, нужны процессные правила (TODO).",
+    },
+    {
+        "id": "rockstar",
+        "name": "Rockstar Games",
+        "kind": "launcher",
+        "path": "proxy",
+        "domains": ["rockstargames.com", "rockstarwarehouse.com",
+                    "socialclub.rockstargames.com"],
+        "process_only": False,
+        "description": "Клиент Rockstar, Social Club и загрузки через туннель; "
+                       "игровая сессия — UDP, нужны процессные правила (TODO).",
+    },
+    {
+        "id": "riot-games",
+        "name": "Riot Games",
+        "kind": "launcher",
+        "path": "proxy",
+        "domains": ["riotgames.com", "leagueoflegends.com", "playvalorant.com"],
+        "process_only": False,
+        "description": "Клиент Riot, авторизация и патчи LoL/Valorant через "
+                       "туннель; игровая сессия — UDP, нужны процессные "
+                       "правила (TODO).",
+    },
+    {
+        "id": "playstation",
+        "name": "PlayStation Network",
+        "kind": "launcher",
+        "path": "proxy",
+        "domains": ["playstation.com", "playstation.net",
+                    "sonyentertainmentnetwork.com"],
+        "process_only": False,
+        "description": "Аккаунт PSN, магазин и обновления через туннель; "
+                       "игровой трафик по UDP доменом не описывается.",
+    },
+    {
+        "id": "xbox",
+        "name": "Xbox / Microsoft Store",
+        "kind": "launcher",
+        "path": "proxy",
+        "domains": ["xbox.com", "xboxlive.com", "xboxservices.com"],
+        "process_only": False,
+        "description": "Аккаунт Xbox, Microsoft Store и обновления через "
+                       "туннель; игровой трафик по UDP доменом не описывается.",
+    },
+    {
+        "id": "bethesda",
+        "name": "Bethesda.net",
+        "kind": "launcher",
+        "path": "proxy",
+        "domains": ["bethesda.net", "bethesda.com"],
+        "process_only": False,
+        "description": "Аккаунт, лаунчер и загрузки Bethesda через туннель; "
+                       "игровая сессия — UDP, нужны процессные правила (TODO).",
+    },
+    {
+        "id": "wargaming",
+        "name": "Wargaming (WoT / WoWs)",
+        "kind": "launcher",
+        "path": "proxy",
+        "domains": ["wargaming.net", "worldoftanks.com", "worldofwarships.com"],
+        "process_only": False,
+        "description": "Лаунчер Wargaming, аккаунт и патчи через туннель; бой "
+                       "идёт по UDP — для него нужны процессные правила (TODO).",
+    },
+    {
+        "id": "war-thunder",
+        "name": "War Thunder (Gaijin)",
+        "kind": "game",
+        "path": "proxy",
+        "domains": ["warthunder.com", "gaijinent.com"],
+        "process_only": False,
+        "description": "Сайт, лаунчер и CDN Gaijin через туннель; бой идёт по "
+                       "UDP — для него нужен process_name (TODO).",
+    },
+    # --- сервисы -------------------------------------------------------------
+    {
+        "id": "perplexity",
+        "name": "Perplexity",
+        "kind": "service",
+        "path": "proxy",
+        "domains": ["perplexity.ai"],
+        "process_only": False,
+        "description": "Ограничения по региону — доступ через туннель.",
+    },
+    {
+        "id": "midjourney",
+        "name": "Midjourney",
+        "kind": "service",
+        "path": "proxy",
+        "domains": ["midjourney.com"],
+        "process_only": False,
+        "description": "Ограничения по региону — доступ через туннель.",
+    },
+    {
+        "id": "poe",
+        "name": "Poe",
+        "kind": "service",
+        "path": "proxy",
+        "domains": ["poe.com"],
+        "process_only": False,
+        "description": "Ограничения по региону — доступ через туннель.",
+    },
+    {
+        "id": "suno",
+        "name": "Suno",
+        "kind": "service",
+        "path": "proxy",
+        "domains": ["suno.com"],
+        "process_only": False,
+        "description": "Ограничения по региону — доступ через туннель.",
+    },
+    {
+        "id": "character-ai",
+        "name": "Character.AI",
+        "kind": "service",
+        "path": "proxy",
+        "domains": ["character.ai"],
+        "process_only": False,
+        "description": "Ограничения по региону — доступ через туннель.",
+    },
+    {
+        "id": "runway",
+        "name": "Runway",
+        "kind": "service",
+        "path": "proxy",
+        "domains": ["runwayml.com"],
+        "process_only": False,
+        "description": "Ограничения по региону — доступ через туннель.",
+    },
+    {
+        "id": "reddit",
+        "name": "Reddit",
+        "kind": "service",
+        "path": "proxy",
+        "domains": ["reddit.com", "redd.it", "redditmedia.com",
+                    "reddituploads.com"],
+        "process_only": False,
+        "description": "Ограничения по региону — доступ и медиа через туннель.",
+    },
+    {
+        "id": "pinterest",
+        "name": "Pinterest",
+        "kind": "service",
+        "path": "proxy",
+        "domains": ["pinterest.com", "pinimg.com"],
+        "process_only": False,
+        "description": "Ограничения по региону — доступ и картинки через туннель.",
+    },
+    {
+        "id": "tumblr",
+        "name": "Tumblr",
+        "kind": "service",
+        "path": "proxy",
+        "domains": ["tumblr.com"],
+        "process_only": False,
+        "description": "Ограничения по региону — доступ через туннель.",
+    },
+    {
+        "id": "binance",
+        "name": "Binance",
+        "kind": "service",
+        "path": "proxy",
+        "domains": ["binance.com", "binance.cloud"],
+        "process_only": False,
+        "description": "Ограничения по региону — доступ через туннель.",
+    },
+    {
+        "id": "coinbase",
+        "name": "Coinbase",
+        "kind": "service",
+        "path": "proxy",
+        "domains": ["coinbase.com", "coinbaseusercontent.com"],
+        "process_only": False,
+        "description": "Ограничения по региону — доступ через туннель.",
+    },
+    {
+        "id": "figma",
+        "name": "Figma",
+        "kind": "service",
+        "path": "proxy",
+        "domains": ["figma.com"],
+        "process_only": False,
+        "description": "Ограничения по региону — доступ через туннель.",
+    },
+    {
+        "id": "duolingo",
+        "name": "Duolingo",
+        "kind": "service",
+        "path": "proxy",
+        "domains": ["duolingo.com"],
+        "process_only": False,
+        "description": "Ограничения по региону — доступ через туннель.",
+    },
+    {
+        "id": "zoom",
+        "name": "Zoom",
+        "kind": "service",
+        "path": "proxy",
+        "domains": ["zoom.us", "zoom.com"],
+        "process_only": False,
+        "description": "Ограничения по региону — доступ через туннель; сам "
+                       "звонок идёт по UDP (вне доменных правил).",
     },
 )
 

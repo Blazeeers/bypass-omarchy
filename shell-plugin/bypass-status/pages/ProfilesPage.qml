@@ -74,7 +74,8 @@ Item {
     { id: "stream", label: "стрим", glyph: "▷" },
     { id: "voice", label: "голос", glyph: "◎" },
     { id: "video", label: "видео", glyph: "▣" },
-    { id: "launcher", label: "лаунчер", glyph: "⌷" }
+    { id: "launcher", label: "лаунчер", glyph: "⌷" },
+    { id: "service", label: "сервис", glyph: "⬡" }
   ]
   readonly property var paths: [
     { id: "direct", label: "напрямую" },

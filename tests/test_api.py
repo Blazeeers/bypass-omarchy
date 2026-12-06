@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from omavpn_core import checks, config, history, paths, state as state_mod, vpn
+from omavpn_core import checks, config, history, paths, profiles, state as state_mod, vpn
 from omavpn_core.api import STUB_METHODS, Api, JsonRpcServer
 from omavpn_core.events import EventBus
 from omavpn_core.jobs import JobManager
@@ -305,7 +305,7 @@ def test_profile_stubs_are_gone():
 def test_profile_template_and_create_via_api(agent):
     all_templates = rpc(agent.socket_path, "profile.template")["result"]
     assert all_templates["ok"] is True
-    assert len(all_templates["templates"]) == 10
+    assert len(all_templates["templates"]) == len(profiles.BUILTIN_TEMPLATES)
 
     single = rpc(agent.socket_path, "profile.template", {"id": "twitch"})["result"]
     assert single["template"]["kind"] == "stream"
