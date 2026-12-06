@@ -91,6 +91,8 @@ Item {
     return "SOCKS-прокси → " + srv
   }
 
+  readonly property var profilesList: (root.netmap && root.netmap.profiles) ? root.netmap.profiles : []
+
   function pathColor(p, active) {
     if (!active) return root.dim
     if (p === "dpi") return root.warning
@@ -101,7 +103,7 @@ Item {
 
   readonly property real baseW: 640
   readonly property real s: width / baseW
-  implicitHeight: 332 * s
+  implicitHeight: footer.y + footer.implicitHeight + 8 * root.s
 
   // --- действия --------------------------------------------------------
   property string note: ""
@@ -342,30 +344,79 @@ Item {
           col: root.pathColor("tgws", root.tgwsOn); dur: 1400
           visible: root.tgwsOn && root.tgwsList.length > 0 }
 
-  // --- легенда и пояснение --------------------------------------------
-  Row {
-    x: 8 * root.s; y: 288 * root.s; spacing: Style.space(12)
-    Repeater {
-      model: [ { p: "direct", t: "напрямую" }, { p: "dpi", t: "обход DPI" },
-               { p: "vpn", t: "VPN" }, { p: "tgws", t: "tg-ws" } ]
-      delegate: Row {
-        required property var modelData
-        spacing: Style.space(5)
-        Rectangle { width: 8 * root.s; height: 8 * root.s; radius: width / 2
-                    anchors.verticalCenter: parent.verticalCenter
-                    color: root.pathColor(modelData.p, true) }
-        Text { text: modelData.t; color: root.dim; font.family: root.fontFamily
-               font.pixelSize: Style.font.caption; anchors.verticalCenter: parent.verticalCenter }
+  // --- активные профили, легенда, пояснение ---------------------------
+  component ProfileChip: Rectangle {
+    id: pchip
+    property var theProfile: ({})
+    readonly property string p: String(pchip.theProfile.path || "direct")
+    readonly property color tone: pchip.p === "vpn" ? root.accent : root.directColor
+    readonly property string label: String(pchip.theProfile.name || pchip.theProfile.id || "")
+    readonly property int cnt: Number(pchip.theProfile.count || 0)
+    height: 24 * root.s
+    width: ptext.implicitWidth + 16 * root.s
+    radius: height / 2
+    color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.03)
+    border.width: 1; border.color: Qt.rgba(pchip.tone.r, pchip.tone.g, pchip.tone.b, 0.6)
+    Text { id: ptext; anchors.centerIn: parent
+           text: "▣ " + pchip.label + (pchip.cnt > 0 ? " · " + pchip.cnt : "")
+               + " → " + (pchip.p === "vpn" ? "VPN" : "напрямую")
+           color: pchip.tone; font.family: root.fontFamily; font.pixelSize: Style.font.caption }
+    MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                onClicked: root.note = pchip.label + ": "
+                    + (pchip.theProfile.domains || []).join(", ") }
+  }
+
+  Column {
+    id: footer
+    x: 8 * root.s
+    y: (root.laneTop + 4 * (root.rowH + root.rowGap)) * root.s + Style.space(10)
+    width: (root.baseW - 16) * root.s
+    spacing: Style.space(8)
+
+    Row {
+      spacing: Style.space(6)
+      Text { text: "Активные профили"; color: root.dim; font.family: root.fontFamily
+             font.pixelSize: Style.font.caption; font.bold: true
+             anchors.verticalCenter: parent.verticalCenter }
+      Text { visible: root.profilesList.length === 0; text: "нет"; color: root.dim
+             font.family: root.fontFamily; font.pixelSize: Style.font.caption
+             anchors.verticalCenter: parent.verticalCenter }
+    }
+    Flow {
+      width: parent.width
+      spacing: Style.space(6)
+      visible: root.profilesList.length > 0
+      Repeater {
+        model: root.profilesList
+        delegate: ProfileChip { theProfile: modelData }
       }
     }
+
+    Row {
+      spacing: Style.space(12)
+      Repeater {
+        model: [ { p: "direct", t: "напрямую" }, { p: "dpi", t: "обход DPI" },
+                 { p: "vpn", t: "VPN" }, { p: "tgws", t: "tg-ws" } ]
+        delegate: Row {
+          required property var modelData
+          spacing: Style.space(5)
+          Rectangle { width: 8 * root.s; height: 8 * root.s; radius: width / 2
+                      anchors.verticalCenter: parent.verticalCenter
+                      color: root.pathColor(modelData.p, true) }
+          Text { text: modelData.t; color: root.dim; font.family: root.fontFamily
+                 font.pixelSize: Style.font.caption; anchors.verticalCenter: parent.verticalCenter }
+        }
+      }
+    }
+
+    Text {
+      width: parent.width
+      text: "Обычный трафик идёт напрямую; обход DPI, VPN и tg-ws — только для проблемных ресурсов. "
+          + "TUN — интерфейс VPN-ветки (" + root.tunIface + "): в нём трафик уходит на VPN-сервер."
+      color: root.dim; font.family: root.fontFamily; font.pixelSize: Style.font.caption
+      wrapMode: Text.WordWrap
+    }
+    Text { width: parent.width; text: root.note; color: root.dim; visible: text !== ""
+           font.family: root.fontFamily; font.pixelSize: Style.font.caption; wrapMode: Text.WordWrap }
   }
-  Text {
-    x: 8 * root.s; y: 306 * root.s; width: (root.baseW - 16) * root.s
-    text: "Обычный трафик идёт напрямую; обход DPI, VPN и tg-ws — только для проблемных ресурсов. "
-        + "TUN — интерфейс VPN-ветки (" + root.tunIface + "): в нём трафик уходит на VPN-сервер."
-    color: root.dim; font.family: root.fontFamily; font.pixelSize: Style.font.caption
-    wrapMode: Text.WordWrap
-  }
-  Text { x: 8 * root.s; y: 318 * root.s; text: root.note; color: root.dim
-         visible: text !== ""; font.family: root.fontFamily; font.pixelSize: Style.font.caption }
 }

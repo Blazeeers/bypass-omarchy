@@ -117,3 +117,35 @@ def test_entry_path_normalizes_cli_values():
     assert entry_path("zapret") == "dpi"
     assert entry_path("") == "direct"
     assert entry_path(None) == "direct"
+
+
+def test_active_profiles_listed_and_domains_not_duplicated():
+    state = _state()
+    state["routes"]["entries"] = [
+        {"domain": "twitch.tv", "path": "proxy", "reason": "profile:twitch"},
+        {"domain": "ttvnw.net", "path": "proxy", "reason": "profile:twitch"},
+        {"domain": "rtmp.example.ru", "path": "direct", "reason": "profile:obs"},
+    ]
+    settings = {
+        "youtube_via_vpn": False,
+        "discord_via": "zapret",
+        "profiles": [
+            {"id": "twitch", "name": "Twitch-стрим", "kind": "site",
+             "path": "proxy", "enabled": True},
+            {"id": "obs", "name": "Мой OBS", "kind": "site",
+             "path": "direct", "enabled": True},
+            {"id": "off", "name": "Выключен", "kind": "site",
+             "path": "direct", "enabled": False},
+        ],
+    }
+    result = build_map(state, settings)
+
+    profiles = {item["id"]: item for item in result["profiles"]}
+    assert set(profiles) == {"twitch", "obs"}
+    assert profiles["twitch"]["path"] == "vpn"
+    assert profiles["twitch"]["count"] == 2
+    assert profiles["obs"]["path"] == "direct"
+    # Домены активных профилей не дублируются как отдельные маршруты.
+    target_ids = [item["id"] for item in result["targets"]]
+    assert "route:twitch.tv" not in target_ids
+    assert "route:rtmp.example.ru" not in target_ids

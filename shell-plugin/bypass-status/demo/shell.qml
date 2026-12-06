@@ -82,6 +82,12 @@ ShellRoot {
         { id: "blocked", label: "Заблокированные", path: "vpn", reason: "Re:filter", count: 1284 },
         { id: "route:max.ru", label: "max.ru", path: "direct", reason: "российский сервис" }
       ],
+      profiles: [
+        { id: "twitch", name: "Twitch-стрим", kind: "site", path: "vpn",
+          domains: ["twitch.tv", "ttvnw.net", "jtvnw.net"], count: 3 },
+        { id: "obs-custom", name: "Мой OBS", kind: "site", path: "direct",
+          domains: ["rtmp.example.ru"], count: 1 }
+      ],
       paths: {}
     },
     traffic: root.mkTraffic(),

@@ -173,13 +173,51 @@ def build_map(
     else:
         add("blocked", "Заблокированные", "direct", "Re:filter выключен")
 
+    # Активные профили (наборы доменных маршрутов) — отдельной строкой в графе.
+    # Признак активности: правило с reason="profile:<id>" в маршрутах.
+    profile_domains: dict[str, list[str]] = {}
+    for entry in list(routes.get("entries") or []) + list(routes.get("overrides") or []):
+        if not isinstance(entry, dict):
+            continue
+        reason = _text(entry.get("reason"))
+        if not reason.startswith("profile:"):
+            continue
+        pid = reason[len("profile:"):]
+        dom = _text(entry.get("domain")).strip()
+        if pid and dom and dom not in profile_domains.setdefault(pid, []):
+            profile_domains[pid].append(dom)
+
+    profiles_out: list[dict] = []
+    covered: set[str] = set()
+    for item in source.get("profiles") or []:
+        if not isinstance(item, dict):
+            continue
+        pid = _text(item.get("id"))
+        if not pid or not _bool(item.get("enabled")):
+            continue
+        doms = profile_domains.get(pid) or []
+        if not doms:
+            continue
+        path = "vpn" if _text(item.get("path")).lower() == "proxy" else "direct"
+        covered.update(doms)
+        profiles_out.append(
+            {
+                "id": pid,
+                "name": _text(item.get("name")) or pid,
+                "kind": _text(item.get("kind")),
+                "path": path,
+                "domains": doms,
+                "count": len(doms),
+            }
+        )
+
     # Пользовательские маршруты и оверрайды: показываем фактический путь.
     seen: set[str] = set()
     for entry in list(routes.get("entries") or []) + list(routes.get("overrides") or []):
         if not isinstance(entry, dict):
             continue
         domain = _text(entry.get("domain")).strip()
-        if not domain or domain in seen:
+        if not domain or domain in seen or domain in covered:
             continue
         seen.add(domain)
         path = entry_path(entry.get("path"))
@@ -191,6 +229,7 @@ def build_map(
         "edges": edges,
         "targets": targets,
         "paths": paths,
+        "profiles": profiles_out,
         "vpn_on": vpn_on,
         "zapret_active": zapret_active,
         "tgws_on": tgws_on,
