@@ -2791,8 +2791,14 @@ def telegram_outbound(force: bool = False) -> dict:
         return {"outbound": "direct", "source": "tgws",
                 "reason": "Telegram идёт через мост tg-ws", "probe": None}
     if usage == "socks5":
-        return {"outbound": "proxy", "source": "socks5",
-                "reason": "Telegram идёт через SOCKS5 (Xray/VPN)", "probe": None}
+        # Клиент ходит через SOCKS5 (Xray/VPN) на loopback — правило sing-box
+        # для процессов Telegram к такому трафику не применяется. Но в общем
+        # списке TELEGRAM_PROCESSES есть и tg-ws-proxy, а его в туннель уводить
+        # нельзя. Поэтому процессное правило оставляем direct; фактический путь
+        # для показа (netmap) считает telegram_path_field отдельно (proxy).
+        return {"outbound": "direct", "source": "socks5",
+                "reason": "Telegram через SOCKS5 (Xray/VPN); процессы оставляем напрямую",
+                "probe": None}
     probe = telegram_probe(force=force)
     if not probe.get("probed"):
         return {"outbound": "direct", "source": "unknown",
