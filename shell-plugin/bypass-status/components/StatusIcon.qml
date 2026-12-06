@@ -13,6 +13,11 @@ Item {
 
   property string level: "unknown"
   property bool busy: false
+  // Фоновые подборы: стратегии zapret (cyan) и сервера VPN (violet). Они
+  // рисуются своим кольцом, а не busy-дугой, и не путаются с уровнями.
+  // Если идут оба, приоритет у подбора стратегии.
+  property bool tuning: false
+  property bool vpnSelecting: false
   property real size: Style.space(16)
 
   property color foreground: Commons.Color.foreground
@@ -22,11 +27,18 @@ Item {
   property color muted: Commons.Color.muted
   // Цвет фона под иконкой: им рисуются внутренний знак и подложка спиннера.
   property color cutout: Commons.Color.background
+  // Свои цвета активностей: cyan — подбор стратегии, violet — подбор сервера.
+  property color tuningColor: Qt.rgba(0.25, 0.85, 0.85, 1)
+  property color selectingColor: Qt.rgba(0.72, 0.45, 0.95, 1)
+
+  readonly property bool activity: root.tuning || root.vpnSelecting
 
   implicitWidth: size
   implicitHeight: size
 
   readonly property color levelColor: {
+    if (root.tuning) return root.tuningColor
+    if (root.vpnSelecting) return root.selectingColor
     if (root.level === "ok") return root.accent
     if (root.level === "degraded") return root.warning
     if (root.level === "down") return root.urgent
@@ -43,6 +55,8 @@ Item {
   onLevelChanged: shield.requestPaint()
   onSizeChanged: shield.requestPaint()
   onCutoutChanged: shield.requestPaint()
+  onTuningChanged: { shield.requestPaint(); tuneRing.requestPaint() }
+  onVpnSelectingChanged: shield.requestPaint()
 
   Canvas {
     id: shield
@@ -163,6 +177,76 @@ Item {
       duration: 900
       loops: Animation.Infinite
       running: root.busy
+    }
+  }
+
+  // Подбор стратегии zapret: вращающееся пунктирное кольцо вокруг щита.
+  // Отдельный рисунок (а не busy-дуга) — состояние штатное и не должно
+  // выглядеть как «занято действием пользователя».
+  Item {
+    id: tuneRingItem
+    anchors.fill: parent
+    visible: root.tuning
+    onVisibleChanged: if (!visible) rotation = 0
+
+    Canvas {
+      id: tuneRing
+      anchors.fill: parent
+      onPaint: {
+        var ctx = getContext("2d")
+        ctx.reset()
+        var s = Math.min(width, height)
+        if (s <= 0) return
+        var cx = s / 2
+        var cy = s / 2
+        var r = s * 0.46
+        ctx.strokeStyle = root.cssColor(root.tuningColor, 0.95)
+        ctx.lineWidth = Math.max(1.2, s * 0.075)
+        ctx.lineCap = "round"
+        // Три коротких сегмента: при вращении читается как пунктирное кольцо.
+        for (var i = 0; i < 3; i++) {
+          var a0 = -Math.PI / 2 + i * (Math.PI * 2 / 3)
+          ctx.beginPath()
+          ctx.arc(cx, cy, r, a0, a0 + Math.PI * 0.34)
+          ctx.stroke()
+        }
+      }
+    }
+
+    RotationAnimation on rotation {
+      from: 0
+      to: 360
+      duration: 1600
+      loops: Animation.Infinite
+      running: root.tuning
+    }
+  }
+
+  // Подбор сервера VPN: пульсирующее кольцо violet (расширяется и гаснет).
+  // При одновременном подборе стратегии не рисуется — стратегия приоритетнее.
+  Rectangle {
+    id: selectPulse
+    anchors.centerIn: parent
+    width: parent.width * 0.86
+    height: width
+    radius: width / 2
+    color: "transparent"
+    border.width: Math.max(1, root.size * 0.08)
+    border.color: root.selectingColor
+    visible: root.vpnSelecting && !root.tuning
+    opacity: 0.2
+
+    SequentialAnimation on opacity {
+      running: selectPulse.visible
+      loops: Animation.Infinite
+      NumberAnimation { to: 0.95; duration: 620; easing.type: Easing.OutCubic }
+      NumberAnimation { to: 0.2; duration: 620; easing.type: Easing.InCubic }
+    }
+    SequentialAnimation on scale {
+      running: selectPulse.visible
+      loops: Animation.Infinite
+      NumberAnimation { to: 1.18; duration: 620; easing.type: Easing.OutCubic }
+      NumberAnimation { to: 0.94; duration: 620; easing.type: Easing.InCubic }
     }
   }
 }

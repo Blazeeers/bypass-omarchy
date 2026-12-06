@@ -241,6 +241,9 @@ Panel {
   // Штатный подбор стратегии — отдельное нейтральное состояние, а не тревога:
   // его показывает и свежий status, и уже записанный health.json.
   readonly property bool zapTuning: root.zapTesting || root.hState("zapret", "") === "tuning"
+  // Идёт подбор сервера VPN (job vpn.best/probe или встроенный тест серверов):
+  // отдельное состояние — значок и цвет отличаются от подбора стратегии.
+  readonly property bool vpnSelecting: root.vtRunning || (root.vpn && root.vpn.selecting === true)
 
   // Разделы, которые бэкенд не смог собрать (битый файл, исключение). Вместо
   // «всё хорошо» показываем это отдельной строкой.
@@ -555,10 +558,16 @@ Panel {
     : root.verdict === "bad" ? "warning"
     : root.verdict === "warn" ? "warning"
     : (root.verdict === "tuning" || root.zapTuning) ? "refresh"
+    : root.vpnSelecting ? "region"
     : (root.vtRunning || root.healthBusy) ? "refresh"
     : (root.healthStale && !root.healthBusy) ? "refresh"
     : root.verdict === "ok" ? "check"
     : "vpn"
+  // Цвета активностей: подбор стратегии — cyan, подбор сервера VPN — violet.
+  // Отдельные от ok/warn/down, чтобы состояние читалось мгновенно.
+  readonly property color tuningColor: Qt.rgba(0.25, 0.85, 0.85, 1)
+  readonly property color selectColor: Qt.rgba(0.72, 0.45, 0.95, 1)
+
   readonly property color healthColorBase:
     root.statusError !== "" ? root.urgent
     : root.verdict === "bad" ? root.urgent
@@ -568,7 +577,8 @@ Panel {
     : (root.healthStale && !root.healthBusy) ? root.warn
     // Подбор стратегии — нейтральная активность, не ошибка: акцентный цвет,
     // а не warning. Так иконка не выглядит красной, пока autotune работает.
-    : (root.verdict === "tuning" || root.zapTuning) ? Color.accent
+    : (root.verdict === "tuning" || root.zapTuning) ? root.tuningColor
+    : root.vpnSelecting ? root.selectColor
     : (root.vtRunning || root.healthBusy) ? root.warn
     : root.verdict === "ok" ? root.okColor
     : (root.vpnOn ? root.okColor : root.dim)
@@ -579,7 +589,7 @@ Panel {
   // апдейтер, нет сети) бар НЕ красят — это не авария VPN, и подсвечивать их
   // в баре значило бы держать иконку цветной из-за недоступного GitHub.
   readonly property bool allCalm: root.verdict === "ok" && !root.upAny
-    && !root.vtRunning && !root.zapTuning && !root.healthBusy
+    && !root.vtRunning && !root.zapTuning && !root.vpnSelecting && !root.healthBusy
     && !root.healthStale
     && root.busy === "" && root.statusError === ""
   readonly property color healthColor:
@@ -616,7 +626,7 @@ Panel {
 
   // Короткая подпись для шапки панели (PanelHero пишет её капсом).
   readonly property string heroMeta: {
-    if (root.vtRunning) return "подбор серверов"
+    if (root.vpnSelecting) return "идёт подбор сервера VPN"
     if (root.zapTuning || root.verdict === "tuning") return "подбор стратегии zapret"
     if (root.healthBusy) return "идёт проверка"
     if (!root.hl.checked) return root.vpnOn ? "VPN включён · проверки ещё не было" : "VPN выключен"
@@ -645,7 +655,7 @@ Panel {
     // Мёртвый бэкенд важнее любого кэша: иначе в баре висит зелёное «всё работает».
     if (root.statusError !== "") return "нет данных: " + root.statusError
     if (root.healthBusy) return "идёт проверка · " + root.healthElapsed + " с"
-    if (root.vtRunning) return "идёт подбор серверов"
+    if (root.vpnSelecting) return "идёт подбор сервера VPN"
     if (root.zapTuning || root.verdict === "tuning") return "идёт подбор стратегии zapret"
     if (!root.hl.checked) return root.vpnOn ? "VPN подключён, проверка не запускалась" : "VPN выключен"
     if (root.healthStale) {
@@ -2415,10 +2425,21 @@ Panel {
     tooltipText: "Обходы: " + root.healthText + (root.raText !== "" ? " · " + root.raText : "")
       + " · ПКМ — включить/выключить VPN"
     iconComponent: Component {
-      Pictogram {
-        name: root.healthIcon
-        tint: root.healthColor
-        px: Style.space(15)
+      Item {
+        Pictogram {
+          anchors.centerIn: parent
+          name: root.healthIcon
+          tint: root.healthColor
+          px: Style.space(15)
+        }
+        // Активность (подбор стратегии/сервера) — значок вращается; цвет и
+        // иконка уже различны (cyan+refresh / violet+region).
+        RotationAnimation on rotation {
+          running: root.zapTuning || root.vpnSelecting
+          from: 0; to: 360
+          duration: root.zapTuning ? 1400 : 2000
+          loops: Animation.Infinite
+        }
       }
     }
     onPressed: function(buttonCode) {

@@ -189,6 +189,16 @@ def _decide(
     needs_privileges = bool(vpn.get("needs_privileges", False))
     health_level = _text(health.get("level")) or "unknown"
     stale = _health_stale(health, moment)
+    # Штатные фоновые подборы: стратегии zapret (служба обхода остановлена)
+    # и сервера VPN (туннель может кратко перезапускаться). Пока они идут,
+    # свежий down и «zapret не запущен» — ожидаемое следствие, а не проблема.
+    zapret_tuning = bool(zapret.get("testing", False)) or (
+        _text(health.get("verdict")) == "tuning"
+    )
+    vpn_selecting = bool(vpn.get("selecting", False)) or bool(
+        snapshot.get("vpn_selecting", False)
+    )
+    quiet_activity = zapret_tuning or vpn_selecting
 
     items: list[dict] = []
 
@@ -221,7 +231,12 @@ def _decide(
         )
 
     # 3. Свежий health down при работающем туннеле — повод лечить.
-    if not stale and health_level == "down" and vpn_state in ("on", "partial"):
+    if (
+        not stale
+        and health_level == "down"
+        and vpn_state in ("on", "partial")
+        and not quiet_activity
+    ):
         failed = _failed_items(health)
         facts = ["health: down", f"vpn: {vpn_state}"] + [
             f"item: {item_id}" for item_id in failed
@@ -257,7 +272,7 @@ def _decide(
         )
 
     # 5. Обход DPI выключен, а он нужен: в режиме «всё через VPN» — не нужен.
-    if not bool(zapret.get("active", False)) and _needs_zapret(cfg):
+    if not bool(zapret.get("active", False)) and _needs_zapret(cfg) and not quiet_activity:
         items.append(
             _item(
                 "zapret_inactive",

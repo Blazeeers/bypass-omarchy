@@ -53,6 +53,11 @@ Item {
   readonly property string vpnMode: String((root.netmap && root.netmap.vpn_mode) || "tun")
   readonly property string vpnServer: String((root.netmap && root.netmap.vpn_server) || "")
   readonly property string tunIface: String((root.netmap && root.netmap.tun_iface) || "omavpn0")
+  // Активности: подбор стратегии (cyan) и подбор сервера VPN (violet).
+  readonly property bool zapretTuning: root.netmap ? root.netmap.zapret_tuning === true : false
+  readonly property bool vpnSelecting: root.netmap ? root.netmap.vpn_selecting === true : false
+  readonly property color tuningColor: Qt.rgba(0.25, 0.85, 0.85, 1)
+  readonly property color selectColor: Qt.rgba(0.72, 0.45, 0.95, 1)
 
   readonly property var profilesList: {
     if (root.profilesOverride !== null && root.profilesOverride !== undefined)
@@ -202,14 +207,20 @@ Item {
            sub: "↓ " + root.fmtRate(root.traffic.rx) + "  ↑ " + root.fmtRate(root.traffic.tx) }
     Lane { idx: 1; pathName: "dpi"; title: "Обход DPI"
            chipLabel: root.zapretOn ? "Обход вкл" : "Обход выкл"
-           tone: root.dpiColor; on: root.zapretOn
-           sub: root.zapretOn ? "включён" : "выключен"
+           tone: root.zapretTuning ? root.tuningColor : root.dpiColor
+           pulse: root.zapretTuning; pulseColor: root.tuningColor
+           on: root.zapretOn || root.zapretTuning
+           sub: root.zapretTuning ? "подбор стратегии…"
+                : (root.zapretOn ? "включён" : "выключен")
            onChipTapped: root.toggleZapret() }
     Lane { idx: 2; pathName: "vpn"; title: "VPN"
            chipLabel: root.vpnOn ? "VPN вкл" : "VPN выкл"
-           tone: root.accent; on: root.vpnOn
-           sub: root.vpnOn ? (root.vpnMode === "tun" ? "туннель TUN" : "прокси")
-                           : "не подключён"
+           tone: root.vpnSelecting ? root.selectColor : root.accent
+           pulse: root.vpnSelecting; pulseColor: root.selectColor
+           on: root.vpnOn || root.vpnSelecting
+           sub: root.vpnSelecting ? "подбор сервера…"
+                : (root.vpnOn ? (root.vpnMode === "tun" ? "туннель TUN" : "прокси")
+                              : "не подключён")
            onChipTapped: root.toggleVpn() }
     Lane { idx: 3; pathName: "tgws"; title: "tg-ws"
            chipLabel: root.tgwsOn ? "tg-ws вкл" : "tg-ws выкл"
@@ -288,6 +299,8 @@ Item {
     property color tone: root.foreground
     property bool on: true
     property bool chipEnabled: true
+    property bool pulse: false
+    property color pulseColor: root.foreground
     signal chipTapped()
     x: 0; width: root.width
     height: Math.max(root.minLaneH,
@@ -537,6 +550,24 @@ Item {
         }
         Text { visible: lane.destItems.length === 0; text: "—"; color: root.dim
                font.family: root.fontFamily; font.pixelSize: root.fCaption }
+      }
+    }
+
+    // Пульс активности (подбор стратегии/сервера): подсветка узла маршрута
+    // своим цветом — cyan для стратегии, violet для подбора сервера.
+    Rectangle {
+      visible: lane.pulse
+      x: root.nodeLeft * root.s; y: 0
+      width: (root.nodeRight - root.nodeLeft) * root.s; height: lane.height
+      radius: Style.cornerRadius > 0 ? Style.space(9) : 0
+      color: "transparent"
+      border.width: 2 * root.s
+      border.color: lane.pulseColor
+      opacity: 0.25
+      SequentialAnimation on opacity {
+        running: lane.pulse; loops: Animation.Infinite
+        NumberAnimation { to: 0.75; duration: 700; easing.type: Easing.InOutQuad }
+        NumberAnimation { to: 0.20; duration: 700; easing.type: Easing.InOutQuad }
       }
     }
   }

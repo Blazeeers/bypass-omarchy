@@ -453,17 +453,82 @@ def probe_state() -> dict:
     return data
 
 
+def strategy_lock_held() -> bool:
+    """Держит ли кто-то flock на /run/zapret2-strategy.lock.
+
+    Сам файл после прогона остаётся (flock снимается при закрытии fd), поэтому
+    проверять существование нельзя — иначе «идёт подбор» висело бы вечно.
+    """
+    path = "/run/zapret2-strategy.lock"
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return False
+    try:
+        import fcntl
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return True          # файл залочен живым прогоном
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
+
+
+def agent_vpn_selecting() -> bool:
+    """Идёт ли подбор сервера VPN по данным агента.
+
+    ``bypass-status`` не ходит в сокет агента, но агент пишет снапшот в
+    ``~/.local/state/omavpn/state.json``. ``derive`` кладёт туда
+    ``vpn.selecting``/``vpn_selecting`` по активным задачам vpn.best/vpn.probe.
+    Файл читаем только свежий: иначе убитый посреди задачи агент оставил бы
+    «идёт подбор» навсегда.
+    """
+    path = os.path.join(HOME, ".local", "state", "omavpn", "state.json")
+    try:
+        if time.time() - os.path.getmtime(path) > 90:
+            return False
+    except OSError:
+        return False
+    data = _read_json(path)
+    if not isinstance(data, dict):
+        return False
+    if data.get("vpn_selecting") is True:
+        return True
+    vpn = data.get("vpn")
+    if isinstance(vpn, dict) and (vpn.get("selecting") is True
+                                  or vpn.get("busy_select") is True):
+        return True
+    # Фолбэк: вдруг derive ещё не обновился, а задача уже в списке.
+    jobs = data.get("jobs")
+    if isinstance(jobs, list):
+        kinds = ("vpn.best", "vpn.probe", "vpn.server_select", "server_select")
+        for job in jobs:
+            if (isinstance(job, dict) and job.get("status") == "running"
+                    and str(job.get("type", "")) in kinds):
+                return True
+    return False
+
+
 def zapret_status(iface: str) -> dict:
     key = net_key(iface)
     mode = _read_text(os.path.join(AUTOTUNE_DIR, f"{key}.strategy")).strip()
+    strategy_service = run(["systemctl", "is-active", "zapret2-strategy.service"]) or "unknown"
     st = {
         "service": run(["systemctl", "is-active", ("zapret2.service" if os.path.isdir("/opt/zapret2") else "zapret.service")]) or "unknown",
         "autotune": run(["systemctl", "is-active", "zapret-autotune.service"]) or "unknown",
         "timer": run(["systemctl", "is-active", "zapret-autotune.timer"]) or "unknown",
+        # Автоподбор zapret2 (blockcheck2): oneshot-юнит + flock-файл. Пока он
+        # идёт, zapret2.service намеренно остановлен — это не поломка.
+        "strategy_service": strategy_service,
         "iface": iface,
         "network": key,
         "mode": mode,
-        "testing": False,
+        "testing": (
+            strategy_service in ("active", "activating", "deactivating")
+            or strategy_lock_held()
+        ),
     }
     ps = probe_state()
     if ps:
@@ -1222,6 +1287,15 @@ def run_health(heal_vpn: bool = True) -> dict:
                 if item["id"] in ("youtube", "discord") and item["state"] == "bad":
                     item["state"] = "warn"
                     item["detail"] += " · VPN выключен — не в счёт"
+        if bool((data.get("zapret") or {}).get("testing")):
+            # Идёт автоподбор zapret2: обход временно остановлен, поэтому
+            # YouTube/Discord честно не отвечают. Это не поломка — переводим
+            # их в tuning, чтобы вердикт не стал bad и FSM не начал лечение
+            # прямо посреди подбора.
+            for item in items:
+                if item["id"] in ("youtube", "discord") and item["state"] == "bad":
+                    item["state"] = "tuning"
+                    item["detail"] = "идёт подбор стратегии — временно не в счёт"
         bad = [i["name"] for i in items if i["state"] == "bad"]
         warn = [i["name"] for i in items if i["state"] == "warn"]
         tuning = [i["name"] for i in items if i["state"] == "tuning"]
@@ -2798,6 +2872,11 @@ def collect(check: bool) -> dict:
     # отметки degraded виджет показывал «VPN не установлен» как факт.
     if cli and not vpn.get("installed") and "vpn" not in degraded:
         degraded.append("vpn")
+    # Признак «идёт подбор сервера» — из снапшота агента (задачи vpn.best/
+    # vpn.probe). Нужен бару и графу для своей анимации.
+    vpn["selecting"] = bool(vpn.get("selecting")) or safe(
+        "vpn_selecting", agent_vpn_selecting, False
+    )
     data = {
         "ok": True,
         "app": app,

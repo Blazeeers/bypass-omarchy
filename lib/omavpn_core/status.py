@@ -217,6 +217,8 @@ def _zapret_section(raw: dict) -> dict:
         "iface": _str(raw.get("iface", "")),
         "timer": _str(raw.get("timer", "")),
         "testing": bool(raw.get("testing", False)),
+        # Oneshot-юнит автоподбора zapret2 (zapret2-strategy.service).
+        "strategy_service": _str(raw.get("strategy_service", "")),
         "retry_in": _int(raw.get("retry_in", 0)),
     }
 

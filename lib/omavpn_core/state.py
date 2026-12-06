@@ -41,6 +41,16 @@ ICON_DOWN_AFTER = 3
 ICON_DEGRADED_AFTER = 2
 
 _LEVEL_RANK = {"down": 0, "degraded": 1, "unknown": 2, "ok": 3}
+
+#: Задачи, которые означают «идёт подбор сервера VPN». Виджету это нужно,
+#: чтобы показать свою анимацию и не пугать диагностикой: на время перебора
+#: туннель может кратко перезапускаться.
+VPN_SELECT_JOB_TYPES = (
+    "vpn.best",
+    "vpn.probe",
+    "vpn.server_select",
+    "server_select",
+)
 _HEALTH_ALIASES = {
     "warn": "degraded",
     "tuning": "ok",
@@ -407,6 +417,19 @@ def derive(
         isinstance(job, dict) and job.get("status") == "running" for job in jobs
     )
     snapshot["icon"] = icon
+
+    # Подбор сервера VPN: признак для UI (своя анимация и снятие тревоги).
+    # Источник — реестр задач агента; kind'ы см. VPN_SELECT_JOB_TYPES.
+    selecting = any(
+        isinstance(job, dict)
+        and job.get("status") == "running"
+        and str(job.get("type", "")) in VPN_SELECT_JOB_TYPES
+        for job in jobs
+    )
+    if isinstance(vpn, dict):
+        vpn["selecting"] = selecting
+        vpn["busy_select"] = selecting
+    snapshot["vpn_selecting"] = selecting
 
     vpn_on = str(vpn.get("state", "")) == "on"
     snapshot["vpnOn"] = vpn_on

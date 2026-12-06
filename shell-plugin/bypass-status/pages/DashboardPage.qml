@@ -59,7 +59,17 @@ Item {
     && root.diagnose.items.length) ? root.diagnose.items : []
   readonly property string diagnoseLevel: String(root.diagnose.level || "")
   // Диагностика на Главной — только когда есть проблемы, а не «всё ок».
+  // Пока идёт подбор стратегии или сервера — не показываем предупреждение
+  // диагностики: сеть может кратко моргать, это не авария.
+  readonly property bool activityBusy: {
+    var z = (root.snap && root.snap.zapret) ? root.snap.zapret : ({})
+    var v = (root.snap && root.snap.vpn) ? root.snap.vpn : ({})
+    var h = (root.snap && root.snap.health) ? root.snap.health : ({})
+    return z.testing === true || v.selecting === true
+      || String(h.verdict || "") === "tuning"
+  }
   readonly property bool showDiagnose: root.hasAgent
+    && !root.activityBusy
     && root.diagnoseItems.length > 0
     && root.diagnoseLevel !== "ok"
 

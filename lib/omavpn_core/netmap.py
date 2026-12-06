@@ -131,6 +131,12 @@ def build_map(
 
     vpn_on = _text(vpn.get("state")) in ("on", "partial")
     zapret_active = _bool(zapret.get("active"), False)
+    # Идёт автоподбор стратегии zapret2: служба обхода на это время
+    # остановлена, но это штатная работа, а не выключенный обход.
+    zapret_tuning = _bool(zapret.get("testing"), False)
+    # Идёт подбор сервера VPN (job vpn.best/vpn.probe): туннель может кратко
+    # перезапускаться — в графе показываем это, а не «VPN выключен».
+    vpn_selecting = _bool(vpn.get("selecting"), False)
     tgws_on = _bool(_dict(snapshot.get("tgwsproxy")).get("running"), False)
     tun_iface = _text(vpn.get("tun_iface")) or "omavpn0"
     routing_all = _text(source.get("routing_mode")).lower() == "all"
@@ -161,15 +167,17 @@ def build_map(
             "id": "dpi",
             "kind": "zapret",
             "label": "Обход DPI",
-            "detail": _text(zapret.get("strategy")) or "zapret",
-            "active": zapret_active,
+            "detail": "подбор стратегии…" if zapret_tuning
+            else (_text(zapret.get("strategy")) or "zapret"),
+            "active": zapret_active or zapret_tuning,
         },
         {
             "id": "vpn",
             "kind": "vpn",
             "label": "VPN",
-            "detail": _text(vpn.get("node_name")) or "auto",
-            "active": vpn_on,
+            "detail": "подбор сервера…" if vpn_selecting
+            else (_text(vpn.get("node_name")) or "auto"),
+            "active": vpn_on or vpn_selecting,
         },
     ]
     edges = [
@@ -189,6 +197,12 @@ def build_map(
         tg-ws для Telegram), а VPN берём лишь когда лёгкий инструмент выключен.
         Если недоступно ничего — идём напрямую.
         """
+        # Пока идёт подбор стратегии, обход DPI остановлен намеренно: показываем
+        # задуманный путь, а не «резерв», иначе граф мигал бы на VPN/напрямую.
+        if zapret_tuning and path == "dpi":
+            return "dpi"
+        if vpn_selecting and path == "vpn":
+            return "vpn"
         if target_id == "telegram":
             if path == "vpn":
                 # Telegram явно настроен через VPN — уважаем.
@@ -360,6 +374,8 @@ def build_map(
         "profiles": profiles_out,
         "vpn_on": vpn_on,
         "zapret_active": zapret_active,
+        "zapret_tuning": zapret_tuning,
+        "vpn_selecting": vpn_selecting,
         "tgws_on": tgws_on,
         "vpn_mode": _text(vpn.get("mode")) or "tun",
         "vpn_server": _text(vpn.get("node_name")) or "",
