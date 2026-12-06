@@ -23,7 +23,18 @@ import sys
 import time
 import urllib.parse
 
-HOME = os.path.expanduser("~")
+def _home() -> str:
+    """Домашний корень для config/state/cache.
+
+    ``OMAVPN_ROOT`` задан — это песочница (тесты, агенты): все файлы живут под
+    ней, настоящий ``$HOME`` не читается и не пишется. Не задан — прежнее
+    поведение: ``os.path.expanduser("~")`` (то есть ``$HOME``).
+    """
+    root = os.environ.get("OMAVPN_ROOT", "").strip()
+    return os.path.abspath(os.path.expanduser(root)) if root else os.path.expanduser("~")
+
+
+HOME = _home()
 AUTOTUNE_DIR = "/var/lib/zapret-autotune"
 APP_CANDIDATES = ("omavpn", "wowvpn")
 PROXY_PROTOCOLS = {"vless", "vmess", "trojan", "shadowsocks", "hysteria2", "wireguard"}

@@ -18,7 +18,6 @@ import importlib.util
 import ipaddress
 import itertools
 import json
-import os
 from pathlib import Path
 
 import pytest
@@ -54,8 +53,8 @@ def test_steam_processes_are_builtin(cli):
         assert name in cli.direct_processes()
 
 
-def test_file_adds_processes_without_dropping_builtin(cli, tmp_path):
-    path = tmp_path / "home" / ".config" / "omavpn" / "direct_processes.txt"
+def test_file_adds_processes_without_dropping_builtin(cli):
+    path = cli.CONF / "direct_processes.txt"
     path.parent.mkdir(parents=True)
     path.write_text("# свои процессы\nmygame\nsteam\n", encoding="utf-8")
     names = cli.direct_processes()
@@ -89,8 +88,8 @@ def test_builtin_cidrs_are_valid_and_unique(cli):
     assert len(set(cli.BUILTIN_DIRECT_CIDRS)) == len(cli.BUILTIN_DIRECT_CIDRS)
 
 
-def test_cidr_file_adds_without_dropping_builtin(cli, tmp_path):
-    path = tmp_path / "home" / ".config" / "omavpn" / "direct_cidrs.txt"
+def test_cidr_file_adds_without_dropping_builtin(cli):
+    path = cli.CONF / "direct_cidrs.txt"
     path.parent.mkdir(parents=True)
     # 155.133.224.5/22 — та же сеть, что во встроенном списке: дубль снимаем.
     path.write_text("# свой домашний PC\n203.0.113.7\n155.133.224.5/22\n",
@@ -102,9 +101,9 @@ def test_cidr_file_adds_without_dropping_builtin(cli, tmp_path):
         assert builtin in nets, builtin
 
 
-def test_broken_cidr_line_is_skipped(cli, tmp_path):
+def test_broken_cidr_line_is_skipped(cli):
     """Опечатка в файле не валит список и не теряет встроенные сети."""
-    path = tmp_path / "home" / ".config" / "omavpn" / "direct_cidrs.txt"
+    path = cli.CONF / "direct_cidrs.txt"
     path.parent.mkdir(parents=True)
     path.write_text("не-сеть\n999.1.1.1/8\n\n192.0.2.0/24\n", encoding="utf-8")
     nets = cli.direct_cidrs()
@@ -168,7 +167,7 @@ def test_valve_cidrs_rule_between_proxy_and_direct(cli, monkeypatch):
 
 def test_proxy_override_beats_always_direct_domain(cli, monkeypatch):
     """`route set steampowered.com proxy` сильнее встроенного always-direct."""
-    conf = Path(os.environ["HOME"]) / ".config" / "omavpn"
+    conf = cli.CONF
     conf.mkdir(parents=True)
     (conf / "route_overrides.json").write_text(
         json.dumps({"steampowered.com": {"path": "proxy",

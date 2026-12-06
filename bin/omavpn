@@ -38,7 +38,17 @@ from pathlib import Path
 USER_AGENT = "Happ/1.0"
 HTTP_TIMEOUT = 40
 
-HOME = Path(os.path.expanduser("~"))
+def _home() -> Path:
+    """Домашний корень для config/state/cache/share.
+
+    ``OMAVPN_ROOT`` задан — файлы CLI живут под песочницей (тесты и агенты не
+    трогают рабочую установку). Не задан — прежнее поведение: ``$HOME``.
+    """
+    root = os.environ.get("OMAVPN_ROOT", "").strip()
+    return Path(root).expanduser() if root else Path(os.path.expanduser("~"))
+
+
+HOME = _home()
 SHARE = HOME / ".local/share/omavpn"
 BIN = SHARE / "bin"
 CONF = HOME / ".config/omavpn"
@@ -2894,7 +2904,7 @@ def telegram_probe(force: bool = False,
     return result
 
 
-TGWS_CONFIG_FILE = os.path.join(os.path.expanduser("~"), ".config", "TgWsProxy", "config.json")
+TGWS_CONFIG_FILE = os.path.join(str(HOME), ".config", "TgWsProxy", "config.json")
 
 
 def _tgws_port() -> int:

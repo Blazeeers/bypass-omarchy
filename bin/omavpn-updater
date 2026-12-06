@@ -40,7 +40,13 @@ except ImportError:  # не POSIX — журнал работает без бл�
 
 # --- Пути --------------------------------------------------------------------
 # Всё через HOME/XDG: дома у ноутбука и ПК разные, хардкод путей недопустим.
-HOME = os.path.expanduser("~")
+# OMAVPN_ROOT задан — это песочница: кэш, share и bin-цели живут под ней, чтобы
+# прогон не трогал рабочую установку (и наоборот). Не задан — `$HOME`, как было.
+_SANDBOX = os.environ.get("OMAVPN_ROOT", "").strip()
+HOME = (
+    os.path.abspath(os.path.expanduser(_SANDBOX)) if _SANDBOX
+    else os.path.expanduser("~")
+)
 APP = "omavpn"
 CACHE_DIR = os.path.join(HOME, ".cache", APP)
 CACHE_UPDATER = os.path.join(CACHE_DIR, "updater.json")   # наш кэш проверки (24 ч)
@@ -50,9 +56,8 @@ ACTIONS_FILE = os.path.join(CACHE_DIR, "actions.jsonl")   # журнал дей�
 # процесс получает busy до сети и до временных каталогов. Путь считается так
 # же, как paths.cache_dir() у агента: OMAVPN_ROOT → XDG_CACHE_HOME → HOME,
 # иначе API и CLI брали бы разные файлы и не видели друг друга.
-_SANDBOX = os.environ.get("OMAVPN_ROOT", "").strip()
 _LOCK_CACHE = (
-    os.path.join(os.path.expanduser(_SANDBOX), ".cache")
+    os.path.join(HOME, ".cache")
     if _SANDBOX
     else (os.environ.get("XDG_CACHE_HOME", "").strip()
           or os.path.join(HOME, ".cache"))

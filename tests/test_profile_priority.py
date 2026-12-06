@@ -117,8 +117,17 @@ def cli(tmp_path, monkeypatch):
     return _load_cli()
 
 
+def _conf_dir() -> Path:
+    """Каталог настроек, который видит CLI: сначала OMAVPN_ROOT, потом HOME.
+
+    Тот же приоритет, что у ``bin/omavpn`` (``OMAVPN_ROOT`` — песочница).
+    """
+    root = os.environ.get("OMAVPN_ROOT", "").strip()
+    return Path(root or os.environ["HOME"]) / ".config" / "omavpn"
+
+
 def _write_override_file(overrides: dict[str, dict]) -> None:
-    conf = Path(os.environ["HOME"]) / ".config" / "omavpn"
+    conf = _conf_dir()
     conf.mkdir(parents=True, exist_ok=True)
     (conf / "route_overrides.json").write_text(
         json.dumps(overrides), encoding="utf-8"
@@ -126,7 +135,7 @@ def _write_override_file(overrides: dict[str, dict]) -> None:
 
 
 def _write_direct_domains(text: str) -> None:
-    conf = Path(os.environ["HOME"]) / ".config" / "omavpn"
+    conf = _conf_dir()
     conf.mkdir(parents=True, exist_ok=True)
     (conf / "direct_domains.txt").write_text(text, encoding="utf-8")
 
