@@ -11,6 +11,7 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "../pages"
 
@@ -80,9 +81,9 @@ KeyboardPanel {
         id: header
         width: parent.width
         snapshot: root.snapshot
-        foreground: Color.foreground
-        accent: Color.accent
-        urgent: Color.urgent
+        foreground: Commons.Color.foreground
+        accent: Commons.Color.accent
+        urgent: Commons.Color.urgent
         onSettingsRequested: {
           root.selectTab(root.settingsIndex)
           root.settingsRequested()
@@ -94,8 +95,8 @@ KeyboardPanel {
         width: parent.width
         model: root.tabs
         currentIndex: root.currentIndex
-        foreground: Color.foreground
-        accent: Color.accent
+        foreground: Commons.Color.foreground
+        accent: Commons.Color.accent
         onActivated: function(index) { root.selectTab(index) }
       }
 

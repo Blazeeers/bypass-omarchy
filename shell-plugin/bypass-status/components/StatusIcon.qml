@@ -6,6 +6,7 @@
 // поверх щита; это индикатор занятости, а не отдельный таймер.
 import QtQuick
 import qs.Commons
+import qs.Commons as Commons
 
 Item {
   id: root
@@ -14,13 +15,13 @@ Item {
   property bool busy: false
   property real size: Style.space(16)
 
-  property color foreground: Color.foreground
-  property color accent: Color.accent
-  property color urgent: Color.urgent
-  property color warning: Color.warning
-  property color muted: Color.muted
+  property color foreground: Commons.Color.foreground
+  property color accent: Commons.Color.accent
+  property color urgent: Commons.Color.urgent
+  property color warning: Commons.Color.warning
+  property color muted: Commons.Color.muted
   // Цвет фона под иконкой: им рисуются внутренний знак и подложка спиннера.
-  property color cutout: Color.background
+  property color cutout: Commons.Color.background
 
   implicitWidth: size
   implicitHeight: size

@@ -2,6 +2,7 @@
 // сейчас важно, что вкладка переключается в том же окне и не теряет каркас.
 import QtQuick
 import qs.Commons
+import qs.Commons as Commons
 import "../components"
 
 Item {
@@ -10,7 +11,7 @@ Item {
   property var snapshot: ({})
 
   readonly property string fontFamily: Style.font.family
-  readonly property color dim: Qt.darker(Color.foreground, 1.55)
+  readonly property color dim: Qt.darker(Commons.Color.foreground, 1.55)
 
   implicitHeight: column.implicitHeight
 
@@ -23,9 +24,9 @@ Item {
       width: parent.width
       title: "Настройки"
       icon: "⚙"
-      foreground: Color.foreground
-      accent: Color.accent
-      urgent: Color.urgent
+      foreground: Commons.Color.foreground
+      accent: Commons.Color.accent
+      urgent: Commons.Color.urgent
 
       Text {
         width: parent.width

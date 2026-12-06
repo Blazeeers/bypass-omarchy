@@ -5,15 +5,16 @@
 // агент шлёт state по rev, так что этого достаточно.
 import QtQuick
 import qs.Commons
+import qs.Commons as Commons
 
 Item {
   id: root
 
   property var snapshot: ({})
 
-  property color foreground: Color.foreground
-  property color accent: Color.accent
-  property color urgent: Color.urgent
+  property color foreground: Commons.Color.foreground
+  property color accent: Commons.Color.accent
+  property color urgent: Commons.Color.urgent
 
   signal settingsRequested()
 
@@ -72,7 +73,7 @@ Item {
     foreground: root.foreground
     accent: root.accent
     urgent: root.urgent
-    cutout: Color.background
+    cutout: Commons.Color.background
   }
 
   Column {

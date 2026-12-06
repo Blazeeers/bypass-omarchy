@@ -7,14 +7,15 @@ pragma ComponentBehavior: Bound
 // кадра. Стиль (подсветка, hover, шрифт) — токены Omarchy.
 import QtQuick
 import qs.Commons
+import qs.Commons as Commons
 
 Item {
   id: root
 
   property var model: []
   property int currentIndex: 0
-  property color foreground: Color.foreground
-  property color accent: Color.accent
+  property color foreground: Commons.Color.foreground
+  property color accent: Commons.Color.accent
 
   signal activated(int index)
 

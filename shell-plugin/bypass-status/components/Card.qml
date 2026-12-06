@@ -5,6 +5,7 @@
 // чтобы карточка совпадала с цветом бара (Panel.qml поступает так же).
 import QtQuick
 import qs.Commons
+import qs.Commons as Commons
 
 Item {
   id: root
@@ -12,9 +13,9 @@ Item {
   property string title: ""
   // Текстовый глиф (◆, ▤, ↻): без внешних PNG, чтобы не зависеть от иконок.
   property string icon: ""
-  property color foreground: Color.foreground
-  property color accent: Color.accent
-  property color urgent: Color.urgent
+  property color foreground: Commons.Color.foreground
+  property color accent: Commons.Color.accent
+  property color urgent: Commons.Color.urgent
 
   // Содержимое карточки: дети попадают в Column после заголовка.
   default property alias content: body.data

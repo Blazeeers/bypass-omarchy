@@ -16,6 +16,7 @@ import QtQuick
 import Quickshell
 import Quickshell.Wayland
 import qs.Commons
+import qs.Commons as Commons
 import "components"
 import "pages"
 
@@ -74,9 +75,9 @@ ShellRoot {
       height: Math.min(Style.space(640), parent.height - Style.space(48))
       anchors.centerIn: parent
       radius: Style.cornerRadius > 0 ? Style.space(12) : 0
-      color: Color.background
+      color: Commons.Color.background
       border.width: Math.max(1, Style.space(1))
-      border.color: Color.accent
+      border.color: Commons.Color.accent
 
       Column {
         anchors.fill: parent
@@ -87,9 +88,9 @@ ShellRoot {
           id: header
           width: parent.width
           snapshot: root.shown
-          foreground: Color.foreground
-          accent: Color.accent
-          urgent: Color.urgent
+          foreground: Commons.Color.foreground
+          accent: Commons.Color.accent
+          urgent: Commons.Color.urgent
           onSettingsRequested: root.currentIndex = 1
         }
 
@@ -98,8 +99,8 @@ ShellRoot {
           width: parent.width
           model: root.tabs
           currentIndex: root.currentIndex
-          foreground: Color.foreground
-          accent: Color.accent
+          foreground: Commons.Color.foreground
+          accent: Commons.Color.accent
           onActivated: function(index) { root.currentIndex = index }
         }
 
