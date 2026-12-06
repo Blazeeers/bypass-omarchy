@@ -32,6 +32,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import urllib.parse
 
 try:
     import fcntl
@@ -65,19 +66,24 @@ _LOCK_CACHE = (
 UPDATE_LOCK = os.path.join(_LOCK_CACHE, APP, "update.lock")
 EXIT_BUSY = 75  # EX_TEMPFAIL: «занято, повторите позже» — не ошибка установки
 SHARE_BIN = os.path.join(HOME, ".local", "share", APP, "bin")
+SYSTEM_BIN = "/usr/local/libexec/omavpn"
+BIN_DIR = (
+    SYSTEM_BIN
+    if all(os.path.isfile(os.path.join(SYSTEM_BIN, name))
+           for name in ("xray", "sing-box"))
+    else SHARE_BIN
+)
 LOCAL_BIN = os.path.join(HOME, ".local", "bin")
 PLUGIN_ID = "io.github.blazeeers.omavpn"
 PLUGIN_DIR = os.path.join(HOME, ".config", "omarchy", "plugins", PLUGIN_ID)
 
 REPO = "Blazeeers/bypass-omarchy"
-BRANCH = "main"
-RAW = f"https://raw.githubusercontent.com/{REPO}/{BRANCH}"
-TARBALL = f"https://codeload.github.com/{REPO}/tar.gz/refs/heads/{BRANCH}"
-# Архив тянем по конкретному коммиту, а не по изменяемой ветке: SHA узнаём у
-# GitHub непосредственно перед скачиванием и пишем в результат. Это фиксирует
-# содержимое одной операции (повтор берёт те же байты), но НЕ является
-# подписью: SHA приходит из того же канала, что и код, и доверия не добавляет.
-COMMIT_API = f"https://api.github.com/repos/{REPO}/commits/{BRANCH}"
+# Канал обновлений — последний опубликованный релиз (pre-release тоже
+# учитывается), а не изменяемая ветка main. Тег и коммит фиксируются до
+# скачивания; manifest.json, install.sh и архив берутся из одного коммита.
+RELEASES_API = f"https://api.github.com/repos/{REPO}/releases?per_page=1"
+RAW_BY_SHA = f"https://raw.githubusercontent.com/{REPO}/"
+COMMIT_BY_REF = f"https://api.github.com/repos/{REPO}/commits/"
 TARBALL_BY_SHA = f"https://codeload.github.com/{REPO}/tar.gz/"
 
 CHECK_TTL = 24 * 3600      # как часто ходим в сеть за проверкой обновлений
@@ -252,15 +258,37 @@ def _gh_latest(repo: str) -> str:
     return str(data.get("tag_name") or "").lstrip("v")
 
 
-def _gh_commit() -> str:
-    """SHA вершины ветки BRANCH (40 hex), иначе ''.
-
-    Неизменяемый идентификатор для скачивания: если GitHub не ответил, архив
-    берётся по ветке, и это честно помечается (commit пустой).
-    """
-    data = _read_json_text(_http_text(COMMIT_API, api=True))
+def _gh_commit_for(ref: str) -> str:
+    """Коммит тега/ветки (40 hex), иначе ''."""
+    ref = str(ref or "").strip()
+    if not ref:
+        return ""
+    quoted = urllib.parse.quote(ref, safe="")
+    data = _read_json_text(_http_text(f"{COMMIT_BY_REF}{quoted}", api=True))
     sha = str(data.get("sha") or "") if isinstance(data, dict) else ""
     return sha if re.fullmatch(r"[0-9a-f]{40}", sha) else ""
+
+
+def _release_ref() -> tuple[str, str]:
+    """(tag, commit) последнего релиза; ('','') — если релиза/сети нет.
+
+    Draft пропускаем, pre-release берём: проект выпускает rc-релизы. Тег и
+    SHA нужны, чтобы проверка manifest.json/install.sh и скачивание архива
+    относились к одному и тому же коммиту, а не к двигающейся ветке.
+    """
+    data = _read_json_text(_http_text(RELEASES_API, api=True))
+    if not isinstance(data, list):
+        return "", ""
+    for item in data:
+        if not isinstance(item, dict) or item.get("draft"):
+            continue
+        tag = str(item.get("tag_name") or "").strip()
+        if not tag:
+            continue
+        sha = _gh_commit_for(tag)
+        if sha:
+            return tag, sha
+    return "", ""
 
 
 def _read_json_text(text: str):
@@ -349,13 +377,18 @@ def _gather_updates() -> dict:
     widget_installed = str(installed.get("version") or "")
 
     # Четыре независимых сетевых запроса — параллельно, чтобы --state-json не подвисал.
+    # manifest/install.sh берём из того же коммита релиза, что и будущий архив.
+    release_tag, release_sha = _release_ref()
+    raw = f"{RAW_BY_SHA}{release_sha}" if release_sha else ""
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-        f_manifest = pool.submit(_safe, _http_text, f"{RAW}/manifest.json")
-        f_install = pool.submit(_safe, _http_text, f"{RAW}/install.sh")
+        f_manifest = (pool.submit(_safe, _http_text, f"{raw}/manifest.json")
+                      if raw else None)
+        f_install = (pool.submit(_safe, _http_text, f"{raw}/install.sh")
+                     if raw else None)
         f_xray = pool.submit(_safe, _gh_latest, "XTLS/Xray-core")
         f_singbox = pool.submit(_safe, _gh_latest, "SagerNet/sing-box")
-        manifest_text = f_manifest.result() or ""
-        install_text = f_install.result() or ""
+        manifest_text = f_manifest.result() if f_manifest else ""
+        install_text = f_install.result() if f_install else ""
         xray_latest = f_xray.result() or ""
         singbox_latest = f_singbox.result() or ""
 
@@ -364,10 +397,15 @@ def _gather_updates() -> dict:
     widget = {
         "installed": widget_installed,
         "latest": widget_latest,
+        "release": release_tag,
         "update": bool(widget_latest and _ver_tuple(widget_latest) > _ver_tuple(widget_installed)),
     }
     if not widget_latest:
-        widget["error"] = "не удалось прочитать manifest.json из main (нет сети?)"
+        widget["error"] = (
+            "не удалось прочитать manifest.json из релиза"
+            + (f" {release_tag}" if release_tag else "")
+            + " (нет сети или нет релиза?)"
+        )
 
     def core(name: str, binary: str, prefix: str, var: str, latest: str) -> dict:
         """Ядро: сравнение закреплённой версии с установленной.
@@ -375,7 +413,7 @@ def _gather_updates() -> dict:
         latest — только информация: обновляемся до проверенной (pinned), иначе
         можно поймать релиз без проверки sha256 и с другим поведением TUN.
         """
-        installed_ver = _bin_version(os.path.join(SHARE_BIN, binary), prefix)
+        installed_ver = _bin_version(os.path.join(BIN_DIR, binary), prefix)
         pinned = _pinned_from_install(install_text, var)
         entry = {
             "installed": installed_ver,
@@ -623,7 +661,7 @@ def log_action(kind: str, text: str) -> bool:
 
 # --- Скачивание репозитория --------------------------------------------------
 class RepoBundle:
-    """Архив main-ветки, распакованный в кэш. Скачивается один раз на запуск.
+    """Архив последнего релиза, распакованный в кэш. Скачивается один раз.
 
     Каталог НЕ удаляется, если из него запущен установщик в терминале: иначе
     install.sh исчезнет из-под ног у работающего скрипта.
@@ -633,7 +671,8 @@ class RepoBundle:
         self.dir = ""
         self.root = ""
         self.keep = False
-        #: SHA коммита, по которому скачан архив ('' — качали ветку).
+        #: Тег и SHA коммита, по которому скачан архив.
+        self.tag = ""
         self.commit = ""
 
     def ensure(self) -> str:
@@ -646,12 +685,15 @@ class RepoBundle:
         except OSError as exc:
             return f"не удалось создать временный каталог: {exc}"
         archive = os.path.join(self.dir, "repo.tar.gz")
-        # Сначала фиксируем коммит, потом качаем именно его: ветка может
-        # сдвинуться между проверкой и установкой. SHA не удалось получить —
-        # качаем ветку и оставляем commit пустым (без вида, что что-то
-        # закреплено).
-        sha = _gh_commit()
-        url = f"{TARBALL_BY_SHA}{sha}" if sha else TARBALL
+        # Сначала фиксируем релиз и его коммит, потом качаем именно его.
+        # Если тег/SHA получить не удалось — обновление отменяем: скачивание
+        # изменяемой ветки main без закрепления недопустимо (аудит rc.2).
+        tag, sha = _release_ref()
+        if not sha:
+            self.cleanup()
+            return "не удалось закрепить релиз (GitHub API); обновление отменено"
+        url = f"{TARBALL_BY_SHA}{sha}"
+        self.tag = tag
         self.commit = sha
         code, _ = run(["curl", "-fsSL", "--max-time", str(TARBALL_TIMEOUT),
                        "-o", archive, url], timeout=TARBALL_TIMEOUT + 30)
@@ -1084,7 +1126,7 @@ def update_widget(bundle: RepoBundle) -> dict:
     _prune_widget_backups()
     _invalidate_cache()
     commit = str(getattr(bundle, "commit", "") or "")
-    ref = f" (коммит {commit[:7]})" if commit else " (коммит не зафиксирован: ветка)"
+    ref = f" (коммит {commit[:7]})" if commit else ""
     return {"ok": True, "updated": True, "version": new_version,
             "restart_required": True, "runtime": runtime,
             "commit": commit,
@@ -1234,13 +1276,13 @@ def _cmd_update_locked(only: str) -> dict:
     detail: dict = {}
 
     try:
-        # Предохранитель от отката: ветка канала (BRANCH) может оказаться старше
-        # установленной версии — например, локальная сборка 3.0.0 ещё не в main,
+        # Предохранитель от отката: последний релиз может оказаться старше
+        # установленной версии — например, локальная сборка ещё не в релизе,
         # или релиз откатили. Копировать в таком случае скрипты и Panel.qml из
         # архива нельзя: получился бы молчаливый откат. Сравниваем версии и
         # отказываемся, показывая обе. Для одних компонентов (zapret, tg-ws-proxy)
         # архив репозитория не нужен — их обновление не блокируем.
-        stale_branch = False
+        stale_release = False
         if only in ("widget", "core", "all"):
             error = bundle.ensure()
             if error:
@@ -1252,27 +1294,27 @@ def _cmd_update_locked(only: str) -> dict:
             new_version = str((remote_manifest or {}).get("version") or "")
             installed_manifest = _read_json(os.path.join(PLUGIN_DIR, "manifest.json"), {})
             installed_version = str((installed_manifest or {}).get("version") or "")
-            stale_branch = (bool(installed_version and new_version)
+            stale_release = (bool(installed_version and new_version)
                             and _ver_tuple(new_version) < _ver_tuple(installed_version))
-            if stale_branch:
+            if stale_release:
                 stale_message = (
-                    f"в ветке {BRANCH} версия {new_version}, установлена "
+                    f"в релизе {bundle.tag or '?'} версия {new_version}, установлена "
                     f"{installed_version} — скрипты и виджет не трогаю, это был бы откат")
                 if only != "all":
                     log_action("update", f"{only}: {stale_message}")
                     return {"ok": False, "only": only, "updated": False, "deferred": False,
                             "restart_required": False, "messages": [stale_message],
-                            "detail": {"versions": {"branch": new_version,
+                            "detail": {"versions": {"release": new_version,
                                                     "installed": installed_version}}}
                 # Для «обновить всё» откат скриптов не повод отказывать целиком:
                 # компоненты (zapret, tg-ws-proxy) живут в своих репозиториях и
                 # от версии виджета не зависят. Их обновляем, репозиторные части
                 # пропускаем и говорим об этом прямо.
                 messages.append(stale_message)
-                detail["versions"] = {"branch": new_version,
+                detail["versions"] = {"release": new_version,
                                       "installed": installed_version}
         else:
-            stale_branch = False
+            stale_release = False
 
         if only in ("components", "all"):
             result = update_components()
@@ -1287,7 +1329,7 @@ def _cmd_update_locked(only: str) -> dict:
             detail["components"] = {k: v for k, v in result.items() if k != "results"}
 
         core_deferred = False
-        if only in ("core", "all") and not (only == "all" and stale_branch):
+        if only in ("core", "all") and not (only == "all" and stale_release):
             result = update_core(bundle)
             messages += result.get("messages") or []
             core_deferred = bool(result.get("deferred"))
@@ -1298,7 +1340,7 @@ def _cmd_update_locked(only: str) -> dict:
                     messages.append(str(result["error"]))
             detail["core"] = {k: v for k, v in result.items() if k != "messages"}
 
-        if only in ("widget", "all") and not (only == "all" and stale_branch):
+        if only in ("widget", "all") and not (only == "all" and stale_release):
             if only == "all" and core_deferred:
                 # Установщик в терминале уже ставит и ядро, и скрипты, и виджет.
                 # Копировать Panel.qml из того же архива, пока install.sh ещё

@@ -50,6 +50,9 @@ VPN_PROBE_T=5       # таймаут SOCKS-пробы, с
 VPN_PROBE_TTL=20    # кэш результата пробы: vpn_alive зовётся в циклах wait_vpn
 DIRECT_FILE="$HOME_DIR/.config/omavpn/direct_domains.txt"
 SB_BIN="$HOME_DIR/.local/share/omavpn/bin/sing-box"
+# Root-owned copy (install.sh) is preferred: setcap on a user-writable binary
+# lets the user replace it and inherit CAP_NET_ADMIN.
+[ -x /usr/local/libexec/omavpn/sing-box ] && SB_BIN=/usr/local/libexec/omavpn/sing-box
 AUTOTUNE_DIR="/var/lib/zapret-autotune"
 RESCAN_REQUEST="$HOME_DIR/.cache/zapret-autotune/rescan.request"
 # Юнит tg-ws-proxy менялся: в 1.11.4 появился системный tg-ws-proxy.service,

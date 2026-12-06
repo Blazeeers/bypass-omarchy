@@ -1,0 +1,12 @@
+// omavpn: {{USER}} may manage DNS/route/DNS-over-TLS on the TUN interface
+// without a polkit prompt. These are the four calls that otherwise ask for
+// authentication on every VPN restart:
+//   resolve1.set-domains / set-dns-servers / set-default-route / revert.
+// Scope is intentionally narrow: one user, one interface, resolve1 only.
+polkit.addRule(function (action, subject) {
+    if (subject.user !== "{{USER}}") return polkit.Result.NOT_HANDLED;
+    if (action.lookup("interface") !== "omavpn0") return polkit.Result.NOT_HANDLED;
+    if (String(action.id).indexOf("org.freedesktop.resolve1.") === 0)
+        return polkit.Result.YES;
+    return polkit.Result.NOT_HANDLED;
+});

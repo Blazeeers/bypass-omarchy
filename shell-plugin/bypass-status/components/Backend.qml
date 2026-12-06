@@ -299,6 +299,11 @@ QtObject {
       return
     }
     root._failAllPending("соединение с агентом потеряно")
+    // Не оставляем старый снимок рядом с «агент недоступен»: иначе панель
+    // одновременно показывает «VPN включён» и «сокета нет». Новый статус
+    // придёт после reconnect/fallback.
+    root.snapshot = ({})
+    root.rev = 0
     if (root.watchSocket.connected) root.watchSocket.connected = false
     root._maybeStartFallback()
     root._startReconnect()
