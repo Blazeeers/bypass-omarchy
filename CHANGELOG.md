@@ -4,7 +4,7 @@
 Формат — [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 версии — [SemVer](https://semver.org/lang/ru/).
 
-## [4.0.0] — не выпущено
+## [4.0.0] — 2026-12-07
 
 Версия, с которой плагином может управлять не только человек, но и ИИ-агент:
 он получает точную картину состояния, готовый план настройки и правила, где
@@ -115,6 +115,12 @@
 - Добавлен живой smoke-тест `tests/integration/smoke_live.sh`.
 
 ### Исправлено
+- **`omavpn restart` больше не гасит живой VPN при отказе предпроверок.** Раньше
+  перезапуск начинался с `off`, и если `on` затем не проходил проверку
+  (например, активен zapret), туннель оставался выключенным. Теперь `off` и `on`
+  по-прежнему идут одной операцией под локом, но только после предпроверок:
+  их отказ VPN не трогает. Пересборка `build_singbox()` при откате стека TUN
+  переиспользует уже вычисленные endpoints сервера, а не запрашивает их заново.
 - **Discord не работал при `discord_via=vpn`:** настройка влияла только на
   диагностику, а сборка sing-box держала домены клиента в direct-правиле, и
   приложение висело на «подключение». Теперь при `discord_via=vpn` весь набор
@@ -1646,6 +1652,8 @@ README переписан человеческим языком: что прои
   `docs/troubleshooting.md`; атрибуция сторонних проектов в `THIRD_PARTY.md`.
 - Манифест Omarchy Marketplace (`manifest.json` в корне) и лицензия MIT.
 
+[4.0.0]: https://github.com/Blazeeers/bypass-omarchy/compare/v4.0.0-rc.2...v4.0.0
+[4.0.0-rc.2]: https://github.com/Blazeeers/bypass-omarchy/compare/v4.0.0-rc.1...v4.0.0-rc.2
 [2.1.0]: https://github.com/Blazeeers/VPN-TGWSProxy-Zapret-orchestrate/compare/v2.0.0...v2.1.0
 [2.0.0]: https://github.com/Blazeeers/VPN-TGWSProxy-Zapret-orchestrate/compare/v1.7.0...v2.0.0
 [1.7.0]: https://github.com/Blazeeers/VPN-TGWSProxy-Zapret-orchestrate/compare/v1.6.1...v1.7.0

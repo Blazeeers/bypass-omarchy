@@ -89,18 +89,21 @@ STEP_SPECS: dict[str, dict[str, Any]] = {
     },
     "install": {
         "title": "Установить bypass-omarchy",
-        "reason": "без библиотеки и бинарей нет ни агента, ни панели; установщик сам просит sudo для setcap и хуков",
+        "reason": "без библиотеки и бинарей нет ни агента, ни панели; установщик сам просит sudo один раз — root-owned бинари, setcap, хуки и polkit",
         "command": "./install.sh",
         "needs_confirmation": True,
         "level": "needs_confirmation",
         "ask": (
             "Установить bypass-omarchy из этого репозитория? Установщик попросит "
-            "пароль sudo для setcap на sing-box и двух системных хуков; файлы "
-            "появятся в ~/.local и ~/.config/omarchy/plugins."
+            "пароль sudo один раз: скопирует omavpn, xray и sing-box в "
+            "/usr/local/libexec/omavpn (root-owned), поставит setcap на root-owned "
+            "sing-box, два системных хука и polkit-правило; файлы появятся в ~/.local "
+            "и ~/.config/omarchy/plugins."
         ),
         "impact": (
             "копируются бинари, lib, CLI, агент, юниты и панель; включаются "
-            "таймеры; root нужен только для setcap и хуков NetworkManager/sleep"
+            "таймеры; root нужен только для root-owned бинарников, setcap, хуков "
+            "NetworkManager/sleep и polkit-правила"
         ),
         "reversible": "uninstall.sh из того же репозитория (удаляет установленное)",
         "prerequisites": ["preflight"],

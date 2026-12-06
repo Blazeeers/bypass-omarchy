@@ -67,17 +67,19 @@
 
 ## Установка
 
-Нужны Omarchy (Arch/Hyprland), `yay`, `curl`, `python3`. Ставится от обычного пользователя.
+Нужны Omarchy (Arch/Hyprland), `yay`, `curl`, `jq`, `python3`. Ставится от обычного пользователя.
 
-Root установщик попросит **для трёх отдельных операций**; отказ от любой не мешает поставить CLI и виджет — просто не будет TUN или авто-восстановления:
+Все root-операции собраны в **один запрос пароля**; отказ не мешает поставить CLI и виджет — просто не будет TUN или авто-восстановления:
 
 | Что ставится от root | Зачем |
 |---|---|
-| `setcap cap_net_admin,cap_net_raw+ep` на `~/.local/share/omavpn/bin/sing-box` | поднять TUN-туннель |
+| копии `omavpn`, `xray`, `sing-box` — `root:root 0755` в `/usr/local/libexec/omavpn` | движки и CLI, которые нельзя подменить из домашнего каталога |
+| `setcap cap_net_admin,cap_net_raw+ep` на `/usr/local/libexec/omavpn/sing-box`; с пользовательского `~/.local/share/omavpn/bin/sing-box` caps снимаются | поднять TUN-туннель |
 | `/etc/NetworkManager/dispatcher.d/95-omavpn-net` (root:root 0755) | пересобрать TUN после смены сети |
 | `/usr/lib/systemd/system-sleep/omavpn-net` (root:root 0755) | пересобрать TUN после выхода из сна |
+| `/etc/polkit-1/rules.d/49-omavpn.rules` | не спрашивать пароль при перезапуске VPN (только `omavpn0` и `resolve1.*`) |
 
-Оба хука в домашний каталог не пишут — только в journal (`journalctl -t omavpn-net`).
+Хуки и polkit-правило в домашний каталог не пишут — только в journal (`journalctl -t omavpn-net`).
 
 ```bash
 git clone https://github.com/Blazeeers/bypass-omarchy.git
@@ -87,10 +89,10 @@ cd bypass-omarchy
 
 Скрипт скачает Xray и sing-box (версии закреплены в `install.sh` и проверяются по sha256), поставит командную строку, агент панели, виджет, надзор, таймеры, списки блокировок Re:filter и обвязку для Telegram-прокси. Если агент панели не запустился, установщик скажет об этом и вернёт ненулевой код — «Готово» без работающего агента не бывает.
 
-**Чтобы VPN не спрашивал пароль** — один раз поставьте правило polkit (замените `USER_NAME` на свой логин):
+**Чтобы VPN не спрашивал пароль** — polkit-правило установщик ставит сам, в том же root-запросе. Если root-часть пропущена или правило удалили, поставьте его вручную (замените `{{USER}}` в шаблоне на свой логин):
 
 ```bash
-sudo install -m 0644 docs/polkit/49-omavpn-resolved.rules /etc/polkit-1/rules.d/
+sed "s/{{USER}}/$USER/" system/49-omavpn.rules | sudo tee /etc/polkit-1/rules.d/49-omavpn.rules >/dev/null
 sudo systemctl restart polkit
 ```
 
@@ -187,6 +189,24 @@ omavpn telegram auto          # путь Telegram: auto (по факту) / dire
 omavpn --json status          # всё состояние в JSON
 omavpnctl status              # снимок от агента (для панели)
 ```
+
+---
+
+## Для ИИ-агентов
+
+Панелью и VPN может управлять не только человек: для внешних агентов есть
+read-only отчёт, план настройки и машинный контракт. Агент ничего не меняет сам —
+предлагает действие и ждёт «да».
+
+```bash
+omavpnctl report              # JSON: версии, службы, сокет, VPN, диагноз, хвост логов
+omavpnctl setup-plan          # что уже настроено и какой шаг следующий
+omavpnctl restart-agent       # перезапустить только агент, только после «да»
+```
+
+Что можно и чего нельзя — `docs/support/contract.json`; пошаговая установка —
+`docs/support/setup.md`, разбор аварий — `docs/support/runbook.md`. Подписка,
+ключи и токены в отчёт не попадают.
 
 ---
 

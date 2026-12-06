@@ -93,8 +93,10 @@ command -v python3 curl jq && systemctl --user is-system-running \
 **Спроси человека:**
 
 > «Установить bypass-omarchy из этого репозитория? Установщик попросит пароль
-> sudo для setcap на sing-box и двух системных хуков; файлы появятся в
-> `~/.local` и `~/.config/omarchy/plugins`.»
+> sudo один раз: скопирует `omavpn`, `xray` и `sing-box` в
+> `/usr/local/libexec/omavpn` (root-owned), поставит `setcap` на root-owned
+> `sing-box`, два системных хука и polkit-правило; файлы появятся в `~/.local`
+> и `~/.config/omarchy/plugins`.»
 
 **Команда** (из корня репозитория, человек вводит пароль сам):
 
@@ -107,7 +109,8 @@ command -v python3 curl jq && systemctl --user is-system-running \
 подставляет.
 
 **Impact:** копируются бинари, `lib`, CLI, агент, юниты и панель; включаются
-таймеры; root нужен только для `setcap` и хуков NetworkManager/sleep.
+таймеры; root нужен только для root-owned бинарников, `setcap`, хуков
+NetworkManager/sleep и polkit-правила.
 
 **Обратимость:** `uninstall.sh` из того же репозитория.
 
