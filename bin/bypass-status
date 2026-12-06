@@ -1108,8 +1108,11 @@ def health_items(app: str, cli: str) -> tuple[list, dict]:
         items.append({"id": "youtube", "name": "YouTube", "state": "ok",
                       "detail": "страница и видео открываются" + extra})
     elif _ok_code(int(yt.get("page") or 0)):
-        items.append({"id": "youtube", "name": "YouTube", "state": "bad",
-                      "detail": "страница открывается, видео не грузится"
+        # Страница открывается, но видео-выборка недобрала порог. Это чаще
+        # троттлинг/медленная нода, а не «YouTube не работает»: помечаем как
+        # замечание (warn), чтобы бар не краснел и диагностика не кричала.
+        items.append({"id": "youtube", "name": "YouTube", "state": "warn",
+                      "detail": "страница открывается, видео тормозит"
                                 + (": " + str(ytv.get("error")) if ytv.get("error") else "")})
     else:
         items.append({"id": "youtube", "name": "YouTube", "state": "bad",
