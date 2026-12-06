@@ -340,7 +340,7 @@ ShellRoot {
     // Карточка как в KeyboardPanel: тот же радиус, фон и рамка темы.
     Rectangle {
       id: card
-      width: Math.min(480, parent.width - Style.space(48))
+      width: Math.min(660, parent.width - Style.space(48))
       height: parent.height - Style.space(48)
       anchors.centerIn: parent
       radius: Style.cornerRadius > 0 ? Style.space(12) : 0

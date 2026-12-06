@@ -39,6 +39,8 @@ Item {
 
   readonly property var vpn: (root.snap.vpn && typeof root.snap.vpn === "object")
     ? root.snap.vpn : ({})
+  readonly property var traffic: (root.snap.traffic && typeof root.snap.traffic === "object")
+    ? root.snap.traffic : ({})
   readonly property var netmap: (root.snap.netmap && typeof root.snap.netmap === "object")
     ? root.snap.netmap : ({})
   readonly property var updates: (root.snap.updates && typeof root.snap.updates === "object")
@@ -178,6 +180,7 @@ Item {
       width: parent.width
       visible: root.hasAgent || root.preview
       netmap: root.netmap
+      traffic: root.traffic
       preview: root.preview
       foreground: root.fg
       accent: root.accent
