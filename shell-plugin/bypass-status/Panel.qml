@@ -240,7 +240,7 @@ Panel {
   readonly property bool zapTesting: !!root.zap.testing || root.zap.autotune === "activating"
   // Штатный подбор стратегии — отдельное нейтральное состояние, а не тревога:
   // его показывает и свежий status, и уже записанный health.json.
-  readonly property bool zapTuning: root.zapTesting || root.hState("zapret", "") === "tuning"
+  readonly property bool zapTuning: root.zapTesting
   // Идёт подбор сервера VPN (job vpn.best/probe или встроенный тест серверов):
   // отдельное состояние — значок и цвет отличаются от подбора стратегии.
   readonly property bool vpnSelecting: root.vtRunning || (root.vpn && root.vpn.selecting === true)
@@ -383,7 +383,11 @@ Panel {
   }
   function hState(id, fallback) {
     var it = root.hItem(id)
-    return it ? it.state : (fallback || "")
+    if (!it) return (fallback || "")
+    // Устаревший «tuning» из кэша health: подбор показываем только при живом
+    // подборе (root.zap.testing), иначе строка залипала бы после прогона.
+    if (id === "zapret" && it.state === "tuning" && !root.zap.testing) return (fallback || "")
+    return it.state
   }
   function hDetail(id, fallback, emptyText) {
     var it = root.hItem(id)
@@ -557,7 +561,7 @@ Panel {
     root.statusError !== "" ? "warning"
     : root.verdict === "bad" ? "warning"
     : root.verdict === "warn" ? "warning"
-    : (root.verdict === "tuning" || root.zapTuning) ? "refresh"
+    : (root.zapTuning) ? "refresh"
     : root.vpnSelecting ? "region"
     : (root.vtRunning || root.healthBusy) ? "refresh"
     : (root.healthStale && !root.healthBusy) ? "refresh"
@@ -577,7 +581,7 @@ Panel {
     : (root.healthStale && !root.healthBusy) ? root.warn
     // Подбор стратегии — нейтральная активность, не ошибка: акцентный цвет,
     // а не warning. Так иконка не выглядит красной, пока autotune работает.
-    : (root.verdict === "tuning" || root.zapTuning) ? root.tuningColor
+    : (root.zapTuning) ? root.tuningColor
     : root.vpnSelecting ? root.selectColor
     : (root.vtRunning || root.healthBusy) ? root.warn
     : root.verdict === "ok" ? root.okColor
@@ -627,7 +631,7 @@ Panel {
   // Короткая подпись для шапки панели (PanelHero пишет её капсом).
   readonly property string heroMeta: {
     if (root.vpnSelecting) return "идёт подбор сервера VPN"
-    if (root.zapTuning || root.verdict === "tuning") return "подбор стратегии zapret"
+    if (root.zapTuning) return "подбор стратегии zapret"
     if (root.healthBusy) return "идёт проверка"
     if (!root.hl.checked) return root.vpnOn ? "VPN включён · проверки ещё не было" : "VPN выключен"
     // Считаем по состояниям пунктов, а не по полю verdict: старый кэш
@@ -656,7 +660,7 @@ Panel {
     if (root.statusError !== "") return "нет данных: " + root.statusError
     if (root.healthBusy) return "идёт проверка · " + root.healthElapsed + " с"
     if (root.vpnSelecting) return "идёт подбор сервера VPN"
-    if (root.zapTuning || root.verdict === "tuning") return "идёт подбор стратегии zapret"
+    if (root.zapTuning) return "идёт подбор стратегии zapret"
     if (!root.hl.checked) return root.vpnOn ? "VPN подключён, проверка не запускалась" : "VPN выключен"
     if (root.healthStale) {
       // Зелёное «всё работает» из старого кэша — ложь: честно говорим, когда
