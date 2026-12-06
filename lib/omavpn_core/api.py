@@ -4,9 +4,12 @@
 одна строка — один JSON-объект. Авторизация не нужна: сокет лежит в каталоге
 0700 и имеет права 0600, то есть доступен только владельцу.
 
-Белый список методов (план 3.4). Всё, что относится к Ф1+, пока возвращает
-честную заглушку ``{"ok": false, "error": "not_implemented"}``: агент не должен
-делать вид, что умеет управлять VPN, пока логика не перенесена.
+Белый список методов (план 3.4). Ф2a закрывает группу ``vpn.*``: чтения
+(``profiles``/``nodes``/``subscription.get``) и действия через :mod:`vpn`
+идут в ``bin/omavpn`` отдельным процессом, ``best``/``probe`` — задачами
+:class:`~omavpn_core.jobs.JobManager`. Всё, что относится к Ф3+, пока
+возвращает честную заглушку ``{"ok": false, "error": "not_implemented"}``:
+агент не должен делать вид, что умеет то, чего ещё нет.
 """
 
 from __future__ import annotations
@@ -19,7 +22,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from . import config, paths, state
+from . import config, paths, state, vpn
 from .events import EventBus, state_event
 from .jobs import JobManager
 
@@ -52,15 +55,7 @@ STUB_METHODS = frozenset(
         "history.get",
         "diagnose.get",
         "updates.get",
-        # VPN (Ф2)
-        "vpn.on",
-        "vpn.off",
-        "vpn.restart",
-        "vpn.select",
-        "vpn.best",
-        "vpn.probe",
-        "vpn.mode",
-        "vpn.strict",
+        # VPN (Ф2a) реализован в vpn.py и сюда не входит.
         # сервисы (Ф1/Ф4)
         "zapret.start",
         "zapret.stop",
@@ -159,6 +154,69 @@ class Api:
         state.merge_intent(current, settings)
         return current
 
+    # --- VPN (Ф2a) --------------------------------------------------------
+    def _optional_index(self, params: dict[str, Any], key: str) -> int | None:
+        """Необязательный целый индекс: ``None`` — не передан, иначе >= 0/-1."""
+        value = params.get(key)
+        if value is None:
+            return None
+        if isinstance(value, bool):
+            raise RpcError(ERROR_CODES["invalid_params"], f"{key} должен быть числом")
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            raise RpcError(
+                ERROR_CODES["invalid_params"], f"{key} должен быть числом"
+            ) from None
+
+    def _vpn_call(self, method: str, params: dict[str, Any]) -> Any:
+        """Методы группы ``vpn.*``: чтения синхронны, действия возвращают ``ok``."""
+        if method == "vpn.profiles":
+            return vpn.profiles()
+        if method == "vpn.nodes":
+            return vpn.nodes(self._optional_index(params, "profile_index"))
+        if method == "vpn.subscription.get":
+            return vpn.subscription_get(root=self.root)
+        if method == "vpn.subscription.set":
+            url = params.get("url")
+            if not isinstance(url, str) or not url.strip():
+                raise RpcError(ERROR_CODES["invalid_params"], "нужен строковый url")
+            return vpn.subscription_set(url, root=self.root)
+        if method in ("vpn.on", "vpn.off", "vpn.restart"):
+            return getattr(vpn, method.split(".", 1)[1])()
+        if method == "vpn.select":
+            profile_index = self._optional_index(params, "profile_index")
+            node_index = self._optional_index(params, "node_index")
+            if profile_index is None and node_index is None:
+                raise RpcError(
+                    ERROR_CODES["invalid_params"],
+                    "нужен profile_index и/или node_index",
+                )
+            return vpn.select(profile_index, node_index)
+        if method == "vpn.mode":
+            value = params.get("mode", params.get("value"))
+            if value not in ("tun", "proxy"):
+                raise RpcError(
+                    ERROR_CODES["invalid_params"], "mode должен быть tun или proxy"
+                )
+            return vpn.mode(value)
+        if method == "vpn.strict":
+            if "strict" in params:
+                value = params["strict"]
+            elif "value" in params:
+                value = params["value"]
+            else:
+                raise RpcError(ERROR_CODES["invalid_params"], "нужен strict (bool)")
+            return vpn.strict(value)
+        if method == "vpn.best":
+            return self.jobs.submit("vpn.best", vpn.best_task, bus=self.bus)
+        if method == "vpn.probe":
+            profile_index = self._optional_index(params, "profile_index")
+            return self.jobs.submit(
+                "vpn.probe", vpn.probe_task, profile_index=profile_index, bus=self.bus
+            )
+        raise RpcError(ERROR_CODES["method_not_found"], f"метод не найден: {method}")
+
     # --- вызовы -----------------------------------------------------------
     def call(self, method: Any, params: Any = None) -> Any:
         """Выполнить метод. Ошибки — :class:`RpcError`."""
@@ -183,6 +241,8 @@ class Api:
                     raise RpcError(ERROR_CODES["invalid_params"], f"неизвестная задача: {job_id}")
                 return job
             return {"ok": True, "cancel_requested": self.jobs.cancel(job_id)}
+        if method.startswith("vpn."):
+            return self._vpn_call(method, params)
         if method in STUB_METHODS:
             return not_implemented()
         raise RpcError(ERROR_CODES["method_not_found"], f"метод не найден: {method}")

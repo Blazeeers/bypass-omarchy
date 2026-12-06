@@ -6,11 +6,12 @@ import json
 import os
 import socket
 import stat
+import threading
 from pathlib import Path
 
 import pytest
 
-from omavpn_core import config, state as state_mod
+from omavpn_core import config, state as state_mod, vpn
 from omavpn_core.api import STUB_METHODS, Api, JsonRpcServer
 from omavpn_core.events import EventBus
 from omavpn_core.jobs import JobManager
@@ -87,7 +88,7 @@ def test_unknown_method_is_32601(agent):
 
 
 def test_stub_methods_return_not_implemented(agent):
-    assert "vpn.on" in STUB_METHODS
+    assert "vpn.on" not in STUB_METHODS  # Ф2a: реализован в vpn.py
     assert "panic.disable_all" in STUB_METHODS
     for method in sorted(STUB_METHODS):
         result = rpc(agent.socket_path, method)["result"]
@@ -140,3 +141,83 @@ def test_watch_sends_initial_state_then_events(agent):
     assert events[1]["type"] == "notice"
     assert final["id"] == 7
     assert final["result"]["count"] == 2
+
+
+# --- VPN (Ф2a): методы идут в vpn.py, subprocess всегда подменён ----------
+
+
+def test_vpn_profiles_returns_normalized_list(agent, monkeypatch):
+    payload = json.dumps(
+        {"ok": True, "profiles": [{"index": 0, "name": "Германия", "node_count": 3}]}
+    )
+    monkeypatch.setattr(vpn, "run_omavpn", lambda *a, **kw: (0, payload, ""))
+
+    result = rpc(agent.socket_path, "vpn.profiles")["result"]
+    assert result["ok"] is True
+    assert result["profiles"] == [{"index": 0, "name": "Германия", "servers": 3}]
+
+
+def test_vpn_on_calls_module_action(agent, monkeypatch):
+    calls: list[str] = []
+
+    def fake_on(**kwargs):
+        calls.append("on")
+        return {"ok": True, "state": "on", "via": "mock"}
+
+    monkeypatch.setattr(vpn, "on", fake_on)
+    result = rpc(agent.socket_path, "vpn.on")["result"]
+    assert result == {"ok": True, "state": "on", "via": "mock"}
+    assert calls == ["on"]
+
+
+def test_vpn_best_returns_job_id_and_second_is_busy(agent, monkeypatch):
+    gate = threading.Event()
+
+    def fake_run(args, timeout=0, *, path=None):
+        gate.wait(5)
+        return 0, json.dumps({"ok": True, "best": {"profile_index": 0, "index": 1}}), ""
+
+    monkeypatch.setattr(vpn, "run_omavpn", fake_run)
+    try:
+        first = rpc(agent.socket_path, "vpn.best")["result"]
+        assert first["accepted"] is True
+        assert first["job_id"].startswith("j-")
+
+        second = rpc(agent.socket_path, "vpn.best")["result"]
+        assert second["accepted"] is False
+        assert second["reason"] == "busy"
+        assert second["job_id"] == first["job_id"]
+    finally:
+        gate.set()
+    assert agent.api.jobs.wait(first["job_id"], timeout=5)
+
+
+def test_vpn_bad_params_are_32602(agent, monkeypatch):
+    monkeypatch.setattr(vpn, "run_omavpn", lambda *a, **kw: (0, '{"ok": true}', ""))
+    assert rpc(agent.socket_path, "vpn.mode", {"mode": "system"})["error"]["code"] == -32602
+    assert rpc(agent.socket_path, "vpn.strict", {})["error"]["code"] == -32602
+    assert rpc(agent.socket_path, "vpn.select", {})["error"]["code"] == -32602
+    assert rpc(agent.socket_path, "vpn.subscription.set", {})["error"]["code"] == -32602
+    assert rpc(agent.socket_path, "vpn.teleport")["error"]["code"] == -32601
+
+
+def test_vpn_subscription_get_and_set_via_api(agent, monkeypatch):
+    monkeypatch.delenv("OMAVPN_SUB_URL", raising=False)
+    empty = rpc(agent.socket_path, "vpn.subscription.get")["result"]
+    assert empty["ok"] is True and empty["url"] == ""
+
+    saved = rpc(
+        agent.socket_path, "vpn.subscription.set", {"url": "https://sub.example.com/x"}
+    )["result"]
+    assert saved["ok"] is True and saved["changed"] is True
+
+    current = rpc(agent.socket_path, "vpn.subscription.get")["result"]
+    assert current["url"] == "https://sub.example.com/x"
+
+    bad = rpc(
+        agent.socket_path, "vpn.subscription.set", {"url": "ftp://sub.example.com/x"}
+    )["result"]
+    assert bad["ok"] is False
+    assert current["file"] and Path(current["file"]).read_text(encoding="utf-8") == (
+        "https://sub.example.com/x\n"
+    )

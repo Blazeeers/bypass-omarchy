@@ -56,11 +56,13 @@ def test_ctl_status_prints_json(running_agent):
 
 
 def test_ctl_action_and_job_list(running_agent):
-    stub = run_ctl(running_agent, "action", "vpn.on")
+    # Берём ещё не реализованный метод: vpn.on в Ф2a уже дёргает реальный CLI,
+    # а тест агента не должен трогать живой VPN.
+    stub = run_ctl(running_agent, "action", "health.get")
     assert stub.returncode == 0, stub.stderr
     assert json.loads(stub.stdout) == {"ok": False, "error": "not_implemented"}
 
-    bad = run_ctl(running_agent, "action", "vpn.on", "не-json")
+    bad = run_ctl(running_agent, "action", "health.get", "не-json")
     assert bad.returncode == 2
     assert "не JSON" in bad.stderr
 
@@ -117,8 +119,11 @@ def test_ctl_without_agent_is_clear(sandbox):
 
 
 def test_agent_once_writes_state(sandbox):
+    # Без статуса/health/трафика: иначе агент зовёт реальные bin/omavpn и
+    # bin/bypass-status, а CLI не знает OMAVPN_ROOT и трогает живой каталог
+    # ~/.local/state/omavpn (omavpn refilter status создаёт временный .check-*).
     result = subprocess.run(
-        [sys.executable, str(AGENT), "--once"],
+        [sys.executable, str(AGENT), "--once", "--no-status", "--no-health", "--no-traffic"],
         capture_output=True,
         text=True,
         timeout=20,
