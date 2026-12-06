@@ -35,21 +35,25 @@ KeyboardPanel {
   signal closed()
   signal settingsRequested()
 
-  readonly property int settingsIndex: 3
+  readonly property int settingsIndex: 4
   readonly property bool wizardNeeded: root.snapshot !== null
     && root.snapshot !== undefined
     && root.snapshot.wizard !== null && root.snapshot.wizard !== undefined
     && root.snapshot.wizard.needed === true
   readonly property var tabs: [
     { id: "dashboard", label: "Главная" },
+    { id: "traffic", label: "Трафик" },
     { id: "profiles", label: "Профили" },
     { id: "history", label: "История" },
     { id: "settings", label: "Настройки" }
   ]
-  readonly property var pages: [root.dashboardPage, root.profilesPage, root.historyPage,
-                                root.settingsPage]
+  readonly property var pages: [root.dashboardPage, root.trafficPage, root.profilesPage,
+                                root.historyPage, root.settingsPage]
   readonly property Component dashboardPage: Component {
     DashboardPage { snapshot: root.snapshot }
+  }
+  readonly property Component trafficPage: Component {
+    TrafficPage { snapshot: root.snapshot }
   }
   readonly property Component profilesPage: Component {
     ProfilesPage { previewModel: root.profilesPreview }
@@ -92,7 +96,8 @@ KeyboardPanel {
       if (text === "1") root.selectTab(0)
       else if (text === "2") root.selectTab(1)
       else if (text === "3") root.selectTab(2)
-      else if (text === "4") root.selectTab(root.settingsIndex)
+      else if (text === "4") root.selectTab(3)
+      else if (text === "5") root.selectTab(root.settingsIndex)
     }
   }
 

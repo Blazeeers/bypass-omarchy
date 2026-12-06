@@ -25,6 +25,7 @@ ShellRoot {
 
   readonly property var tabs: [
     { id: "dashboard", label: "Главная" },
+    { id: "traffic", label: "Трафик" },
     { id: "profiles", label: "Профили" },
     { id: "history", label: "История" },
     { id: "settings", label: "Настройки" }
@@ -225,6 +226,10 @@ ShellRoot {
         "/home/user/.config/systemd/user/omavpn-updates.timer"
       ]
     },
+    updates: { checked: 1764990000, outdated: [],
+               program: { installed: "4.0.0-dev", latest: "", outdated: false },
+               components: {} },
+    telegram: root.telegramPreview,
     wizard: {
       ok: true, step: "strategy", index: 5, total: 8,
       steps: ["transfer", "components", "vpn", "telegram",
@@ -284,16 +289,19 @@ ShellRoot {
     ok: true, updated: ["zapret"], failed: [], rolled_back: [], errors: {}
   })
 
-  readonly property var pages: [root.dashboardPage, root.profilesPage, root.historyPage, root.settingsPage]
+  readonly property var pages: [root.dashboardPage, root.trafficPage, root.profilesPage, root.historyPage, root.settingsPage]
   readonly property Component dashboardPage: Component {
     DashboardPage {
       snapshot: root.shown
       vpnPreview: root.vpnPreviewModel
-      telegramPreview: root.telegramPreview
       panicPreview: root.panicPreview
-      updatesPreviewResult: root.updatesPreviewResult
+      presetsPreview: ({ presets: root.settingsPreview.presets,
+                        active: root.settingsPreview.active })
       preview: !root.agentLive
     }
+  }
+  readonly property Component trafficPage: Component {
+    TrafficPage { snapshot: root.shown }
   }
   readonly property Component profilesPage: Component {
     ProfilesPage { previewModel: root.profilesPreview }

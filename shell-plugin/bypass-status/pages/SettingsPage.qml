@@ -55,10 +55,11 @@ Item {
   // Удаление (Ф7b): только план, никаких удалений.
   property bool uninstallWithSettings: false
   property bool uninstallBusy: false
+  property bool uninstallConfirm: false
   property var uninstallPlan: null
   property string uninstallError: ""
 
-  readonly property int sectionCount: 8
+  readonly property int sectionCount: 7
 
   readonly property string fontFamily: Style.font.family
   readonly property color fg: Commons.Color.foreground
@@ -452,43 +453,43 @@ Item {
     root.setTransferText("")
   }
 
-  // --- удаление (только план) ------------------------------------------
+  // --- удаление -------------------------------------------------------
   function setUninstallWithSettings(value) {
     root.uninstallWithSettings = value === true
-    if (root.uninstallPlan !== null) root.showUninstallPlan()
   }
 
-  function showUninstallPlan() {
+  function requestUninstall() {
     if (root.uninstallBusy) return
+    root.uninstallConfirm = true
+    root.uninstallError = ""
+  }
+
+  function cancelUninstall() {
+    root.uninstallConfirm = false
+  }
+
+  function runUninstall() {
+    root.uninstallConfirm = false
+    root.uninstallBusy = true
     root.uninstallError = ""
     root.notice = ""
     if (root.preview) {
-      var plan = root.model.uninstall
-      if (!plan || typeof plan !== "object") {
-        root.uninstallError = "демо: план удаления не передан"
-        return
-      }
-      root.uninstallPlan = plan
-      root.notice = "демо: план удаления — " + (Array.isArray(plan.files) ? plan.files.length : 0)
-        + " путей, ничего не удалено"
+      root.uninstallBusy = false
+      root.notice = "демо: удаление не выполняется"
       return
     }
-    root.uninstallBusy = true
-    Backend.invoke("app.uninstall_plan", { with_settings: root.uninstallWithSettings },
+    Backend.invoke("app.uninstall", { with_settings: root.uninstallWithSettings },
       function(result, error) {
         root.uninstallBusy = false
-        if (error) {
-          root.uninstallError = error
+        if (error) { root.uninstallError = error; return }
+        if (!result || result.ok === false) {
+          root.uninstallError = "удаление не удалось"
+            + (result && result.error ? ": " + String(result.error) : "")
           return
         }
-        if (!result || typeof result !== "object" || result.ok === false) {
-          root.uninstallError = "план не получен" + (result && result.error
-            ? ": " + String(result.error) : "")
-          return
-        }
-        root.uninstallPlan = result
-        root.notice = "план удаления: " + (Array.isArray(result.files)
-          ? result.files.length : 0) + " путей, ничего не удалено"
+        var removed = Array.isArray(result.removed) ? result.removed.length : 0
+        var skipped = Array.isArray(result.skipped) ? result.skipped.length : 0
+        root.notice = "удалено: " + removed + " · пропущено: " + skipped
       })
   }
 
@@ -565,123 +566,6 @@ Item {
     width: parent.width
     spacing: Style.space(10)
 
-    // --- сценарии ------------------------------------------------------
-    Card {
-      width: parent.width
-      title: "Сценарии"
-      icon: "◆"
-      foreground: root.fg
-      accent: root.accent
-      urgent: root.urgent
-
-      Text {
-        width: parent.width
-        text: "Сценарий меняет только маршруты и сервисы. Профили, серверы и "
-          + "подписку он не трогает."
-        textFormat: Text.PlainText
-        color: root.dim
-        font.family: root.fontFamily
-        font.pixelSize: Style.font.caption
-        wrapMode: Text.WordWrap
-      }
-
-      Text {
-        width: parent.width
-        text: root.presetSummary
-        textFormat: Text.PlainText
-        color: root.muted
-        font.family: root.fontFamily
-        font.pixelSize: Style.font.caption
-        wrapMode: Text.WordWrap
-      }
-
-      Repeater {
-        model: root.presetList
-
-        delegate: Rectangle {
-          id: chip
-          required property var modelData
-          required property int index
-          width: parent.width
-          height: chipColumn.implicitHeight + Style.space(12)
-          radius: Style.cornerRadius > 0 ? Style.space(7) : 0
-          readonly property bool active: root.activePreset.active === true
-            && String(root.activePreset.id || "") === String(chip.modelData.id || "")
-          color: chip.active ? root.selectedFill
-            : (chipHover.containsMouse ? root.hoverFill : "transparent")
-          border.width: chip.active ? 1 : 0
-          border.color: Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.45)
-
-          Behavior on color { ColorAnimation { duration: Style.duration(120) } }
-
-          MouseArea {
-            id: chipHover
-            anchors.fill: parent
-            hoverEnabled: true
-            cursorShape: Qt.PointingHandCursor
-            onClicked: root.applyPreset(String(chip.modelData.id || ""))
-          }
-
-          Column {
-            id: chipColumn
-            anchors.left: parent.left
-            anchors.right: parent.right
-            anchors.verticalCenter: parent.verticalCenter
-            anchors.leftMargin: Style.space(8)
-            anchors.rightMargin: Style.space(8)
-            spacing: Style.space(2)
-
-            Row {
-              width: parent.width
-              spacing: Style.space(6)
-
-              Text {
-                width: Math.max(0, parent.width - chipStatus.implicitWidth - parent.spacing)
-                text: String(chip.modelData.title || root.presetTitle(chip.modelData.id))
-                textFormat: Text.PlainText
-                color: chip.active ? root.accent : root.fg
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.bodySmall
-                font.bold: chip.active
-                elide: Text.ElideRight
-              }
-
-              Text {
-                id: chipStatus
-                text: root.presetStatus(chip.modelData)
-                textFormat: Text.PlainText
-                color: chip.active ? root.accent : root.muted
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.caption
-              }
-            }
-
-            Text {
-              width: parent.width
-              visible: chip.modelData.hint !== undefined && chip.modelData.hint !== ""
-              text: String(chip.modelData.hint || "")
-              textFormat: Text.PlainText
-              color: root.dim
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.caption
-              wrapMode: Text.WordWrap
-            }
-          }
-        }
-      }
-
-      Text {
-        width: parent.width
-        visible: root.changedText !== ""
-        text: root.changedText
-        textFormat: Text.PlainText
-        color: root.warning
-        font.family: root.fontFamily
-        font.pixelSize: Style.font.caption
-        wrapMode: Text.WordWrap
-      }
-    }
-
     // --- поведение -----------------------------------------------------
     Card {
       width: parent.width
@@ -756,62 +640,27 @@ Item {
       }
     }
 
-    // --- маршруты сервисов --------------------------------------------
+    // --- обновления ----------------------------------------------------
     Card {
       width: parent.width
-      title: "Маршруты сервисов"
-      icon: "⇄"
+      title: "Обновления"
+      icon: "↻"
       foreground: root.fg
       accent: root.accent
       urgent: root.urgent
 
-      SettingRow {
+      UpdatesCard {
         width: parent.width
-        title: "YouTube"
-        subtitle: "VPN надёжнее, DPI экономит трафик"
-        controlWidth: Style.space(120)
-        foreground: root.fg
-        accent: root.accent
-
-        Segmented {
-          width: parent.width
-          model: root.youtubeModel
-          value: root.settingValue("youtube_via_vpn", true) === true
-          foreground: root.fg
-          accent: root.accent
-          onSelected: function(picked) { root.setValue("youtube_via_vpn", picked === true) }
-        }
+        updates: (root.preview && root.model.updates) ? root.model.updates : root.snap.updates
+        preview: root.preview
       }
+    }
 
-      SettingRow {
-        width: parent.width
-        title: "Discord"
-        subtitle: "Голос остаётся на UDP, меняется только путь данных"
-        controlWidth: Style.space(120)
-        foreground: root.fg
-        accent: root.accent
-
-        Segmented {
-          width: parent.width
-          model: root.discordModel
-          value: String(root.settingValue("discord_via", "zapret"))
-          foreground: root.fg
-          accent: root.accent
-          onSelected: function(picked) { root.setValue("discord_via", String(picked)) }
-        }
-      }
-
-      SettingRow {
-        width: parent.width
-        title: "Список заблокированных"
-        subtitle: "Re:filter — меняется сценарием, не вручную"
-        toggle: true
-        rowEnabled: false
-        checked: root.settingValue("blocked_list_enabled", true) === true
-        foreground: root.fg
-        accent: root.accent
-        muted: root.muted
-      }
+    // --- telegram ------------------------------------------------------
+    TelegramCard {
+      width: parent.width
+      config: root.snap.telegram_config || null
+      previewModel: root.preview ? (root.model.telegram || null) : null
     }
 
     // --- перенос -------------------------------------------------------
@@ -897,26 +746,6 @@ Item {
       }
     }
 
-    // --- свои проверки -------------------------------------------------
-    Card {
-      width: parent.width
-      title: "Свои проверки"
-      icon: "✓"
-      foreground: root.fg
-      accent: root.accent
-      urgent: root.urgent
-
-      ChecksEditor {
-        width: parent.width
-        previewModel: root.preview ? (root.model.checks || null) : null
-        foreground: root.fg
-        accent: root.accent
-        warning: root.warning
-        urgent: root.urgent
-        muted: root.muted
-      }
-    }
-
     // --- мастер --------------------------------------------------------
     Card {
       width: parent.width
@@ -954,8 +783,8 @@ Item {
 
       Text {
         width: parent.width
-        text: "Показывает, какие файлы и каталоги затронет удаление. Сама панель "
-          + "ничего не удаляет: исполнение — отдельный шаг с правами."
+        text: "Удаляет установленную версию 4 (агент, unit, плагин). "
+          + "Рабочий omavpn 3.x и чужие файлы не затрагиваются."
         textFormat: Text.PlainText
         color: root.dim
         font.family: root.fontFamily
@@ -966,7 +795,7 @@ Item {
       SettingRow {
         width: parent.width
         title: "Включая настройки"
-        subtitle: "Добавит в план ~/.config/omavpn, состояние и кэш"
+        subtitle: "Удалить также конфиг и состояние"
         toggle: true
         checked: root.uninstallWithSettings
         foreground: root.fg
@@ -977,12 +806,33 @@ Item {
 
       Row {
         spacing: Style.space(8)
+        visible: !root.uninstallConfirm
 
         ActionButton {
-          label: root.uninstallBusy ? "получаю…" : "Показать план удаления"
+          label: root.uninstallBusy ? "удаляю…" : "Удалить"
+          primary: true
           enabled: !root.uninstallBusy
-          onActivated: root.showUninstallPlan()
+          onActivated: root.requestUninstall()
         }
+      }
+
+      Text {
+        width: parent.width
+        visible: root.uninstallConfirm
+        text: "Удалить программу" + (root.uninstallWithSettings ? " вместе с настройками" : "")
+          + "? Действие необратимо."
+        textFormat: Text.PlainText
+        color: root.urgent
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.bodySmall
+        wrapMode: Text.WordWrap
+      }
+
+      Row {
+        spacing: Style.space(8)
+        visible: root.uninstallConfirm
+        ActionButton { label: "Да, удалить"; primary: true; onActivated: root.runUninstall() }
+        ActionButton { label: "Отмена"; onActivated: root.cancelUninstall() }
       }
 
       Text {
