@@ -276,6 +276,9 @@ class Api:
 
         try:
             if method == "profile.list":
+                # Первый запуск: превращаем шаблоны в выключенные профили,
+                # чтобы список в панели был не пустым. В песочнице — no-op.
+                profiles.seed_defaults(settings, root=self.root)
                 return {"ok": True, "profiles": profiles.list_profiles(settings)}
             if method == "profile.template":
                 key = params.get("id", params.get("template"))

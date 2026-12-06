@@ -116,6 +116,40 @@ def test_template_lookup_returns_copy():
     assert profiles.template("") is None
 
 
+# --- первичный засев -------------------------------------------------------
+
+
+def test_seed_profiles_fills_domain_templates():
+    settings: dict = {}
+    expected = [tpl for tpl in profiles.BUILTIN_TEMPLATES
+                if not tpl["process_only"] and tpl["domains"]]
+
+    assert profiles._seed_profiles(settings) == len(expected)
+
+    seeded = settings["profiles"]
+    assert [item["id"] for item in seeded] == [tpl["id"] for tpl in expected]
+    assert len({item["id"] for item in seeded}) == len(seeded)
+    for item, tpl in zip(seeded, expected):
+        assert item["domains"] == tpl["domains"]
+        assert item["kind"] == tpl["kind"] and item["path"] == tpl["path"]
+        assert item["enabled"] is False
+        assert item["builtin"] is True
+        assert item["process_only"] is False
+        assert isinstance(item["created_at"], int)
+
+    # повторный засев на тех же настройках ничего не добавляет
+    assert profiles._seed_profiles(settings) == 0
+    assert len(settings["profiles"]) == len(expected)
+
+
+def test_seed_profiles_keeps_existing_profiles(settings):
+    profiles.create(settings, "Мой Twitch", "stream", "proxy", ["twitch.tv"])
+    before = json.loads(json.dumps(settings["profiles"]))
+
+    assert profiles._seed_profiles(settings) == 0
+    assert settings["profiles"] == before
+
+
 def test_domain_normalization():
     assert profiles.normalize_domain("  Twitch.TV ") == "twitch.tv"
     assert profiles.normalize_domain("example.com.") == "example.com"

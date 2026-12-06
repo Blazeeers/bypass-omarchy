@@ -38,7 +38,7 @@ import time
 import uuid
 from typing import Any, Iterable
 
-from . import config, vpn
+from . import config, paths, vpn
 
 __all__ = [
     "KINDS",
@@ -58,6 +58,7 @@ __all__ = [
     "apply",
     "remove",
     "active",
+    "seed_defaults",
 ]
 
 #: Виды профилей (SPEC 2.5, как в Windows-версии) плюс ``service`` —
@@ -356,6 +357,77 @@ def _unique_id(settings: dict[str, Any], base: str) -> str:
     while f"{base}-{suffix}" in used:
         suffix += 1
     return f"{base}-{suffix}"
+
+
+# --------------------------------------------------------------------------- #
+# Первичный засев профилей из шаблонов
+# --------------------------------------------------------------------------- #
+
+#: Маркер в state-каталоге: шаблоны уже превращены в профили один раз.
+SEED_MARKER = "profiles_seeded"
+
+
+def _seed_profiles(settings: dict[str, Any]) -> int:
+    """Добавить по профилю на каждый доменный шаблон — **без** сохранения.
+
+    Чистая функция: меняет только переданный ``settings``. Берутся шаблоны
+    с доменами и ``process_only=False`` — процессным включать нечего, их
+    доменных маршрутов нет. Профили создаются выключенными: маршруты ставит
+    только явный :func:`apply`. Если профили уже есть, список не трогается:
+    засев — стартовый набор, а не синхронизация с шаблонами.
+    """
+    items = settings.get("profiles")
+    if isinstance(items, list) and items:
+        return 0
+    if not isinstance(items, list):
+        items = []
+        settings["profiles"] = items
+    added = 0
+    for tpl in BUILTIN_TEMPLATES:
+        if tpl.get("process_only") or not tpl.get("domains"):
+            continue
+        items.append(
+            {
+                "id": _unique_id(settings, str(tpl["id"])),
+                "name": tpl["name"],
+                "kind": tpl["kind"],
+                "path": tpl["path"],
+                "domains": list(tpl["domains"]),
+                "process_only": False,
+                "builtin": True,
+                "enabled": False,
+                "created_at": _now(),
+            }
+        )
+        added += 1
+    return added
+
+
+def seed_defaults(
+    settings: dict[str, Any], root: str | os.PathLike[str] | None = None
+) -> int:
+    """Один раз наполнить ``settings.profiles`` шаблонами (выключенными).
+
+    В песочнице (``OMAVPN_ROOT``, тесты) не сеет — там ``profile.list``
+    должен оставаться пустым. Маркер :data:`SEED_MARKER` в state-каталоге
+    гарантирует, что после удаления профилей пользователем повторного
+    засева не будет. Ошибка записи маркера не отменяет уже сохранённые
+    профили — наружу не всплывает.
+    """
+    if paths._is_sandbox(root):
+        return 0
+    marker = paths.state_dir(root) / SEED_MARKER
+    if marker.exists():
+        return 0
+    added = _seed_profiles(settings)
+    if added:
+        _save(settings, root)
+    try:
+        paths.ensure_dir(marker.parent)
+        marker.write_text("1\n", encoding="utf-8")
+    except OSError:
+        pass
+    return added
 
 
 # --------------------------------------------------------------------------- #

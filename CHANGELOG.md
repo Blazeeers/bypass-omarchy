@@ -35,6 +35,10 @@ JSON-RPC 2.0), единый `state.json` как источник правды, �
   (CS2, Dota 2, …) и 10 под реальные сетевые/гео-ограничения РФ: Epic, EA app,
   Ubisoft Connect, Battle.net, Riot, Xbox, War Thunder, Tumblr, Binance,
   Coinbase. Вид `service` — для сервисов без гео-блока шаблоны не держим.
+- `profiles.seed_defaults` — при первом `profile.list` шаблоны один раз
+  превращаются в выключенные профили (16 доменных), чтобы панель «Профили»
+  не была пустой; повторного засева нет (маркер `profiles_seeded` в state),
+  в песочнице/тестах не сеет.
 - `presets/secrets/transfer/wizard` — 4 сценария, маскирование, перенос, мастер.
 - `history/checks/diagnose` — история, свои проверки, диагностика списком.
 - `updater/panic` — обновления (SHA256+откат, G5), «Отключить всё».
