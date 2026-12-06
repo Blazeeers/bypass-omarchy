@@ -73,7 +73,7 @@ ShellRoot {
       ]
     },
     netmap: {
-      vpn_on: true, zapret_active: true,
+      vpn_on: true, zapret_active: true, tgws_on: true,
       targets: [
         { id: "youtube", label: "YouTube", path: "vpn", reason: "youtube_via_vpn" },
         { id: "discord", label: "Discord", path: "dpi", reason: "discord_via=zapret" },

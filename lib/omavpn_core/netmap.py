@@ -88,6 +88,7 @@ def build_map(
 
     vpn_on = _text(vpn.get("state")) in ("on", "partial")
     zapret_active = _bool(zapret.get("active"), False)
+    tgws_on = _bool(_dict(snapshot.get("tgwsproxy")).get("running"), False)
     tun_iface = _text(vpn.get("tun_iface")) or "omavpn0"
 
     nodes = [
@@ -192,4 +193,5 @@ def build_map(
         "paths": paths,
         "vpn_on": vpn_on,
         "zapret_active": zapret_active,
+        "tgws_on": tgws_on,
     }
