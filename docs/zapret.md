@@ -1,5 +1,15 @@
 # DPI-обход (zapret) и автотюн
 
+> **Целевая версия — zapret2.** Проект ориентируется на
+> [`bol-van/zapret2`](https://github.com/bol-van/zapret2) (ядро `nfqws2`) —
+> это развитие zapret1. Репозиторий `bol-van/zapret` (v72.x) фактически EOL:
+> начиная с v72.3 «дальше развивается только zapret2». Компонент обновлений
+> в omavpn (`updater.py`) тянет релизы `bol-van/zapret2` и выбирает архив под
+> Linux (generic `.tar.gz`, не `openwrt-embedded`, не `sha256sum.txt`).
+> Часть параметров ниже (`/opt/zapret/config`, `NFQWS_OPT`, `nfqws`) относится
+> к zapret1; у zapret2 бинарь — `nfqws2`, а конфиг/стратегии отличаются, поэтому
+> миграция рантайма ведётся отдельно (см. `docs/upgrade-plan.md`, §10.4).
+
 Как устроен обход блокировок Discord/YouTube без VPN и как подбирается рабочая
 стратегия под конкретную сеть.
 

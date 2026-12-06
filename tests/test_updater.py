@@ -81,3 +81,43 @@ def test_verify_failure_rolls_back(tmp_path):
     assert result["ok"] is False
     assert "zapret" in result["rolled_back"]
     assert seen.get("restore") is True
+
+
+def test_pick_asset_skips_sha_and_openwrt():
+    assets = [
+        {"name": "sha256sum.txt", "content_type": "text/plain",
+         "browser_download_url": "https://e/sha256sum.txt",
+         "digest": "sha256:aa"},
+        {"name": "zapret2-v1.0.8-openwrt-embedded.tar.gz",
+         "content_type": "application/gzip",
+         "browser_download_url": "https://e/openwrt.tar.gz"},
+        {"name": "zapret2-v1.0.8.tar.gz", "content_type": "application/gzip",
+         "browser_download_url": "https://e/zapret2.tar.gz",
+         "digest": "sha256:bb"},
+        {"name": "zapret2-v1.0.8.zip", "content_type": "application/zip",
+         "browser_download_url": "https://e/zapret2.zip"},
+    ]
+    url, digest = updater._pick_asset(assets)
+    assert url == "https://e/zapret2.tar.gz"
+    assert digest == "bb"
+
+
+def test_pick_asset_prefers_linux_build():
+    assets = [
+        {"name": "Xray-windows-64.zip", "content_type": "application/zip",
+         "browser_download_url": "https://e/win.zip"},
+        {"name": "Xray-linux-64.zip", "content_type": "application/zip",
+         "browser_download_url": "https://e/linux.zip"},
+        {"name": "Xray-macos-64.zip", "content_type": "application/zip",
+         "browser_download_url": "https://e/mac.zip"},
+    ]
+    url, _ = updater._pick_asset(assets)
+    assert url == "https://e/linux.zip"
+
+
+def test_pick_asset_ignores_non_archives_when_no_archive():
+    # если архивов нет — берём что-то с url, не падая
+    assets = [{"name": "readme.txt", "content_type": "text/plain",
+               "browser_download_url": "https://e/readme.txt"}]
+    url, _ = updater._pick_asset(assets)
+    assert url == "https://e/readme.txt"

@@ -14,6 +14,16 @@ JSON-RPC 2.0), единый `state.json` как источник правды, �
 (`dry_run`). Тесты — pytest, ~300. План и матрица паритета:
 `docs/upgrade-plan.md`. Контракт API: `docs/api.md`.
 
+### Changed
+- **zapret переведён на zapret2** (`bol-van/zapret2`, ядро `nfqws2`): компонент
+  обновлений больше не тянет EOL-ветку `bol-van/zapret` (v72.x). Выбор ассета
+  релиза теперь предпочитает архив под Linux (generic `.tar.gz`), пропускает
+  `sha256sum.txt` и `openwrt-embedded`. Миграция рантайма (`nfqws`→`nfqws2`,
+  конфиг/стратегии) — отдельная задача, см. `docs/upgrade-plan.md` §10.4.
+- **Граф сети:** профили — блоками внутри своей ветки; резерв путей по правилу
+  «лёгкий инструмент (DPI/tg-ws) → VPN → напрямую»; DPI отдельного фиолетового
+  цвета; превью-переключатели веток реально меняют состояние.
+
 ### Added
 - `lib/omavpn_core`: `paths/store/config/state/migrate` — база и миграция.
 - `events/jobs/api/supervisor/server`, `bin/omavpn-agent`, `bin/omavpnctl`,

@@ -57,8 +57,10 @@ __all__ = [
 ]
 
 #: Компоненты, которые виджет умеет проверять и ставить. Ключи — контракт API.
+#: zapret переведён на zapret2 (bol-van/zapret2, ядро nfqws2): zapret1 (v72.x)
+#: фактически EOL, «дальше развивается только zapret2» (см. релиз v72.3).
 COMPONENTS: dict[str, dict[str, str]] = {
-    "zapret": {"label": "Zapret", "repo": "bol-van/zapret"},
+    "zapret": {"label": "Zapret2", "repo": "bol-van/zapret2"},
     "tgws": {"label": "tg-ws-proxy", "repo": "Blazeeers/TgWsProxy"},
     "xray-core": {"label": "Xray-core", "repo": "XTLS/Xray-core"},
 }
@@ -257,24 +259,71 @@ def _release_info(repo: str, fetch: Callable[[str], Any]) -> dict[str, str]:
     tag = str(data.get("tag_name") or "").strip()
     if not tag:
         return {"tag": "", "url": "", "sha256": "", "error": "GitHub вернул пустой тег"}
-    url = ""
-    digest = ""
-    assets = data.get("assets")
-    if isinstance(assets, list):
-        for asset in assets:
-            if not isinstance(asset, dict):
-                continue
-            candidate = str(asset.get("browser_download_url") or "").strip()
-            if not candidate:
-                continue
-            if not url:
-                url = candidate
-            raw_digest = str(asset.get("digest") or "").strip().lower()
-            if raw_digest.startswith("sha256:"):
-                digest = raw_digest.split(":", 1)[1].strip()
-                url = candidate
-                break
+    url, digest = _pick_asset(data.get("assets"))
     return {"tag": tag, "url": url, "sha256": digest, "error": ""}
+
+
+#: Расширения/типы, которые считаем готовыми архивами для распаковки.
+_ARCHIVE_TYPES = {
+    "application/zip",
+    "application/gzip",
+    "application/x-gzip",
+    "application/x-compressed-tar",
+    "application/x-tar",
+}
+_ARCHIVE_EXT = (".zip", ".tar.gz", ".tgz", ".tar")
+
+
+def _asset_name(asset: dict) -> str:
+    return str(asset.get("name") or "").strip().lower()
+
+
+def _is_archive(asset: dict) -> bool:
+    content_type = str(asset.get("content_type") or "").strip().lower()
+    name = _asset_name(asset)
+    return content_type in _ARCHIVE_TYPES or name.endswith(_ARCHIVE_EXT)
+
+
+def _pick_asset(assets: Any) -> tuple[str, str]:
+    """Выбрать подходящий ассет релиза → ``(url, sha256)``.
+
+    Берём именно архив под нашу платформу, а не ``sha256sum.txt`` и не
+    сборки для других систем. Иначе установка падает на распаковке txt или
+    ставит бинарь чужой архитектуры. Логика устойчива к тому, что раньше
+    брался «первый ассет с digest».
+    """
+    if not isinstance(assets, list):
+        return "", ""
+    best: dict | None = None
+    best_score = -10**9
+    for asset in assets:
+        if not isinstance(asset, dict):
+            continue
+        if not str(asset.get("browser_download_url") or "").strip():
+            continue
+        name = _asset_name(asset)
+        score = 0
+        if _is_archive(asset):
+            score += 10
+        if "linux" in name:
+            score += 5
+        # Сборки под другие платформы и встраиваемые варианты — в самый низ.
+        if any(tag in name for tag in (
+            "openwrt", "embedded", "android", "macos", "darwin", "windows",
+            "freebsd", "openbsd", "bsd", "armv7", "mips", "mipsel",
+        )):
+            score -= 50
+        if score > best_score:
+            best_score = score
+            best = asset
+    if best is None:
+        return "", ""
+    url = str(best.get("browser_download_url") or "").strip()
+    digest = ""
+    raw_digest = str(best.get("digest") or "").strip().lower()
+    if raw_digest.startswith("sha256:"):
+        digest = raw_digest.split(":", 1)[1].strip()
+    return url, digest
 
 
 def check(
