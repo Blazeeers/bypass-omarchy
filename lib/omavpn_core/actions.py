@@ -243,20 +243,44 @@ def _audit_command(scripts: Any = None) -> list[str]:
     return [resolved["bypass_status"], "--route-audit"]
 
 
+def _cached_audit_command(scripts: Any = None) -> list[str]:
+    """Только чтение: агрегат ``--json`` отдаёт последний кэш аудита."""
+    resolved = status._resolve_scripts(scripts)
+    return [resolved["bypass_status"], "--json"]
+
+
 def route_audit(
     *,
     apply: bool = False,
     scripts: Any = None,
     timeout: float = AUDIT_TIMEOUT,
 ) -> dict[str, Any]:
-    """``route.audit``/``route.audit_apply``: ``bypass-status --route-audit``.
+    """``route.audit`` (план) / ``route.audit_apply`` (применение).
 
-    CLI-аудит по устройству и проверяет, и сразу применяет найденное (ставит
-    оверрайды пачкой и перезапускает VPN один раз) — отдельного «сухого»
-    режима у него нет. Поэтому ``apply=False`` возвращает полный отчёт, а
-    ``apply=True`` добавляет короткую сводку применённого; вид, будто аудит
-    ничего не менял, модуль не создаёт.
+    ``apply=False`` ничего не меняет: читает последний отчёт аудита из
+    агрегата ``bypass-status --json`` и возвращает его с пометкой ``cached``.
+    Мутирующий ``--route-audit`` (оверрайды пачкой + один ``omavpn restart``)
+    вызывается только при ``apply=True`` — у CLI нет сухого режима, поэтому
+    «проверить, ничего не трогая» иначе означало бы применить изменения.
     """
+    if not apply:
+        data, reason = _run_json(_cached_audit_command(scripts), timeout)
+        if data is None:
+            return _bad(reason)
+        cached = data.get("route_audit")
+        if not isinstance(cached, dict) or not cached:
+            return {
+                "ok": False,
+                "error": "нет сохранённого отчёта аудита — запустите route.audit_apply",
+                "cached": True,
+                "applied": False,
+            }
+        result = dict(cached)
+        result["ok"] = True          # чтение кэша удалось
+        result["cached"] = True
+        result["applied"] = False
+        return result
+
     data, reason = _run_json(_audit_command(scripts), timeout)
     if data is None:
         return _bad(reason)
@@ -265,14 +289,13 @@ def route_audit(
     result["ok"] = ok
     if why:
         result["error"] = why
-    if apply:
-        applied = [
-            item
-            for item in data.get("actions", [])
-            if isinstance(item, dict) and item.get("ok", True)
-        ]
-        result["applied"] = int(data.get("fixed", 0) or 0) or len(applied)
-        result["applied_actions"] = applied
+    applied = [
+        item
+        for item in data.get("actions", [])
+        if isinstance(item, dict) and item.get("ok", True)
+    ]
+    result["applied"] = int(data.get("fixed", 0) or 0) or len(applied)
+    result["applied_actions"] = applied
     return result
 
 

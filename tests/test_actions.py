@@ -154,30 +154,72 @@ def test_route_unset_builds_command(monkeypatch):
 
 
 def test_route_audit_command_and_apply_summary(monkeypatch):
-    payload = {
-        "ok": True,
+    cached = {
+        "checked": 1_800_000_000.0,
         "count": 7,
         "fixed": 2,
+        "verdict": "ok",
         "probes": [],
         "actions": [
             {"domain": "a.example", "from": "direct", "to": "proxy", "ok": True},
             {"domain": "b.example", "from": "proxy", "to": "direct", "ok": False},
         ],
     }
-    fake = FakeJson(payload)
-    monkeypatch.setattr(actions, "_run_json", fake)
+    read = FakeJson({"route_audit": cached})
+    monkeypatch.setattr(actions, "_run_json", read)
 
-    report = actions.route_audit()
+    report = actions.route_audit()          # apply=False — только кэш, без мутаций
     assert report["ok"] is True
-    assert report["fixed"] == 2
-    assert "applied" not in report
-    assert fake.calls == [
-        [str(Path(vpn.default_omavpn_path()).with_name("bypass-status")), "--route-audit"]
+    assert report["cached"] is True
+    assert report["applied"] is False
+    assert report["count"] == 7
+    assert read.calls == [
+        [str(Path(vpn.default_omavpn_path()).with_name("bypass-status")), "--json"]
     ]
+
+    payload = {"ok": True, "count": 7, "fixed": 2, "probes": [], "actions": cached["actions"]}
+    run = FakeJson(payload)
+    monkeypatch.setattr(actions, "_run_json", run)
 
     applied = actions.route_audit(apply=True)
     assert applied["applied"] == 2
     assert [item["domain"] for item in applied["applied_actions"]] == ["a.example"]
+    assert run.calls == [
+        [str(Path(vpn.default_omavpn_path()).with_name("bypass-status")), "--route-audit"]
+    ]
+
+
+def test_route_audit_without_apply_never_runs_mutating_cli(sandbox, monkeypatch):
+    target = paths.route_overrides_path(sandbox)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text('{"example.com": {"path": "proxy"}}', encoding="utf-8")
+    before = target.read_text(encoding="utf-8")
+
+    fake = FakeJson(
+        {"route_audit": {"count": 3, "fixed": 1, "probes": [], "actions": []}}
+    )
+    monkeypatch.setattr(actions, "_run_json", fake)
+
+    result = actions.route_audit(apply=False)
+
+    # Мутирующий аудит (оверрайды + restart) не вызывался вовсе.
+    assert fake.calls == [
+        [str(Path(vpn.default_omavpn_path()).with_name("bypass-status")), "--json"]
+    ]
+    assert all("--route-audit" not in call for call in fake.calls)
+    assert target.read_text(encoding="utf-8") == before
+    assert result["cached"] is True
+    assert result["applied"] is False
+
+
+def test_route_audit_without_cached_report_is_honest(sandbox, monkeypatch):
+    monkeypatch.setattr(actions, "_run_json", FakeJson({"route_audit": {}}))
+    result = actions.route_audit(apply=False)
+
+    assert result["ok"] is False
+    assert result["cached"] is True
+    assert result["applied"] is False
+    assert "route.audit_apply" in result["error"]
 
 
 def test_route_audit_broken_output_is_error_not_crash(monkeypatch):
