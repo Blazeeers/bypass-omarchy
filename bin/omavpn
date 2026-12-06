@@ -143,6 +143,24 @@ TELEGRAM_PROBE_TTL = 300.0     # сколько секунд доверять з
 # нельзя подключиться напрямую.
 TAILSCALE_CIDRS = ["100.64.0.0/10"]
 
+# Локальные сети не заводим в туннель вовсе. Правило `ip_is_private` в самом
+# sing-box уже отправляет такие соединения в direct, но оно работает только
+# для пакетов, которые УЖЕ попали в TUN: маршрут к 192.168.x.x всё равно
+# уходил в omavpn0. Из-за этого Steam Remote Play внутри квартиры не видел
+# второй компьютер, а ответы на локальные запросы шли через зарубежный сервер.
+# Эти же сети исключаем из маршрутов TUN — тогда локальный трафик идёт по
+# Wi-Fi напрямую, независимо от того, что решит sing-box.
+PRIVATE_CIDRS = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+                 "169.254.0.0/16"]
+
+# Процессы, которым прямой выход нужен всегда, независимо от direct_processes.txt.
+# Steam Remote Play: клиент соединяется с пиром по IP, а проверку «домашняя
+# сеть или нет» делает steamwebhelper. Через туннель Steam видит зарубежный
+# адрес и отвечает «трансляция вне дома сейчас невозможна». Две формы имени —
+# /proc/<pid>/comm обрезает имена до 15 символов.
+BUILTIN_DIRECT_PROCESSES = ["steam", "steamwebhelper",
+                            "streaming_clien", "streaming_client"]
+
 # Сервисы, которые НИКОГДА не туннелируем: им нужен российский IP, а через
 # зарубежный выход VPN они недоступны/режутся. Этот список применяется всегда,
 # поверх direct_domains.txt, и его не перетирает zapret-autotune.
@@ -264,6 +282,10 @@ DIRECT_DOMAINS_FILE = CONF / "direct_domains.txt"
 # что файл существовал, но генератор его не читал, и правки в нём ничего не
 # делали.
 DIRECT_CIDRS_FILE = CONF / "direct_cidrs.txt"
+# Процессы, которым нужен прямой выход (Steam Remote Play: клиент соединяется
+# с ПК по IP пира, а внешний адрес Steam проверяет через steamwebhelper —
+# через туннель Steam видит «чужой» IP и отказывается стримить «вне дома»).
+DIRECT_PROCESSES_FILE = CONF / "direct_processes.txt"
 # Ручные оверрайды маршрута домена:
 #   {"<домен>": {"path": "proxy"|"direct", "reason": "...", "ts": 1792645769}}
 # Ставятся командой `omavpn route set` (и автоматически — аудитом маршрутов).
@@ -2654,6 +2676,34 @@ def direct_cidrs() -> list:
     return result
 
 
+def direct_processes() -> list:
+    """Имена процессов из ~/.config/omavpn/direct_processes.txt — мимо туннеля.
+
+    Нужны там, где маршрут нельзя описать доменом или адресом: Steam Remote
+    Play соединяется с пиром по IP, а проверка «домашней сети» идёт от имени
+    steamwebhelper — если его трафик уходит в туннель, Steam видит зарубежный
+    адрес и отказывается стримить. Имя в /proc/<pid>/comm обрезается до 15
+    символов, поэтому обе формы допустимы: лишняя просто не совпадёт.
+
+    Встроенные имена (BUILTIN_DIRECT_PROCESSES) действуют всегда — Steam
+    Remote Play должен работать у всех из коробки, без правки файлов. Файл
+    остаётся для своих процессов, по одной строке.
+    """
+    result: list[str] = list(BUILTIN_DIRECT_PROCESSES)
+    try:
+        text = DIRECT_PROCESSES_FILE.read_text(encoding="utf-8")
+    except (FileNotFoundError, OSError):
+        return list(result)
+    for line in text.splitlines():
+        line = line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        for name in line.replace(",", " ").split():
+            if name and name not in result:
+                result.append(name)
+    return result
+
+
 def process_overrides() -> dict:
     """Оверрайды маршрута процессов из ~/.config/omavpn/process_overrides.json.
 
@@ -2979,7 +3029,7 @@ def build_singbox(profile_index: int, strict: bool, stack: str | None = None) ->
     # функция включена и файлы уже скачаны (иначе правила просто нет).
     rf_sets, rf_rules = refilter_rules()
     # Адреса серверов подписки и весь tailnet Tailscale не заводим в туннель.
-    exclude = [*ips, *TAILSCALE_CIDRS]
+    exclude = [*ips, *TAILSCALE_CIDRS, *PRIVATE_CIDRS]
     bypass = [{"ip_cidr": TAILSCALE_CIDRS, "outbound": "direct"}]
     if ips:
         bypass.append({"ip_cidr": ips, "outbound": "direct"})
@@ -3106,6 +3156,12 @@ def build_singbox(profile_index: int, strict: bool, stack: str | None = None) ->
                             + ([f"{bootstrap_ip}/32"] if bootstrap_ip else []),
                  "outbound": "direct"},
                 {"ip_is_private": True, "outbound": "direct"},
+                # Процессы из direct_processes.txt: Steam Remote Play должен
+                # видеть домашний внешний адрес и соединяться с пиром напрямую.
+                # Ставим до forced_rule, чтобы оверрайд домена не затянул
+                # служебные домены Steam обратно в туннель.
+                *([{"process_name": direct_processes(), "outbound": "direct"}]
+                  if direct_processes() else []),
                 # Адреса из direct_cidrs.txt: релеи Valve и прочее, что в
                 # туннеле не работает (UDP Remote Play). Стоит до Re:filter,
                 # чтобы список заблокированного не затянул их обратно.
