@@ -14,6 +14,8 @@ Item {
   property var snapshot: ({})
   // Демо: правдоподобные профили/серверы вместо запросов к агенту.
   property var vpnPreview: null
+  // Демо-режим: DiagnoseCard не зовёт fix_action у агента.
+  property bool preview: false
 
   // Наружу: странице пока нечем управлять, сигналы готовы для Ф2/Ф7.
   signal action(string id)
@@ -38,6 +40,10 @@ Item {
     ? root.snap.updates : ({})
   readonly property var iconState: (root.snap.icon && typeof root.snap.icon === "object")
     ? root.snap.icon : ({})
+  readonly property var diagnose: (root.snap.diagnose && typeof root.snap.diagnose === "object")
+    ? root.snap.diagnose : ({})
+  readonly property var diagnoseItems: (root.diagnose.items
+    && root.diagnose.items.length) ? root.diagnose.items : []
 
   readonly property string fontFamily: Style.font.family
   readonly property color fg: Commons.Color.foreground
@@ -84,6 +90,31 @@ Item {
         font.family: root.fontFamily
         font.pixelSize: Style.font.bodySmall
         wrapMode: Text.WordWrap
+      }
+    }
+
+    // --- Диагностика -----------------------------------------------------
+    // Сверху, потому что это единственное место, где сказано «что не так».
+    // Пока проблем нет — карточка не мозолит глаза (пустое состояние есть
+    // внутри DiagnoseCard, но на главной оно не нужно).
+    Card {
+      width: parent.width
+      visible: root.hasAgent && root.diagnoseItems.length > 0
+      title: "Диагностика"
+      icon: "⚑"
+      foreground: root.fg
+      accent: root.accent
+      urgent: root.urgent
+
+      DiagnoseCard {
+        width: parent.width
+        diagnose: root.diagnose
+        preview: root.preview
+        foreground: root.fg
+        accent: root.accent
+        warning: Commons.Color.warning
+        urgent: root.urgent
+        muted: Commons.Color.muted
       }
     }
 

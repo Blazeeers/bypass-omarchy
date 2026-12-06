@@ -17,3 +17,5 @@ ProfileCard 1.0 ProfileCard.qml
 SettingRow 1.0 SettingRow.qml
 Segmented 1.0 Segmented.qml
 Wizard 1.0 Wizard.qml
+DiagnoseCard 1.0 DiagnoseCard.qml
+ChecksEditor 1.0 ChecksEditor.qml
