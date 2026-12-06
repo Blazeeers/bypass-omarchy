@@ -221,3 +221,127 @@ def test_vpn_subscription_get_and_set_via_api(agent, monkeypatch):
     assert current["file"] and Path(current["file"]).read_text(encoding="utf-8") == (
         "https://sub.example.com/x\n"
     )
+
+
+# --- профили (Ф3): profile.* идут в profiles.py, subprocess подменён ------
+
+
+class _FakeRun:
+    """Подмена ``vpn.run_omavpn``: копит args, отдаёт очередь ответов."""
+
+    def __init__(self, *payloads: str | tuple[int, str, str]) -> None:
+        self.calls: list[list[str]] = []
+        self.payloads = list(payloads)
+
+    def __call__(self, args, timeout=vpn.DEFAULT_TIMEOUT, *, path=None):
+        self.calls.append([str(item) for item in args])
+        payload = self.payloads.pop(0) if self.payloads else '{"ok": true}'
+        if isinstance(payload, tuple):
+            return payload
+        return 0, payload, ""
+
+
+def test_profile_stubs_are_gone():
+    for method in ("profile.list", "profile.apply", "profile.create",
+                   "profile.update", "profile.delete", "profile.template"):
+        assert method not in STUB_METHODS, method
+
+
+def test_profile_template_and_create_via_api(agent):
+    all_templates = rpc(agent.socket_path, "profile.template")["result"]
+    assert all_templates["ok"] is True
+    assert len(all_templates["templates"]) == 10
+
+    single = rpc(agent.socket_path, "profile.template", {"id": "twitch"})["result"]
+    assert single["template"]["kind"] == "stream"
+    assert "twitch.tv" in single["template"]["domains"]
+
+    unknown = rpc(agent.socket_path, "profile.template", {"id": "нет-такого"})
+    assert unknown["error"]["code"] == -32602
+
+    created = rpc(
+        agent.socket_path, "profile.create", {"template": "twitch"}
+    )["result"]
+    assert created["ok"] is True
+    profile = created["profile"]
+    assert profile["id"] == "twitch"
+    assert profile["kind"] == "stream" and profile["path"] == "proxy"
+    assert profile["domains"] == single["template"]["domains"]
+    assert profile["enabled"] is False
+
+    listed = rpc(agent.socket_path, "profile.list")["result"]
+    assert [item["id"] for item in listed["profiles"]] == ["twitch"]
+
+
+def test_profile_apply_calls_route_set_without_restart(agent, monkeypatch):
+    created = rpc(agent.socket_path, "profile.create", {
+        "name": "Мой туннель", "kind": "stream", "path": "proxy",
+        "domains": ["twitch.tv", "ttvnw.net"],
+    })["result"]["profile"]
+    fake = _FakeRun(
+        json.dumps({"ok": True, "overrides": []}),
+        json.dumps({"ok": True}),
+        json.dumps({"ok": True}),
+        json.dumps({"ok": True, "overrides": [
+            {"domain": "twitch.tv", "path": "proxy", "reason": f"profile:{created['id']}"},
+            {"domain": "ttvnw.net", "path": "proxy", "reason": f"profile:{created['id']}"},
+        ]}),
+    )
+    monkeypatch.setattr(vpn, "run_omavpn", fake)
+
+    result = rpc(agent.socket_path, "profile.apply", {"id": created["id"]})["result"]
+
+    assert result["ok"] is True
+    assert result["applied"] == ["twitch.tv", "ttvnw.net"]
+    sets = [call for call in fake.calls if "set" in call]
+    assert len(sets) == 2
+    for call in sets:
+        assert "--no-restart" in call
+        assert call[call.index("--reason") + 1] == f"profile:{created['id']}"
+
+    active = rpc(agent.socket_path, "profile.active")["result"]
+    assert active["ok"] is True
+    assert [item["id"] for item in active["profiles"]] == [created["id"]]
+    assert active["orphans"] == []
+
+
+def test_profile_process_only_refused_via_api(agent, monkeypatch):
+    created = rpc(agent.socket_path, "profile.create", {"template": "cs2"})["result"]["profile"]
+    fake = _FakeRun()
+    monkeypatch.setattr(vpn, "run_omavpn", fake)
+
+    result = rpc(agent.socket_path, "profile.apply", {"id": created["id"]})["result"]
+
+    assert result["ok"] is False
+    assert result["error"] == "unsupported_process_rules"
+    assert fake.calls == []
+
+
+def test_profile_invalid_params_via_api(agent):
+    bad_domain = rpc(agent.socket_path, "profile.create", {
+        "name": "x", "kind": "game", "path": "proxy", "domains": ["https://x.com/a"],
+    })
+    assert bad_domain["error"]["code"] == -32602
+
+    no_id = rpc(agent.socket_path, "profile.apply", {})
+    assert no_id["error"]["code"] == -32602
+
+    missing = rpc(agent.socket_path, "profile.delete", {"id": "нет"})["result"]
+    assert missing["ok"] is False and missing["error"] == "not_found"
+
+
+def test_profile_update_and_delete_via_api(agent, monkeypatch):
+    created = rpc(agent.socket_path, "profile.create", {
+        "name": "Roblox", "kind": "game", "path": "proxy", "domains": ["roblox.com"],
+    })["result"]["profile"]
+
+    renamed = rpc(agent.socket_path, "profile.update",
+                  {"id": created["id"], "name": "Роблокс"})["result"]
+    assert renamed["ok"] is True and renamed["profile"]["name"] == "Роблокс"
+
+    fake = _FakeRun(json.dumps({"ok": True, "overrides": []}))
+    monkeypatch.setattr(vpn, "run_omavpn", fake)
+    deleted = rpc(agent.socket_path, "profile.delete", {"id": created["id"]})["result"]
+    assert deleted["ok"] is True and deleted["deleted"] is True
+    assert rpc(agent.socket_path, "profile.list")["result"]["profiles"] == []
+    assert fake.calls == [["--json", "route", "list"]]

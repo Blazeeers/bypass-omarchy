@@ -7,7 +7,9 @@
 Белый список методов (план 3.4). Ф2a закрывает группу ``vpn.*``: чтения
 (``profiles``/``nodes``/``subscription.get``) и действия через :mod:`vpn`
 идут в ``bin/omavpn`` отдельным процессом, ``best``/``probe`` — задачами
-:class:`~omavpn_core.jobs.JobManager`. Всё, что относится к Ф3+, пока
+:class:`~omavpn_core.jobs.JobManager`. Ф3 закрывает группу ``profile.*``
+через :mod:`profiles`: профиль — набор доменных маршрутов, применение идёт
+командами ``route set/unset --no-restart``. Всё, что относится к Ф4+, пока
 возвращает честную заглушку ``{"ok": false, "error": "not_implemented"}``:
 агент не должен делать вид, что умеет то, чего ещё нет.
 """
@@ -22,7 +24,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from . import config, paths, state, vpn
+from . import config, paths, profiles, state, vpn
 from .events import EventBus, state_event
 from .jobs import JobManager
 
@@ -74,13 +76,7 @@ STUB_METHODS = frozenset(
         "route.audit_apply",
         "youtube.via_vpn",
         "telegram.mode",
-        # профили (Ф3)
-        "profile.list",
-        "profile.apply",
-        "profile.create",
-        "profile.update",
-        "profile.delete",
-        "profile.template",
+        # профили (Ф3) реализованы в profiles.py и сюда не входят.
         # сценарии (Ф5)
         "preset.apply",
         "preset.state",
@@ -217,6 +213,84 @@ class Api:
             )
         raise RpcError(ERROR_CODES["method_not_found"], f"метод не найден: {method}")
 
+    # --- профили (Ф3) -----------------------------------------------------
+    def _profile_call(self, method: str, params: dict[str, Any]) -> Any:
+        """Методы группы ``profile.*``: настройки читаются/пишутся под ``root``.
+
+        Профили живут в ``settings.profiles[]``, поэтому каждый вызов берёт
+        свежие настройки, а :mod:`profiles` сам сохраняет изменения. Ошибки
+        валидации (домен, kind, path) — ``invalid_params``; отсутствие профиля
+        по id и сбой ``omavpn`` — обычный ``{"ok": false, ...}``.
+        """
+        settings = config.load_settings(self.root).data
+
+        def profile_id() -> str:
+            value = params.get("id", params.get("profile_id"))
+            if not isinstance(value, str) or not value.strip():
+                raise RpcError(ERROR_CODES["invalid_params"], "нужен строковый id профиля")
+            return value.strip()
+
+        try:
+            if method == "profile.list":
+                return {"ok": True, "profiles": profiles.list_profiles(settings)}
+            if method == "profile.template":
+                key = params.get("id", params.get("template"))
+                if key is None or key == "":
+                    return {"ok": True, "templates": profiles.templates()}
+                item = profiles.template(key)
+                if item is None:
+                    raise RpcError(
+                        ERROR_CODES["invalid_params"], f"неизвестный шаблон: {key!r}"
+                    )
+                return {"ok": True, "template": item}
+            if method == "profile.active":
+                return profiles.active(settings)
+            if method == "profile.create":
+                tpl = None
+                template_key = params.get("template")
+                if template_key:
+                    tpl = profiles.template(template_key)
+                    if tpl is None:
+                        raise RpcError(
+                            ERROR_CODES["invalid_params"],
+                            f"неизвестный шаблон: {template_key!r}",
+                        )
+                domains = params.get("domains")
+                if domains is None:
+                    domains = tpl["domains"] if tpl else []
+                process_only = params.get("process_only")
+                if process_only is None:
+                    process_only = bool(tpl["process_only"]) if tpl else False
+                return profiles.create(
+                    settings,
+                    params.get("name") or (tpl["name"] if tpl else ""),
+                    params.get("kind") or (tpl["kind"] if tpl else ""),
+                    params.get("path") or (tpl["path"] if tpl else ""),
+                    domains,
+                    process_only=bool(process_only),
+                    template_id=template_key,
+                    root=self.root,
+                )
+            if method == "profile.update":
+                return profiles.update(
+                    settings,
+                    profile_id(),
+                    name=params.get("name"),
+                    kind=params.get("kind"),
+                    path=params.get("path"),
+                    domains=params.get("domains"),
+                    root=self.root,
+                )
+            if method == "profile.delete":
+                return profiles.delete(settings, profile_id(), root=self.root)
+            if method == "profile.apply":
+                return profiles.apply(settings, profile_id(), root=self.root)
+            if method == "profile.remove":
+                return profiles.remove(settings, profile_id(), root=self.root)
+        except profiles.ProfileError as exc:
+            raise RpcError(ERROR_CODES["invalid_params"], str(exc)) from None
+        raise RpcError(ERROR_CODES["method_not_found"], f"метод не найден: {method}")
+
     # --- вызовы -----------------------------------------------------------
     def call(self, method: Any, params: Any = None) -> Any:
         """Выполнить метод. Ошибки — :class:`RpcError`."""
@@ -243,6 +317,8 @@ class Api:
             return {"ok": True, "cancel_requested": self.jobs.cancel(job_id)}
         if method.startswith("vpn."):
             return self._vpn_call(method, params)
+        if method.startswith("profile."):
+            return self._profile_call(method, params)
         if method in STUB_METHODS:
             return not_implemented()
         raise RpcError(ERROR_CODES["method_not_found"], f"метод не найден: {method}")
