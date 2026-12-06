@@ -141,7 +141,7 @@ def test_supervisor_clears_old_degraded_on_success(sandbox):
     assert state_mod.load_state()["degraded"] == []
 
 
-def test_tgws_proxy_is_working_when_telegram_goes_via_vpn(
+def test_tgws_proxy_is_unverified_when_telegram_goes_via_tun(
     status_script, sandbox, monkeypatch,
 ):
     monkeypatch.setattr(status_script, "HOME", str(sandbox))
@@ -155,9 +155,9 @@ def test_tgws_proxy_is_working_when_telegram_goes_via_vpn(
     monkeypatch.setattr(status_script, "tgws_reachable", lambda: {"reachable": False})
     monkeypatch.setattr(status_script, "_tgws_churn", lambda pids, log: {})
 
-    result = status_script.tgwsproxy_status()
-    assert result["working"] is True
-    assert "VPN" in result["reason"]
+    result = status_script.tgwsproxy_status(tun_running=True)
+    assert result["working"] is None
+    assert "не проверена" in result["reason"]
 
 
 def test_preferred_bin_uses_root_owned_copy(tmp_path, cli, monkeypatch):

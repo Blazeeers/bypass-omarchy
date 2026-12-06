@@ -799,7 +799,7 @@ def _telegram_path_setting() -> str:
     return "auto"
 
 
-def tgwsproxy_status() -> dict:
+def tgwsproxy_status(*, tun_running: bool = False) -> dict:
     pids = _tgws_pids()
     conf = os.path.join(HOME, ".config", "TgWsProxy", "config.json")
     port = 1443
@@ -817,22 +817,17 @@ def tgwsproxy_status() -> dict:
     listening = port_open(port)
     reach = tgws_reachable()
     reachable = reach.get("reachable")
-    # «Слушает» ≠ «работает»: если прямой канал до Telegram закрыт, мост
-    # бесполезен. Неизвестность (WAN не нашли) не красим по догадке.
+    # «Слушает» ≠ «работает»: отличаем прямую пробу от непроверенного пути.
     if not pids or not listening:
         working, reason = False, "мост не слушает"
+    elif tun_running and _telegram_path_setting() == "proxy":
+        # Настройка маршрута не подтверждает, что мост выходит через TUN.
+        # Прямой TCP-тест тоже ничего не говорит об этом пути.
+        working, reason = None, "работа моста через VPN не проверена"
     elif reachable is True:
         working, reason = True, "ok"
     elif reachable is False:
-        # Прямой канал закрыт, но если Telegram принудительно переведён в VPN,
-        # мост работает через туннель. Иначе панель красила tg-ws красным,
-        # хотя процесс и его трафик живы.
-        if _telegram_path_setting() == "proxy":
-            working = True
-            reason = "работает через VPN (Telegram path=proxy)"
-        else:
-            working = False
-            reason = "Telegram недоступен напрямую (режет провайдер)"
+        working, reason = False, "Telegram недоступен напрямую (режет провайдер)"
     else:
         working, reason = None, "неизвестно: физический WAN не найден"
     return {
@@ -1313,11 +1308,11 @@ def health_items(app: str, cli: str) -> tuple[list, dict]:
     # Telegram у пользователя идёт через локальный tg-ws-мост (если он поднят):
     # тогда недоступность api.telegram.org через выход VPN ничего не значит и
     # не должна красить health/FSM. Статус моста нужен раньше пробы.
-    tg = tgwsproxy_status()
-    tgws_on = bool(tg.get("listening"))
-    tgws_working = tg.get("working")
     running = bool(v.get("running"))
     mode = str(v.get("mode") or "")
+    tg = tgwsproxy_status(tun_running=running and mode == "tun")
+    tgws_on = bool(tg.get("listening"))
+    tgws_working = tg.get("working")
     use_proxy = running and mode == "proxy"
     proxy = f"http://127.0.0.1:{_proxy_port(app)}" if use_proxy else ""
     if tgws_on:
@@ -1329,12 +1324,11 @@ def health_items(app: str, cli: str) -> tuple[list, dict]:
     data["telegram"] = {"code": tg_code, "proxy": bool(proxy), "mode": mode,
                         "tgws": tgws_on}
     via = " · через HTTP-прокси VPN" if use_proxy else (" · через туннель" if running else "")
-    if tgws_on and tgws_working is False:
-        # Мост слушает, но прямой канал до Telegram закрыт. health НЕ красим в
-        # bad: guard начал бы «лечить» неизлечимое (режет провайдер) — цикл
-        # рестартов. Проблему показывает граф (tgws_working) и подпись ниже.
-        tg_state = "ok"
-        tg_detail = "мост слушает, но " + str(tg.get("reason") or "Telegram недоступен")
+    if tgws_on and tgws_working is not True:
+        # Не подтверждаем работу по одному порту, но и не запускаем
+        # самовосстановление из-за непроверенного пути или блокировки WAN.
+        tg_state = "idle"
+        tg_detail = "мост слушает, но " + str(tg.get("reason") or "работа не подтверждена")
     elif tgws_on:
         tg_state = "ok"
         tg_detail = "работает через tg-ws (порт " + str(tg.get("port")) + ")"
@@ -1356,15 +1350,16 @@ def health_items(app: str, cli: str) -> tuple[list, dict]:
     churn = tg.get("churn") or {}
     detail = ("порт " + str(tg.get("port")) + " слушает") if tg.get("listening") \
         else "не слушает"
-    if tg.get("listening") and tgws_working is False:
-        detail += "; " + str(tg.get("reason") or "Telegram недоступен напрямую")
+    if tgws_on and tgws_working is not True:
+        detail += "; " + str(tg.get("reason") or "работа не подтверждена")
     # Деградацию (утечка сокетов, шторм ошибок) показываем в подписи, но
     # состояние строки не трогаем: Telegram через H2-fallback работает, и
     # «bad» заставил бы guard лечить то, что пользователю пока не мешает.
     if churn.get("verdict") == "degraded":
         detail += "; " + ", ".join(str(r) for r in (churn.get("reason") or []))
     items.append({"id": "tgwsproxy", "name": "tg-ws-proxy",
-                  "state": "bad" if not tg.get("listening") else "ok",
+                  "state": ("bad" if not tgws_on else
+                            "ok" if tgws_working is True else "idle"),
                   "detail": detail})
     return items, data
 
@@ -1490,7 +1485,8 @@ def run_health(heal_vpn: bool = True) -> dict:
         # tuning — штатный подбор стратегии: не warn и не повод лечить.
         verdict = "bad" if bad else ("warn" if warn else ("tuning" if tuning else "ok"))
         if verdict == "ok":
-            summary = "всё работает: " + ", ".join(i["name"] for i in items)
+            ok_names = [i["name"] for i in items if i["state"] == "ok"]
+            summary = "работает: " + ", ".join(ok_names) if ok_names else "нет подтверждённых проверок"
         elif verdict == "warn":
             summary = "работает, но есть замечания · " + ", ".join(warn)
             if vpn_idle:
@@ -3072,13 +3068,14 @@ def collect(check: bool) -> dict:
     vpn["selecting"] = bool(vpn.get("selecting")) or safe(
         "vpn_selecting", agent_vpn_selecting, False
     )
+    tun_running = bool(vpn.get("running")) and vpn.get("mode") == "tun"
     data = {
         "ok": True,
         "app": app,
         "cli": cli,
         "vpn": vpn,
         "zapret": safe("zapret", lambda: zapret_status(iface), {}),
-        "tgwsproxy": safe("tgwsproxy", tgwsproxy_status, {}),
+        "tgwsproxy": safe("tgwsproxy", lambda: tgwsproxy_status(tun_running=tun_running), {}),
         "direct": safe("direct", lambda: direct_status(app), {"file": "", "count": 0}),
         "updates": safe("updates", lambda: cached_updates(app), {}),
         "youtube": safe("youtube", lambda: cached_youtube(app), {}),
