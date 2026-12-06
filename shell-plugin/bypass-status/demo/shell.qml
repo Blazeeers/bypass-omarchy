@@ -26,6 +26,7 @@ ShellRoot {
   readonly property var tabs: [
     { id: "dashboard", label: "Главная" },
     { id: "profiles", label: "Профили" },
+    { id: "history", label: "История" },
     { id: "settings", label: "Настройки" }
   ]
   property int currentIndex: 0
@@ -86,7 +87,20 @@ ShellRoot {
     activity: [
       { ts: 1764999700, kind: "heal", text: "поднят tg-ws-proxy" },
       { ts: 1764999000, kind: "audit", text: "маршрут youtube.com → proxy" }
-    ]
+    ],
+    diagnose: {
+      level: "degraded",
+      items: [
+        { id: "health_down", severity: "error", title: "VPN не отвечает",
+          detail: "проверка Telegram упала дважды подряд",
+          fix_action: "vpn.restart", fix_label: "Перезапустить VPN",
+          facts: ["health=down", "uptime 4200 с"] },
+        { id: "zapret_inactive", severity: "warn", title: "Обход DPI выключен",
+          detail: "YouTube идёт через VPN, тратится трафик",
+          fix_action: "zapret.start", fix_label: "Поднять zapret",
+          facts: ["zapret.service=masked"] }
+      ]
+    }
   })
   readonly property bool agentLive: Backend.snapshot !== null && Backend.snapshot !== undefined
     && Number(Backend.snapshot.rev || 0) > 0
@@ -184,6 +198,12 @@ ShellRoot {
       youtube_via_vpn: true, discord_via: "zapret",
       routing_mode: "normal", blocked_list_enabled: false
     },
+    checks: [
+      { id: "cf", name: "Cloudflare", kind: "tcp", target: "1.1.1.1:443",
+        important: true, route: "auto", order: 1 },
+      { id: "gh", name: "GitHub", kind: "https", target: "https://api.github.com",
+        expect_status: 200, important: false, route: "proxy", order: 2 }
+    ],
     wizard: {
       ok: true, step: "strategy", index: 5, total: 8,
       steps: ["transfer", "components", "vpn", "telegram",
@@ -193,15 +213,36 @@ ShellRoot {
     }
   })
 
-  readonly property var pages: [root.dashboardPage, root.profilesPage, root.settingsPage]
+  // История (Ф6b): сводка и несколько переходов для графика и ленты.
+  readonly property var historyPreview: ({
+    summary: {
+      uptime: 92, failures: 2, switches: 1, heals: 1,
+      checks: 48, window: 24
+    },
+    rows: [
+      { at: 1764990000, level: "ok", verdict: "ok", vpn: "on", node: "proxy-11" },
+      { at: 1764991800, level: "ok", verdict: "ok", vpn: "on", node: "proxy-11" },
+      { at: 1764993600, level: "degraded", verdict: "degraded", vpn: "on", node: "proxy-11" },
+      { at: 1764994200, level: "ok", verdict: "ok", vpn: "on", node: "proxy-13" },
+      { at: 1764996000, level: "down", verdict: "down", vpn: "on", node: "proxy-13" },
+      { at: 1764996600, level: "ok", verdict: "ok", vpn: "on", node: "proxy-13" },
+      { at: 1764998400, level: "ok", verdict: "ok", vpn: "on", node: "proxy-13" }
+    ]
+  })
+
+  readonly property var pages: [root.dashboardPage, root.profilesPage, root.historyPage, root.settingsPage]
   readonly property Component dashboardPage: Component {
     DashboardPage {
       snapshot: root.shown
       vpnPreview: root.vpnPreviewModel
+      preview: !root.agentLive
     }
   }
   readonly property Component profilesPage: Component {
     ProfilesPage { previewModel: root.profilesPreview }
+  }
+  readonly property Component historyPage: Component {
+    HistoryPage { previewModel: root.historyPreview }
   }
   readonly property Component settingsPage: Component {
     SettingsPage { snapshot: root.shown; previewModel: root.settingsPreview }
