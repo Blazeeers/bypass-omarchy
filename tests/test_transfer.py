@@ -1,0 +1,195 @@
+"""Перенос настроек (Ф5): экспорт без секретов, импорт с отчётом и лимитами."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from omavpn_core import config, paths, transfer
+
+UUID = "123e4567-e89b-12d3-a456-426614174000"
+VLESS = f"vless://{UUID}@de.example.com:443?pbk=PUBKEY_abcdef#Сервер"
+
+
+def _saved(settings: dict | None = None) -> dict:
+    saved = config.save_settings(settings or {})
+    return config.load_settings().data
+
+
+def test_export_excludes_secrets_and_masks_links():
+    settings = _saved(
+        {
+            "mtu": 1400,
+            "subscription_url": "https://sub.example.com/personal-token",
+            "health_checks": [{"id": "site", "url": VLESS}],
+        }
+    )
+
+    payload = transfer.export(settings)
+
+    assert payload["version"] == 1
+    assert payload["app"] == "omavpn"
+    assert payload["secrets_included"] is False
+    assert "subscription_url" not in payload["settings"]
+    dumped = json.dumps(payload, ensure_ascii=False)
+    assert UUID not in dumped
+    assert "PUBKEY_abcdef" not in dumped
+    assert "personal-token" not in dumped
+    assert payload["settings"]["mtu"] == 1400
+
+
+def test_export_with_secrets_keeps_values():
+    settings = _saved(
+        {"subscription_url": "https://sub.example.com/token", "health_checks": [{"url": VLESS}]}
+    )
+    payload = transfer.export(settings, include_secrets=True)
+    assert payload["secrets_included"] is True
+    assert payload["settings"]["subscription_url"] == "https://sub.example.com/token"
+    assert payload["settings"]["health_checks"][0]["url"] == VLESS
+
+
+def test_import_applies_valid_keys_and_makes_backup(sandbox):
+    _saved({"mtu": 1400, "node_index": 2})
+    target = paths.settings_path()
+    before = target.read_bytes()
+
+    payload = {
+        "version": 1,
+        "app": "omavpn",
+        "settings": {"mtu": 1500, "youtube_via_vpn": False, "unknown": 1},
+    }
+    report = transfer.import_settings(config.load_settings().data, payload)
+
+    assert report["ok"] is True
+    assert set(report["applied"]) == {"mtu", "youtube_via_vpn"}
+    assert "unknown" in report["skipped"]
+    assert report["skipped_reasons"]["unknown"] == "неизвестный ключ"
+    backup = Path(report["backup"])
+    assert backup.exists() and backup.read_bytes() == before
+
+    after = config.load_settings().data
+    assert after["mtu"] == 1500
+    assert after["youtube_via_vpn"] is False
+    assert after["node_index"] == 2
+
+
+def test_import_empty_does_not_touch_settings(sandbox):
+    _saved({"mtu": 1400})
+    target = paths.settings_path()
+    before = target.read_bytes()
+
+    report = transfer.import_settings(
+        config.load_settings().data,
+        {"version": 1, "app": "omavpn", "settings": {}},
+    )
+
+    assert report["ok"] is True and report["applied"] == []
+    assert report["backup"] == "" and report["changed"] is False
+    assert target.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "это не JSON",
+        "[]",
+        {"version": 9, "settings": {"mtu": 1400}},
+        {"version": 1, "settings": []},
+        {"version": 1, "app": "чужое", "settings": {"mtu": 1400}},
+        {"version": 1},
+    ],
+)
+def test_import_broken_payload_keeps_settings(sandbox, payload):
+    _saved({"mtu": 1400})
+    target = paths.settings_path()
+    before = target.read_bytes()
+
+    report = transfer.import_settings(config.load_settings().data, payload)
+
+    assert report["ok"] is False and report["error"]
+    assert report["applied"] == []
+    assert target.read_bytes() == before
+
+
+def test_import_size_limit(sandbox):
+    _saved({"mtu": 1400})
+    target = paths.settings_path()
+    before = target.read_bytes()
+
+    huge = "a" * (transfer.MAX_BYTES + 1)
+    report = transfer.import_settings(
+        config.load_settings().data,
+        {"version": 1, "app": "omavpn", "settings": {"health_checks": [{"note": huge}]}},
+    )
+    assert report["ok"] is False and report["error"] == "payload_too_large"
+    assert target.read_bytes() == before
+
+    raw = transfer.import_settings(config.load_settings().data, "{" + huge)
+    assert raw["ok"] is False and raw["error"] == "payload_too_large"
+
+
+def test_import_link_limit(sandbox):
+    _saved({"mtu": 1400})
+    target = paths.settings_path()
+    before = target.read_bytes()
+
+    too_many = {
+        "version": 1,
+        "app": "omavpn",
+        "settings": {
+            "health_checks": [{"id": str(index), "url": VLESS} for index in range(501)]
+        },
+    }
+    report = transfer.import_settings(config.load_settings().data, too_many)
+    assert report["ok"] is False and report["error"] == "too_many_links"
+    assert report["links"] == 501
+    assert target.read_bytes() == before
+
+
+def test_import_drops_non_dict_items_in_lists(sandbox):
+    _saved({})
+    report = transfer.import_settings(
+        config.load_settings().data,
+        {
+            "version": 1,
+            "app": "omavpn",
+            "settings": {"profiles": [{"id": "ok"}, "мусор", 3]},
+        },
+    )
+    assert report["ok"] is True
+    assert report["dropped"] == ["profiles"]
+    assert [item["id"] for item in config.load_settings().data["profiles"]] == ["ok"]
+
+
+def test_import_skips_bad_type_without_writing(sandbox):
+    _saved({"mtu": 1400})
+    target = paths.settings_path()
+    before = target.read_bytes()
+
+    report = transfer.import_settings(
+        config.load_settings().data,
+        {"version": 1, "app": "omavpn", "settings": {"mtu": "abc"}},
+    )
+    assert report["ok"] is True and report["applied"] == []
+    assert "mtu" in report["skipped"]
+    assert target.read_bytes() == before
+
+
+def test_import_does_not_apply_unmarked_secrets(sandbox):
+    _saved({})
+    target = paths.settings_path()
+    before = target.read_bytes()
+
+    report = transfer.import_settings(
+        config.load_settings().data,
+        {
+            "version": 1,
+            "app": "omavpn",
+            "settings": {"subscription_url": "https://sub.example.com/token"},
+        },
+    )
+    assert report["applied"] == []
+    assert report["skipped_reasons"]["subscription_url"] == "секрет не включён в файл"
+    assert target.read_bytes() == before
