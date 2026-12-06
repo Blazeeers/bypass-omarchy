@@ -1,1 +1,7 @@
 singleton Backend 1.0 Backend.qml
+Card 1.0 Card.qml
+StatusIcon 1.0 StatusIcon.qml
+TabStrip 1.0 TabStrip.qml
+TabView 1.0 TabView.qml
+Header 1.0 Header.qml
+AppPanel 1.0 AppPanel.qml

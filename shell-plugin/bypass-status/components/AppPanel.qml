@@ -1,0 +1,127 @@
+pragma ComponentBehavior: Bound
+
+// Всплывающая панель v4: фиксированная шапка, вкладки и прокручиваемое тело.
+//
+// Наследует qs.Ui.KeyboardPanel — ту же базу, что рабочая Panel.qml: карточка
+// сама позиционируется у иконки бара, закрывается кликом вне и умеет
+// клавиатуру. Здесь только содержимое: Header + TabStrip + Flickable/TabView.
+//
+// Никаких таймеров лечения здесь нет: панель рисует переданный snapshot и
+// отдаёт наружу сигналы closed/settingsRequested.
+import QtQuick
+import QtQuick.Controls
+import qs.Commons
+import qs.Ui
+import "../pages"
+
+KeyboardPanel {
+  id: root
+
+  // Снимок состояния агента (Backend.snapshot); страницы читают его отсюда.
+  property var snapshot: ({})
+  property int currentIndex: 0
+
+  signal closed()
+  signal settingsRequested()
+
+  readonly property int settingsIndex: 1
+  readonly property var tabs: [
+    { id: "dashboard", label: "Главная" },
+    { id: "settings", label: "Настройки" }
+  ]
+  readonly property var pages: [root.dashboardPage, root.settingsPage]
+  readonly property Component dashboardPage: Component {
+    DashboardPage { snapshot: root.snapshot }
+  }
+  readonly property Component settingsPage: Component {
+    SettingsPage { snapshot: root.snapshot }
+  }
+
+  // Ширина панели и высота от рабочей области: fittedContentHeight учитывает
+  // панель бара, отступы темы и предел экрана.
+  contentWidth: root.fittedContentWidth(Style.space(440))
+  contentHeight: root.fittedContentHeight(root.desiredHeight, Style.space(640))
+  readonly property real desiredHeight: header.implicitHeight + strip.implicitHeight
+    + view.implicitHeight + column.spacing * 2
+
+  function selectTab(index) {
+    if (index >= 0 && index < root.tabs.length) root.currentIndex = index
+  }
+
+  focusTarget: keyCatcher
+
+  PanelKeyCatcher {
+    id: keyCatcher
+    anchors.fill: parent
+    onCloseRequested: root.closed()
+    onTabRequested: function(direction) {
+      root.selectTab((root.currentIndex + direction + root.tabs.length) % root.tabs.length)
+    }
+    onTextKey: function(text) {
+      if (text === "1") root.selectTab(0)
+      else if (text === "2") root.selectTab(root.settingsIndex)
+    }
+  }
+
+  Item {
+    id: reveal
+    anchors.fill: parent
+    opacity: root.open ? 1 : 0
+    Behavior on opacity {
+      NumberAnimation { duration: Style.duration(140) }
+    }
+
+    Column {
+      id: column
+      width: parent.width
+      spacing: Style.space(10)
+
+      Header {
+        id: header
+        width: parent.width
+        snapshot: root.snapshot
+        foreground: Color.foreground
+        accent: Color.accent
+        urgent: Color.urgent
+        onSettingsRequested: {
+          root.selectTab(root.settingsIndex)
+          root.settingsRequested()
+        }
+      }
+
+      TabStrip {
+        id: strip
+        width: parent.width
+        model: root.tabs
+        currentIndex: root.currentIndex
+        foreground: Color.foreground
+        accent: Color.accent
+        onActivated: function(index) { root.selectTab(index) }
+      }
+
+      Flickable {
+        id: flick
+        width: parent.width
+        // Остаток карточки после шапки и вкладок; при переполнении — скролл.
+        height: Math.max(Style.space(60),
+                         root.contentHeight - root.verticalContentInset
+                         - header.implicitHeight - strip.implicitHeight
+                         - column.spacing * 2)
+        contentWidth: width
+        contentHeight: view.implicitHeight
+        boundsBehavior: Flickable.StopAtBounds
+        flickableDirection: Flickable.VerticalFlick
+        clip: true
+        interactive: contentHeight > height
+        ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+        TabView {
+          id: view
+          width: flick.width
+          model: root.pages
+          currentIndex: root.currentIndex
+        }
+      }
+    }
+  }
+}
