@@ -9,6 +9,7 @@ set -uo pipefail
 fail=0
 ok()  { printf '  ok    %s\n' "$*"; }
 bad() { printf '  FAIL  %s\n' "$*" >&2; fail=1; }
+info() { printf '  info  %s\n' "$*"; }
 need() { command -v "$1" >/dev/null 2>&1 || { bad "нет $1"; return 1; }; }
 
 for tool in jq curl getcap ip systemctl; do need "$tool" || true; done
@@ -76,19 +77,20 @@ else
 fi
 
 echo '== DPI/VPN split =='
-# is-enabled для masked возвращает 1, поэтому не пускаем его в pipefail-пайп.
+# Совместимость VPN и системного zapret зависит от настроек фильтра, поэтому
+# маскировка службы больше не требование: сообщаем состояние информационно.
 zapret_state="$(systemctl is-enabled zapret.service 2>/dev/null || true)"
-if [ "$zapret_state" = "masked" ]; then
-  ok "zapret.service masked (nfqws не ломает TLS в TUN)"
-else
-  bad "zapret.service не masked: ${zapret_state:-?}"
-fi
+info "zapret.service is-enabled = ${zapret_state:-?} (не критерий)"
 if [ -x "$CTL" ]; then
+  # zapret.start при поднятом TUN должен идти обычным путём: без отказа
+  # disabled_by_vpn и без служебных error-полей из-за самого TUN.
   out="$(timeout 20 "$CTL" action zapret.start 2>/dev/null || true)"
   if printf '%s' "$out" | jq -e '.error == "disabled_by_vpn"' >/dev/null 2>&1; then
-    ok "zapret.start при TUN отклонён (disabled_by_vpn)"
+    bad "zapret.start при TUN всё ещё отклоняется (disabled_by_vpn): $out"
+  elif printf '%s' "$out" | jq -e '.ok == true' >/dev/null 2>&1; then
+    ok "zapret.start при TUN прошёл (ok)"
   else
-    bad "zapret.start при TUN не отклонён: $out"
+    info "zapret.start при TUN: ${out:-нет ответа} (ожидаемо при needs_privileges)"
   fi
 fi
 

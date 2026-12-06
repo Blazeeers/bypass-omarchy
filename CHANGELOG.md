@@ -4,6 +4,22 @@
 Формат — [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 версии — [SemVer](https://semver.org/lang/ru/).
 
+## [4.0.1] — 2026-12-07
+
+Убраны блокировки между VPN и системным zapret: конфликт зависит от настроек
+фильтра, безусловный запрет мешал поднимать VPN. Теперь сервисы не влияют друг
+на друга.
+
+- **VPN больше не блокируется активным zapret.** `omavpn on` не проверяет
+  `zapret.service`/`zapret2.service`: конфликт nfqws с TUN зависит от
+  `MODE_FILTER`/`IFACE_WAN`, и на части конфигураций zapret2 с туннелем
+  работает. Раньше отказ мешал поднять VPN после падения.
+- **zapret снова можно запускать при поднятом TUN.** `zapret.start/restart`
+  не возвращает `disabled_by_vpn`; поведение обычное, отказ остаётся только
+  при нехватке прав (`needs_privileges`).
+- **Мёртвый код убран:** `system_zapret_active()` и проверки «TUN поднят»
+  в действии zapret удалены, тесты обновлены на регресс «zapret не влияет».
+
 ## [4.0.0] — 2026-12-07
 
 Версия, с которой плагином может управлять не только человек, но и ИИ-агент:
@@ -1652,6 +1668,7 @@ README переписан человеческим языком: что прои
   `docs/troubleshooting.md`; атрибуция сторонних проектов в `THIRD_PARTY.md`.
 - Манифест Omarchy Marketplace (`manifest.json` в корне) и лицензия MIT.
 
+[4.0.1]: https://github.com/Blazeeers/bypass-omarchy/compare/v4.0.0...v4.0.1
 [4.0.0]: https://github.com/Blazeeers/bypass-omarchy/compare/v4.0.0-rc.2...v4.0.0
 [4.0.0-rc.2]: https://github.com/Blazeeers/bypass-omarchy/compare/v4.0.0-rc.1...v4.0.0-rc.2
 [2.1.0]: https://github.com/Blazeeers/VPN-TGWSProxy-Zapret-orchestrate/compare/v2.0.0...v2.1.0

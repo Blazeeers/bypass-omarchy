@@ -708,7 +708,6 @@ def test_session_write_failure_after_start_keeps_vpn(sandbox):
     mod.node_outbounds = lambda profile: [{"tag": "proxy"}]
     mod.nodes = lambda profile: [{"tag": "proxy"}]
     mod.build_xray = lambda profile, node: {"outbounds": []}
-    mod.system_zapret_active = lambda: False
     mod.server_endpoints = lambda profile: ([], [])
     mod.build_singbox = lambda profile, strict, stack=None, *, endpoints: {
         "inbounds": [{}], "outbounds": [],

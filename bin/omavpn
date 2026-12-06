@@ -3649,14 +3649,6 @@ def route_via_tun(address: str, iface: str = TUN_IFACE) -> bool:
     )
 
 
-def system_zapret_active() -> bool:
-    """Активен ли системный nfqws/zapret. С TUN они конфликтуют."""
-    for unit in ("zapret.service", "zapret2.service"):
-        if _run_out(["systemctl", "is-active", unit], 5) == "active":
-            return True
-    return False
-
-
 def log_grew(path: Path, offset: int, needle: str) -> bool:
     """Появилась ли строка `needle` в логе после позиции `offset`."""
     try:
@@ -3855,11 +3847,6 @@ def _cmd_on(profile_index: int | None, node_index: int | None, mode: str | None,
         raise RuntimeError("Xray не установлен — запустите install.sh")
     if mode == "tun" and not SB_BIN.exists():
         raise RuntimeError("sing-box не установлен — запустите install.sh")
-    if mode == "tun" and system_zapret_active():
-        raise RuntimeError(
-            "системный zapret активен — его nfqws/nft правила ломают TLS внутри "
-            "TUN. Остановите zapret.service (или замаскируйте его) и повторите.")
-
     configs = get_configs()
 
     if profile_index is None and expect_profile is not None:
@@ -3923,7 +3910,7 @@ def _cmd_on(profile_index: int | None, node_index: int | None, mode: str | None,
              "поднимаю туннель как есть")
 
     # Явный restart закрывает старую сессию как off+on, но только после
-    # предзапусковых проверок: отказ (например, активный zapret) не гасит VPN.
+    # предзапусковых проверок: отказ (например, отклонённый конфиг) не гасит VPN.
     _cmd_off(quiet=True, preserve_session=not restart)
 
     last_error = ""

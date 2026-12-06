@@ -366,22 +366,14 @@ def tgws(op: str) -> dict[str, Any]:
 
 
 def zapret(op: str) -> dict[str, Any]:
-    """``zapret.start|stop|restart``: системная служба; без прав — отказ."""
+    """``zapret.start|stop|restart``: системная служба; без прав — отказ.
+
+    VPN и системный zapret друг друга не блокируют: конфликт зависит от настроек
+    фильтра (MODE_FILTER/IFACE_WAN), и на части конфигураций zapret2 с TUN
+    работает. Поэтому проверок «TUN поднят» здесь нет (4.0.1).
+    """
     if op not in ("start", "stop", "restart"):
         return _bad("zapret: допустимо start, stop или restart")
-    # Системный nfqws видит внутренний TLS TUN и рвёт YouTube/Discord
-    # (проверено на rc.2: YouTube 000 при активном zapret.service, 200 после
-    # маскировки). Пока TUN поднят, запускать его нельзя; сначала VPN off.
-    if (op in ("start", "restart") and not paths._is_sandbox(None)
-            and os.path.exists("/sys/class/net/omavpn0")):
-        return {
-            "ok": False,
-            "error": "disabled_by_vpn",
-            "reason": "TUN omavpn0 активен: системный zapret ломает TLS внутри "
-                      "туннеля. Сначала выключите VPN (omavpn off).",
-            "action": op,
-            "unit": _zapret_unit(),
-        }
     unit = _zapret_unit()
     result = _systemctl(["systemctl", op, unit])
     result["action"] = op

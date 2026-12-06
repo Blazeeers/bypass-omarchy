@@ -6,8 +6,8 @@
 - `cap_net_admin` только на root-owned `sing-box`, не на пользовательском;
 - агент отвечает, VPN `on`, health `ok`;
 - IP серверов из `route_exclude_address` не уходят в `omavpn0`;
-- `zapret.service` замаскирован, `zapret.start` при TUN возвращает
-  `disabled_by_vpn`;
+- `zapret.start` при поднятом TUN не отклоняется (состояние `zapret.service`
+  печатается информационно, маскировка не требуется);
 - root-хук только запускает user-юнит `omavpn-net-rebuild`, polkit-правило на месте;
 - YouTube/Discord/Google отдают 2xx.
 

@@ -88,25 +88,82 @@ def test_route_via_tun_detects_tun_and_physical(cli, monkeypatch):
     assert cli.route_via_tun("203.0.113.7") is False
 
 
-def test_system_zapret_active(cli, monkeypatch):
-    monkeypatch.setattr(
-        cli, "_run_out",
-        lambda cmd, timeout: "active" if cmd[-1] == "zapret.service" else "inactive",
-    )
-    assert cli.system_zapret_active() is True
-
-
-def test_zapret_start_refused_while_tun_is_up(monkeypatch):
-    # _is_sandbox(None) в тестах True из-за OMAVPN_ROOT; снимаем это для гейта.
+def test_zapret_start_ignores_active_tun(monkeypatch):
+    # VPN и системный zapret больше не блокируют друг друга (4.0.1): проверки
+    # «omavpn0 поднят» в действии нет, запуск идёт обычным путём.
     monkeypatch.setattr(actions.paths, "_is_sandbox", lambda root: False)
-    monkeypatch.setattr(actions.os.path, "exists", lambda path: path == "/sys/class/net/omavpn0")
-    called = []
-    monkeypatch.setattr(actions, "_run_command", lambda *a, **k: called.append(a))
+    monkeypatch.setattr(
+        actions.os.path, "exists", lambda path: path == "/sys/class/net/omavpn0")
+    calls = []
+
+    class _Done:
+        returncode = 0
+        stdout = ""
+        stderr = ""
+
+    def fake_run(command, timeout=0):
+        calls.append(list(command))
+        return _Done()
+
+    monkeypatch.setattr(actions, "_run_command", fake_run)
 
     result = actions.zapret("start")
-    assert result["ok"] is False
-    assert result["error"] == "disabled_by_vpn"
-    assert called == []
+    assert result["ok"] is True
+    assert "note" not in result and "error" not in result
+    assert calls and calls[0][0] == "systemctl"
+
+
+def test_on_ignores_active_zapret(cli, monkeypatch, tmp_path):
+    """Активный zapret не мешает `on`: ни отказа, ни предупреждения."""
+    (tmp_path / "xray").write_text("")
+    (tmp_path / "sing-box").write_text("")
+    monkeypatch.setattr(cli, "ensure_dirs", lambda: None)
+    monkeypatch.setattr(cli, "settings", lambda: {
+        "mode": "tun", "profile_index": 0, "node_index": -1,
+        "stack": "gvisor", "strict_route": False,
+    })
+    monkeypatch.setattr(cli, "XRAY_BIN", tmp_path / "xray")
+    monkeypatch.setattr(cli, "SB_BIN", tmp_path / "sing-box")
+    monkeypatch.setattr(cli, "RUNTIME", tmp_path / "state.json")
+    monkeypatch.setattr(cli, "XRAY_CFG", tmp_path / "xray.json")
+    monkeypatch.setattr(cli, "SB_CFG", tmp_path / "singbox.json")
+    monkeypatch.setattr(cli, "XRAY_PID", tmp_path / "xray.pid")
+    monkeypatch.setattr(cli, "SB_PID", tmp_path / "singbox.pid")
+    monkeypatch.setattr(cli, "XRAY_LOG", tmp_path / "xray.log")
+    monkeypatch.setattr(cli, "SB_LOG", tmp_path / "singbox.log")
+    # systemctl is-active отвечал бы active: ядро не должно это спрашивать.
+    monkeypatch.setattr(cli, "_run_out", lambda cmd, timeout: "active")
+    warned = []
+    monkeypatch.setattr(cli, "warn", warned.append)
+    monkeypatch.setattr(cli, "get_configs", lambda: [{"outbounds": [{"tag": "proxy"}]}])
+    monkeypatch.setattr(cli, "check_profile", lambda index: 0)
+    monkeypatch.setattr(cli, "check_node", lambda profile, node: -1)
+    monkeypatch.setattr(cli, "node_outbounds", lambda profile: [{"tag": "proxy"}])
+    monkeypatch.setattr(cli, "nodes", lambda profile: [{"tag": "proxy"}])
+    monkeypatch.setattr(cli, "build_xray", lambda profile, node: {"outbounds": []})
+    monkeypatch.setattr(cli, "validate", lambda *a, **k: "")
+    monkeypatch.setattr(cli, "server_endpoints", lambda profile: ([], []))
+    monkeypatch.setattr(cli, "build_singbox", lambda *a, **k: {
+        "inbounds": [{"stack": "gvisor"}], "outbounds": [],
+    })
+    monkeypatch.setattr(cli, "save_singbox_config", lambda cfg: "")
+    monkeypatch.setattr(cli, "set_settings", lambda **k: None)
+    monkeypatch.setattr(cli, "wait_default_route", lambda: True)
+    monkeypatch.setattr(cli, "_cmd_off", lambda *a, **k: {"ok": True})
+    monkeypatch.setattr(cli, "spawn", lambda *a, **k: object())
+    monkeypatch.setattr(cli, "wait_port", lambda *a, **k: True)
+    monkeypatch.setattr(cli, "wait_iface", lambda *a, **k: True)
+    monkeypatch.setattr(cli, "_listen_inodes", lambda port: set())
+    monkeypatch.setattr(cli, "log_tail", lambda *a, **k: "")
+    monkeypatch.setattr(cli, "_proxy_ok", lambda *a, **k: True)
+    monkeypatch.setattr(cli, "_tun_ok", lambda *a, **k: True)
+    monkeypatch.setattr(cli, "stop_proc", lambda *a, **k: None)
+    monkeypatch.setattr(cli, "profiles", lambda: [{"name": "p0"}])
+    monkeypatch.setattr(cli, "_session_on", lambda *a, **k: None)
+
+    result = cli._cmd_on(0, -1, "tun")
+    assert result["ok"] is True and result["running"] is True
+    assert not any("zapret" in text for text in warned)
 
 
 def test_supervisor_clears_old_degraded_on_success(sandbox):

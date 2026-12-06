@@ -51,20 +51,14 @@ def vpn(sandbox, monkeypatch):
     return mod
 
 
-def test_restart_zapret_conflict_leaves_running_vpn_untouched(vpn, monkeypatch, capsys):
-    stopped = []
-    session = vpn.SESSION.read_bytes()
-    runtime = vpn.RUNTIME.read_bytes()
+def test_restart_proceeds_with_active_zapret(vpn, monkeypatch, capsys):
+    """4.0.1: активный zapret — не повод отказывать в restart/on."""
     monkeypatch.setattr(vpn, "_run_out", lambda *a: "active")
-    monkeypatch.setattr(vpn, "stop_proc", lambda *a: stopped.append(a))
 
-    with pytest.raises(SystemExit) as exc:
-        vpn.main(["--json", "restart"])
-    assert exc.value.code == 1
-    assert "zapret" in json.loads(capsys.readouterr().out)["error"]
-    assert not stopped, "предзапусковой отказ не должен останавливать процессы"
-    assert vpn.SESSION.read_bytes() == session
-    assert vpn.RUNTIME.read_bytes() == runtime
+    vpn.main(["--json", "restart"])
+    out = json.loads(capsys.readouterr().out)
+    assert out["ok"] is True and out["running"] is True
+    assert "zapret" not in json.dumps(out).lower()
 
 
 @pytest.mark.parametrize("command, fails, state_at_spawn", [
