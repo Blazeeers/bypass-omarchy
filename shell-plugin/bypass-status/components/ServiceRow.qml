@@ -23,7 +23,7 @@ Item {
 
   readonly property string fontFamily: Style.font.family
   readonly property color dim: Qt.darker(root.foreground, 1.55)
-  readonly property string state: String(root.item.state || "unknown")
+  readonly property string itemState: String(root.item.state || "unknown")
   readonly property string name: {
     var value = String(root.item.name || root.item.id || "")
     return value !== "" ? value : "сервис"
@@ -33,9 +33,9 @@ Item {
   readonly property bool showAction: root.actionLabel !== ""
 
   readonly property color stateColor: {
-    if (root.state === "ok") return root.accent
-    if (root.state === "warn" || root.state === "warning") return root.warning
-    if (root.state === "down" || root.state === "error" || root.state === "fail") return root.urgent
+    if (root.itemState === "ok") return root.accent
+    if (root.itemState === "warn" || root.itemState === "warning") return root.warning
+    if (root.itemState === "down" || root.itemState === "error" || root.itemState === "fail") return root.urgent
     return root.muted
   }
 
@@ -47,7 +47,7 @@ Item {
     width: Style.space(7)
     height: width
     radius: width / 2
-    color: root.stateColor
+    color: root.itemStateColor
     anchors.verticalCenter: parent.verticalCenter
   }
 
