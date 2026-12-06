@@ -25,6 +25,7 @@ ShellRoot {
 
   readonly property var tabs: [
     { id: "dashboard", label: "Главная" },
+    { id: "profiles", label: "Профили" },
     { id: "settings", label: "Настройки" }
   ]
   property int currentIndex: 0
@@ -108,12 +109,57 @@ ShellRoot {
     best: { profile_index: 0, node_index: 2, name: "proxy-11", delay: 92 }
   })
 
-  readonly property var pages: [root.dashboardPage, root.settingsPage]
+  // Профили (Ф3b): демо-набор из шаблонов profiles.py — 4 профиля, один из
+  // них process_only (OBS), чтобы страница показала пометку «недоступно».
+  readonly property var profilesPreview: ({
+    templates: [
+      { id: "cs2", name: "CS2", kind: "game", path: "direct", domains: [], process_only: true },
+      { id: "dota2", name: "Dota 2", kind: "game", path: "direct",
+        domains: ["dota2.com", "valvesoftware.com"], process_only: false },
+      { id: "roblox", name: "Roblox", kind: "game", path: "proxy",
+        domains: ["roblox.com", "rbxcdn.com", "robloxlabs.com"], process_only: false },
+      { id: "twitch", name: "Twitch-стрим", kind: "stream", path: "proxy",
+        domains: ["twitch.tv", "ttvnw.net", "jtvnw.net", "twitchcdn.net", "ext-twitch.tv"],
+        process_only: false },
+      { id: "steam-downloads", name: "Steam-загрузки", kind: "launcher", path: "direct",
+        domains: ["steamcontent.com", "steampowered.com", "steamstatic.com",
+                  "steamcdn-a.akamaihd.net"], process_only: false },
+      { id: "obs", name: "OBS", kind: "video", path: "direct", domains: [], process_only: true },
+      { id: "discord-voice", name: "Голос Discord", kind: "voice", path: "direct",
+        domains: [], process_only: true }
+    ],
+    profiles: [
+      { id: "twitch", name: "Twitch-стрим", kind: "stream", path: "proxy",
+        domains: ["twitch.tv", "ttvnw.net", "jtvnw.net", "twitchcdn.net", "ext-twitch.tv"],
+        process_only: false, builtin: true, enabled: true },
+      { id: "steam-downloads", name: "Steam-загрузки", kind: "launcher", path: "direct",
+        domains: ["steamcontent.com", "steampowered.com", "steamstatic.com",
+                  "steamcdn-a.akamaihd.net"],
+        process_only: false, builtin: true, enabled: false },
+      { id: "roblox", name: "Roblox", kind: "game", path: "proxy",
+        domains: ["roblox.com", "rbxcdn.com", "robloxlabs.com"],
+        process_only: false, builtin: true, enabled: false },
+      { id: "obs", name: "OBS", kind: "video", path: "direct", domains: [],
+        process_only: true, builtin: true, enabled: false }
+    ]
+  })
+
+  readonly property int previewProcessOnly: {
+    var count = 0
+    var list = root.profilesPreview.profiles
+    for (var i = 0; i < list.length; i++) if (list[i].process_only === true) count += 1
+    return count
+  }
+
+  readonly property var pages: [root.dashboardPage, root.profilesPage, root.settingsPage]
   readonly property Component dashboardPage: Component {
     DashboardPage {
       snapshot: root.shown
       vpnPreview: root.vpnPreviewModel
     }
+  }
+  readonly property Component profilesPage: Component {
+    ProfilesPage { previewModel: root.profilesPreview }
   }
   readonly property Component settingsPage: Component {
     SettingsPage { snapshot: root.shown }
@@ -157,7 +203,7 @@ ShellRoot {
           foreground: Commons.Color.foreground
           accent: Commons.Color.accent
           urgent: Commons.Color.urgent
-          onSettingsRequested: root.currentIndex = 1
+          onSettingsRequested: root.currentIndex = 2
         }
 
         TabStrip {
@@ -228,6 +274,9 @@ ShellRoot {
           tabs: strip.model.length,
           profiles: root.vpnPreviewModel.profiles.length,
           servers: root.vpnPreviewModel.nodes.length,
+          profileCards: root.profilesPreview.profiles.length,
+          processOnly: root.previewProcessOnly,
+          templates: root.profilesPreview.templates.length,
           connected: Backend.connected
         }))
       }
