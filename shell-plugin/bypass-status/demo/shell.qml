@@ -87,14 +87,14 @@ ShellRoot {
           count: 0, domains: [] },
         { id: "blocked", label: "Заблокированные", path: "vpn", reason: "Re:filter", count: 1284,
           domains: [] },
-        { id: "yandex", label: "Яндекс", path: "direct", reason: "российский сервис",
+        { id: "svc:yandex", label: "Яндекс", path: "direct", reason: "российский сервис",
           count: 7, domains: ["webdav.yandex.ru", "ya.ru", "yandex-team.ru", "yandex.com",
             "yandex.net", "yandex.ru", "yastatic.net"] },
-        { id: "deepseek", label: "DeepSeek", path: "direct", reason: "российский сервис",
+        { id: "svc:deepseek", label: "DeepSeek", path: "direct", reason: "российский сервис",
           count: 2, domains: ["deepseek.ai", "deepseek.com"] },
-        { id: "tailscale", label: "Tailscale", path: "direct", reason: "свой меш",
+        { id: "svc:tailscale", label: "Tailscale", path: "direct", reason: "свой меш",
           count: 3, domains: ["tailscale.com", "tailscale.io", "ts.net"] },
-        { id: "max", label: "MAX", path: "direct", reason: "российский сервис",
+        { id: "svc:max", label: "MAX", path: "direct", reason: "российский сервис",
           count: 1, domains: ["max.ru"] }
       ],
       paths: {}

@@ -16,8 +16,8 @@
 // Раскладка: слева источник, справа столбец веток; высота ветки — по числу
 // адресатов/профилей. Активные ветки цветные, неактивные — серые; вдоль
 // активных дорожек бегут точки. Клик по тумблеру включает/выключает ветку,
-// клик по категории (▸) раскрывает её домены, по одиночному сайту листает
-// путь, по профилю — показывает его домены.
+// клик по сервису (▸) раскрывает его домены, по одиночному сайту листает
+// путь, по профилю — показывает его сервисы/домены.
 import QtQuick
 import Quickshell
 import qs.Commons
@@ -323,9 +323,10 @@ Item {
                      root.lanePad * 2 + destItems.length * root.itemH
                      + Math.max(0, destItems.length - 1) * root.itemGap) * root.s
 
-    // адресаты ветки: категории/листы по её пути + активные профили.
-    // Категория несёт список domains; раскрытая добавляет строки доменов
-    // прямо в destItems — высота ветки считается по его длине.
+    // адресаты ветки: сервисы/листы по её пути + активные профили.
+    // Сервис несёт список domains; раскрытый добавляет строки доменов прямо
+    // в destItems — высота ветки считается по его длине. Профиль раскрывается
+    // в строки сервисов (Steam · 3), а если сервис в нём один — сразу в домены.
     readonly property var destItems: {
       var top = []
       for (var i = 0; i < root.targets.length; i++) {
@@ -336,7 +337,7 @@ Item {
         var doms = (t.domains && t.domains.length > 0) ? t.domains : []
         top.push({ label: String(t.label || t.id || ""), count: Number(t.count || 0),
                    path: p, domains: doms, id: String(t.id || ""),
-                   isProfile: false, targetRef: t })
+                   isProfile: false, services: [], targetRef: t })
       }
       for (var j = 0; j < root.profilesList.length; j++) {
         var pr = root.profilesList[j]
@@ -345,30 +346,68 @@ Item {
         if (pp !== lane.pathName) continue
         top.push({ label: String(pr.name || pr.id || ""), count: Number(pr.count || 0),
                    path: pp, domains: pr.domains || [], id: String(pr.id || ""),
-                   isProfile: true, targetRef: pr })
+                   isProfile: true, services: pr.services || [], targetRef: pr })
       }
       // Не раздуваем ветку: показываем первые MAXI, остальное — «+N ещё»
-      // (свёрнутые категории; раскрываются по клику).
+      // (свёрнутые сервисы; раскрываются по клику).
       var MAXI = 7
       var capped = top
       if (top.length > MAXI) {
         var hidden = top.length - (MAXI - 1)
         capped = top.slice(0, MAXI - 1)
         capped.push({ label: "+" + hidden + " ещё", count: 0, path: lane.pathName,
-                      domains: [], id: "", isProfile: false, summary: true, targetRef: null })
+                      domains: [], id: "", isProfile: false, services: [], summary: true,
+                      targetRef: null })
       }
-      // Раскрытые категории вставляют свои домены сразу под строкой.
+      // Раскрытая строка вставляет участников сразу под собой. Ключ раскрытия
+      // с префиксом типа: id сервиса и id профиля могут совпасть (twitch).
       var out = []
       for (var k = 0; k < capped.length; k++) {
         var it = capped[k]
-        it.expanded = !it.summary && it.isProfile !== true && it.domains.length > 0
-                      && root.isExpanded(lane.pathName, it.id)
+        var key = it.isProfile ? "prof:" + it.id : "cat:" + it.id
+        it.expandId = it.summary ? "" : key
+        it.expanded = !it.summary && it.domains.length > 0
+                      && root.isExpanded(lane.pathName, key)
         out.push(it)
         if (!it.expanded) continue
+        // Профиль из нескольких сервисов: строка на сервис, домены — по клику.
+        // Один сервис не оборачиваем: профиль и так одна строка.
+        if (it.isProfile && it.services.length > 1) {
+          for (var s = 0; s < it.services.length; s++) {
+            var sv = it.services[s]
+            var svDoms = sv.domains || []
+            // Одиночный домен сервиса — та же строка домена, без обёртки.
+            if (Number(sv.count || 0) <= 1) {
+              out.push({ label: String(svDoms[0] || sv.label || sv.id), count: 0,
+                         path: it.path, domains: [], id: it.id + ":svc:" + String(sv.id || ""),
+                         isProfile: false, summary: false, isDomainRow: true,
+                         level: 1, fromProfile: true, targetRef: null })
+              continue
+            }
+            var svKey = "svc:" + it.id + ":" + String(sv.id || "")
+            var svRow = { label: String(sv.label || sv.id || ""),
+                          count: Number(sv.count || 0), path: it.path,
+                          domains: svDoms, id: String(sv.id || ""),
+                          isProfile: false, summary: false, services: [],
+                          expandId: svKey, targetRef: null,
+                          expanded: root.isExpanded(lane.pathName, svKey) }
+            out.push(svRow)
+            if (!svRow.expanded) continue
+            for (var q = 0; q < svDoms.length; q++) {
+              out.push({ label: String(svDoms[q]), count: 0, path: it.path,
+                         domains: [], id: svKey + ":" + String(svDoms[q]),
+                         isProfile: false, summary: false, isDomainRow: true,
+                         level: 2, fromProfile: true, targetRef: null })
+            }
+          }
+          continue
+        }
         for (var d = 0; d < it.domains.length; d++) {
           out.push({ label: String(it.domains[d]), count: 0, path: it.path,
                      domains: [], id: it.id + ":" + String(it.domains[d]),
-                     isProfile: false, isDomainRow: true, targetRef: it.targetRef })
+                     isProfile: false, summary: false, isDomainRow: true, level: 1,
+                     fromProfile: it.isProfile === true,
+                     targetRef: it.isProfile === true ? null : it.targetRef })
         }
       }
       return out
@@ -505,12 +544,18 @@ Item {
           delegate: Item {
             id: destRow
             required property var modelData
-            readonly property bool isCategory: !modelData.summary && modelData.isProfile !== true
-                                                && modelData.domains !== undefined
-                                                && modelData.domains.length > 0
             readonly property bool isDomainRow: modelData.isDomainRow === true
+            // Раскрывается только строка с участниками: сервис, профиль.
+            readonly property bool canExpand: !isDomainRow
+                                              && String(modelData.expandId || "") !== ""
+                                              && modelData.domains !== undefined
+                                              && modelData.domains.length > 0
             readonly property bool hasBadge: !isDomainRow && Number(modelData.count || 0) > 0
-            readonly property real indent: isDomainRow ? 12 * root.s : 0
+            // Уровень вложенности: 0 — адресат, 1 — сервис/домен профиля,
+            // 2 — домен внутри сервиса профиля.
+            readonly property int level: modelData.level !== undefined ? Number(modelData.level)
+                                           : (isDomainRow ? 1 : 0)
+            readonly property real indent: level * 12 * root.s
             readonly property real dotW: (isDomainRow ? 6 : 7) * root.s
             // Слот под маркер: цветная точка пути или «▣» профиля.
             readonly property real glyphW: modelData.isProfile === true
@@ -531,7 +576,7 @@ Item {
                    anchors.verticalCenter: parent.verticalCenter
                    elide: Text.ElideRight }
             // Шеврон раскрытия — крайний справа.
-            Text { id: chevron; visible: destRow.isCategory
+            Text { id: chevron; visible: destRow.canExpand
                    text: modelData.expanded === true ? "▾" : "▸"
                    color: root.dim
                    font.family: root.fontFamily; font.pixelSize: root.fCaption
@@ -570,14 +615,19 @@ Item {
               anchors.fill: parent; cursorShape: Qt.PointingHandCursor
               onClicked: {
                 if (modelData.summary) return
-                if (modelData.isProfile)
-                  root.note = modelData.label + ": " + (modelData.domains || []).join(", ")
-                else if (isDomainRow)
-                  root.cycleDomainRow(modelData)
-                else if (isCategory)
-                  root.toggleExpanded(lane.pathName, modelData.id)
-                else if (modelData.targetRef)
-                  root.cycleTarget(modelData.targetRef)
+                if (destRow.isDomainRow) {
+                  // Домен внутри профиля задаётся профилем — здесь только подпись.
+                  if (modelData.fromProfile === true)
+                    root.note = modelData.label + " — домен профиля, меняется профилем"
+                  else
+                    root.cycleDomainRow(modelData)
+                  return
+                }
+                if (destRow.canExpand) {
+                  root.toggleExpanded(lane.pathName, modelData.expandId)
+                  return
+                }
+                if (modelData.targetRef) root.cycleTarget(modelData.targetRef)
               }
             }
           }

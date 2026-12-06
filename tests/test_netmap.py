@@ -109,8 +109,8 @@ def test_direct_domain_from_routes_stays_direct():
 
     assert result["paths"]["webdav.yandex.ru"]["path"] == "direct"
     # webdav.yandex.ru — категория «Яндекс» (домен в её списке, не отдельный target).
-    assert _target(result, "yandex")["path"] == "direct"
-    assert "webdav.yandex.ru" in _target(result, "yandex")["domains"]
+    assert _target(result, "svc:yandex")["path"] == "direct"
+    assert "webdav.yandex.ru" in _target(result, "svc:yandex")["domains"]
     assert result["paths"]["example.com"]["path"] == "vpn"
 
 
@@ -331,12 +331,12 @@ def test_yandex_domains_grouped_into_single_target():
     state = _state(routes=_routes(*[(d, "direct") for d in _YA_DOMAINS]))
     result = build_map(state, {"youtube_via_vpn": True})
 
-    ya = _target(result, "yandex")
+    ya = _target(result, "svc:yandex")
     assert ya["label"] == "Яндекс"
     assert ya["path"] == "direct"
     assert ya["count"] == len(_YA_DOMAINS)
     assert ya["domains"] == _YA_DOMAINS
-    assert [t["id"] for t in result["targets"]].count("yandex") == 1
+    assert [t["id"] for t in result["targets"]].count("svc:yandex") == 1
 
 
 def test_deepseek_tailscale_max_are_categories():
@@ -352,12 +352,12 @@ def test_deepseek_tailscale_max_are_categories():
     )
     result = build_map(state, {"youtube_via_vpn": True})
 
-    assert _target(result, "deepseek")["count"] == 2
-    assert _target(result, "deepseek")["label"] == "DeepSeek"
-    assert _target(result, "tailscale")["count"] == 3
-    assert _target(result, "tailscale")["label"] == "Tailscale"
-    assert _target(result, "max")["domains"] == ["max.ru"]
-    assert _target(result, "max")["label"] == "MAX"
+    assert _target(result, "svc:deepseek")["count"] == 2
+    assert _target(result, "svc:deepseek")["label"] == "DeepSeek"
+    assert _target(result, "svc:tailscale")["count"] == 3
+    assert _target(result, "svc:tailscale")["label"] == "Tailscale"
+    assert _target(result, "svc:max")["domains"] == ["max.ru"]
+    assert _target(result, "svc:max")["label"] == "MAX"
 
 
 def test_same_path_domains_share_one_category_target():
@@ -370,7 +370,7 @@ def test_same_path_domains_share_one_category_target():
     )
     result = build_map(state, {"youtube_via_vpn": True})
 
-    by_cat = [t for t in result["targets"] if t["id"] in ("yandex", "deepseek")]
+    by_cat = [t for t in result["targets"] if t["id"] in ("svc:yandex", "svc:deepseek")]
     assert len(by_cat) == 2
     assert result["paths"]["yandex.ru"]["path"] == "direct"
     assert result["paths"]["yandex.net"]["path"] == "direct"
@@ -386,7 +386,7 @@ def test_category_does_not_spread_across_paths():
     )
     result = build_map(state, {"youtube_via_vpn": True})
 
-    ya = [t for t in result["targets"] if t["id"] == "yandex"]
+    ya = [t for t in result["targets"] if t["id"] == "svc:yandex"]
     assert sorted(t["path"] for t in ya) == ["direct", "vpn"]
     for item in ya:
         assert item["count"] == len(item["domains"]) == 1
@@ -396,7 +396,7 @@ def test_unknown_domain_is_its_own_category():
     state = _state(routes=_routes(("example.com", "direct")))
     result = build_map(state, {"youtube_via_vpn": True})
 
-    item = _target(result, "example.com")
+    item = _target(result, "dom:example.com")
     assert item["label"] == "example.com"
     assert item["domains"] == ["example.com"]
     assert item["count"] == 1
@@ -405,12 +405,138 @@ def test_unknown_domain_is_its_own_category():
 def test_domain_classification_ignores_case():
     from omavpn_core.netmap import classify_domain
 
-    assert classify_domain("YOUTU.BE") == ("youtube", "YouTube")
-    assert classify_domain("WWW.Yandex.RU") == ("yandex", "Яндекс")
-    assert classify_domain("Chat.DeepSeek.com") == ("deepseek", "DeepSeek")
-    assert classify_domain("login.tailscale.com") == ("tailscale", "Tailscale")
-    assert classify_domain("max.ru") == ("max", "MAX")
-    assert classify_domain("vendor.example.org") == ("vendor.example.org", "vendor.example.org")
+    assert classify_domain("YOUTU.BE") == ("svc:youtube", "YouTube")
+    assert classify_domain("WWW.Yandex.RU") == ("svc:yandex", "Яндекс")
+    assert classify_domain("Chat.DeepSeek.com") == ("svc:deepseek", "DeepSeek")
+    assert classify_domain("login.tailscale.com") == ("svc:tailscale", "Tailscale")
+    assert classify_domain("max.ru") == ("svc:max", "MAX")
+    # Неизвестный домен группируется по eTLD+1, а не по полному имени.
+    assert classify_domain("vendor.example.org") == ("dom:example.org", "example.org")
+    assert classify_domain("API.SteamPowered.COM") == ("svc:steam", "Steam")
+    assert classify_domain("cdn.discordapp.com") == ("svc:discord", "Discord")
+
+
+def test_registrable_domain_etld_plus_one():
+    from omavpn_core.netmap import registrable_domain
+
+    assert registrable_domain("api.steampowered.com") == "steampowered.com"
+    assert registrable_domain("a.b.example.com") == "example.com"
+    assert registrable_domain("shop.example.co.uk") == "example.co.uk"
+    assert registrable_domain("example.com.") == "example.com"
+    assert registrable_domain("localhost") == "localhost"
+    # IP-адрес — не домен: не режем последние две метки.
+    assert registrable_domain("203.0.113.7") == "203.0.113.7"
+    assert registrable_domain("") == ""
+
+
+def test_steam_domains_are_one_service_row():
+    """Десяток доменов Steam — одна строка «Steam» со счётчиком."""
+    domains = [
+        "steampowered.com",
+        "api.steampowered.com",
+        "steamcommunity.com",
+        "steamstatic.com",
+        "steamusercontent.com",
+        "steamcdn-a.akamaihd.net",
+    ]
+    state = _state(routes=_routes(*[(d, "direct") for d in domains]))
+    result = build_map(state, {"youtube_via_vpn": True})
+
+    steam = [t for t in result["targets"] if t["id"] == "svc:steam"]
+    assert len(steam) == 1
+    assert steam[0]["label"] == "Steam"
+    assert steam[0]["path"] == "direct"
+    assert steam[0]["count"] == len(domains)
+    assert steam[0]["domains"] == domains
+
+
+def test_service_brands_from_profiles_grouped():
+    from omavpn_core.netmap import classify_domain
+
+    assert classify_domain("epicgames.dev") == ("svc:epic", "Epic Games")
+    assert classify_domain("fortnite.com") == ("svc:epic", "Epic Games")
+    assert classify_domain("origin.com") == ("svc:ea", "EA")
+    assert classify_domain("ubi.com") == ("svc:ubisoft", "Ubisoft")
+    assert classify_domain("battle.net") == ("svc:battlenet", "Battle.net")
+    assert classify_domain("leagueoflegends.com") == ("svc:riot", "Riot Games")
+    assert classify_domain("xboxlive.com") == ("svc:xbox", "Xbox")
+    assert classify_domain("jtvnw.net") == ("svc:twitch", "Twitch")
+
+
+def test_single_unknown_subdomain_keeps_full_label():
+    """Одиночный домен — та же строка, что и раньше, без обрезки до eTLD+1."""
+    state = _state(routes=_routes(("api.example.com", "direct")))
+    result = build_map(state, {"youtube_via_vpn": True})
+
+    item = _target(result, "dom:example.com")
+    assert item["label"] == "api.example.com"
+    assert item["domains"] == ["api.example.com"]
+    assert item["count"] == 1
+
+
+def test_subdomains_share_registrable_group_order_stable():
+    domains = ["b.example.com", "a.example.com", "cdn.example.com"]
+    state = _state(routes=_routes(*[(d, "direct") for d in domains]))
+    result = build_map(state, {"youtube_via_vpn": True})
+
+    item = _target(result, "dom:example.com")
+    assert item["label"] == "example.com"
+    assert item["domains"] == domains  # порядок первого появления
+    assert item["count"] == 3
+
+
+def test_profile_services_grouped_and_order_stable():
+    from omavpn_core.netmap import group_services
+
+    services = group_services(
+        [
+            "steampowered.com",
+            "twitch.tv",
+            "steamcommunity.com",
+            "api.example.com",
+            "example.com",
+            "ttvnw.net",
+        ]
+    )
+
+    assert [s["id"] for s in services] == ["svc:steam", "svc:twitch", "dom:example.com"]
+    assert [s["label"] for s in services] == ["Steam", "Twitch", "example.com"]
+    assert services[0]["domains"] == ["steampowered.com", "steamcommunity.com"]
+    assert services[2]["count"] == 2
+    # Повторный вызов на тех же данных даёт тот же порядок.
+    assert group_services(["steampowered.com", "twitch.tv"]) == [
+        {"id": "svc:steam", "label": "Steam", "count": 1, "domains": ["steampowered.com"]},
+        {"id": "svc:twitch", "label": "Twitch", "count": 1, "domains": ["twitch.tv"]},
+    ]
+
+
+def test_profile_services_attached_to_netmap_profiles():
+    state = _state()
+    state["routes"]["entries"] = [
+        {"domain": "steampowered.com", "path": "direct", "reason": "profile:steam-remoteplay"},
+        {"domain": "steamcommunity.com", "path": "direct", "reason": "profile:steam-remoteplay"},
+        {"domain": "steamusercontent.com", "path": "direct", "reason": "profile:steam-remoteplay"},
+    ]
+    settings = {
+        "youtube_via_vpn": False,
+        "profiles": [
+            {"id": "steam-remoteplay", "name": "Steam Remote Play", "kind": "stream",
+             "path": "direct", "enabled": True},
+        ],
+    }
+
+    result = build_map(state, settings)
+
+    profile = result["profiles"][0]
+    assert profile["count"] == 3
+    assert profile["services"] == [
+        {
+            "id": "svc:steam",
+            "label": "Steam",
+            "count": 3,
+            "domains": ["steampowered.com", "steamcommunity.com", "steamusercontent.com"],
+        }
+    ]
 
 
 def test_leaf_targets_have_empty_domains():
@@ -437,3 +563,172 @@ def test_no_duplicate_youtube_with_named_target():
     assert yt[0]["path"] == "vpn"
     assert yt[0]["count"] == 2
     assert yt[0]["domains"] == ["youtube.com", "youtu.be"]
+
+
+def test_normalize_host_strips_port_and_case():
+    from omavpn_core.netmap import normalize_host
+
+    assert normalize_host("  SteamPowered.COM:443  ") == "steampowered.com"
+    assert normalize_host("steampowered.com") == "steampowered.com"
+    assert normalize_host("203.0.113.7:8080") == "203.0.113.7"
+    assert normalize_host("[2001:db8::1]:8080") == "2001:db8::1"
+    assert normalize_host("[2001:db8::1]") == "2001:db8::1"
+    assert normalize_host("2001:db8::1") == "2001:db8::1"
+    assert normalize_host("example.com.") == "example.com"
+
+
+def test_normalize_host_discards_empty_and_broken():
+    from omavpn_core.netmap import normalize_host
+
+    for broken in ("", "   ", ".", "http://example.com", "host:abc", "host:", "[]",
+                   "[2001:db8::1]8080", "999.1.1.1", "a..example.com"):
+        assert normalize_host(broken) == "", broken
+
+
+def test_port_does_not_split_service_or_ip():
+    from omavpn_core.netmap import classify_domain, registrable_domain
+
+    # Порт не мешает узнать сервис Steam и не режет IP по точкам.
+    assert classify_domain("steampowered.com:443") == ("svc:steam", "Steam")
+    assert classify_domain("203.0.113.7:8080") == ("dom:203.0.113.7", "203.0.113.7")
+    assert registrable_domain("203.0.113.7:8080") == "203.0.113.7"
+    assert registrable_domain("[2001:db8::1]:8080") == "2001:db8::1"
+
+
+def test_route_with_port_joins_steam_group():
+    state = _state(routes=_routes(
+        ("steampowered.com:443", "direct"),
+        ("SteamCommunity.COM:443", "direct"),
+    ))
+    result = build_map(state, {"youtube_via_vpn": True})
+
+    steam = _target(result, "svc:steam")
+    assert steam["count"] == 2
+    # Показываем исходное имя, дедуп — по нормализованному ключу.
+    assert steam["domains"] == ["steampowered.com", "SteamCommunity.COM"]
+    # Порт не теряется в ключах paths.
+    assert result["paths"]["steampowered.com:443"]["path"] == "direct"
+    assert result["paths"]["steamcommunity.com:443"]["path"] == "direct"
+
+
+def test_dedup_is_case_insensitive_and_port_insensitive():
+    state = _state(routes=_routes(
+        ("Example.com", "direct"),
+        ("example.COM", "direct"),
+        ("example.com:443", "direct"),
+    ))
+    result = build_map(state, {"youtube_via_vpn": True})
+
+    item = _target(result, "dom:example.com")
+    # Три записи схлопнулись в один домен; в показе — имя первого входа.
+    assert item["domains"] == ["Example.com"]
+    assert item["count"] == 1
+    assert [t["id"] for t in result["targets"]].count("dom:example.com") == 1
+    # Разные порты не склеиваются в paths, беспортовый — отдельный ключ.
+    assert set(result["paths"]) == {"example.com", "example.com:443"}
+
+
+def test_profile_dedup_case_and_port():
+    state = _state()
+    state["routes"]["entries"] = [
+        {"domain": "SteamPowered.com:443", "path": "direct", "reason": "profile:steam-remoteplay"},
+        {"domain": "steampowered.com", "path": "direct", "reason": "profile:steam-remoteplay"},
+        {"domain": "SteamCommunity.COM", "path": "direct", "reason": "profile:steam-remoteplay"},
+    ]
+    settings = {
+        "youtube_via_vpn": False,
+        "profiles": [
+            {"id": "steam-remoteplay", "name": "Steam Remote Play", "kind": "stream",
+             "path": "direct", "enabled": True},
+        ],
+    }
+
+    result = build_map(state, settings)
+
+    profile = result["profiles"][0]
+    assert profile["domains"] == ["SteamPowered.com", "SteamCommunity.COM"]
+    assert profile["count"] == 2
+    assert profile["services"][0]["id"] == "svc:steam"
+    assert profile["services"][0]["count"] == 2
+
+
+def test_service_and_domain_id_spaces_are_separate():
+    from omavpn_core.netmap import classify_domain
+
+    # Домен с именем «steam» — не сервис Steam: разные пространства id.
+    assert classify_domain("steam") == ("dom:steam", "steam")
+    assert classify_domain("steampowered.com") == ("svc:steam", "Steam")
+
+    state = _state(routes=_routes(("steam", "direct"), ("steampowered.com", "direct")))
+    result = build_map(state, {"youtube_via_vpn": True})
+
+    ids = [t["id"] for t in result["targets"]]
+    assert "dom:steam" in ids and "svc:steam" in ids
+    assert _target(result, "dom:steam")["label"] == "steam"
+    assert _target(result, "dom:steam")["count"] == 1
+    assert _target(result, "svc:steam")["count"] == 1
+
+
+def test_ipv6_route_is_not_cut_and_stays_alone():
+    state = _state(routes=_routes(("[2001:db8::1]:8443", "direct")))
+    result = build_map(state, {"youtube_via_vpn": True})
+
+    # id IPv6 — в скобках: читаемый ключ раскрытия, без «dom:::».
+    item = _target(result, "dom:[2001:db8::1]")
+    assert item["label"] == "[2001:db8::1]"
+    assert item["domains"] == ["[2001:db8::1]"]
+    assert result["paths"]["[2001:db8::1]:8443"]["path"] == "direct"
+
+
+def test_idn_domain_is_kept_and_displayed_as_entered():
+    from omavpn_core.netmap import classify_domain, normalize_host
+
+    # Классификация — по нижнему регистру, без выброса кириллицы.
+    assert normalize_host("Пример.РФ") == "пример.рф"
+    assert classify_domain("Пример.РФ") == ("dom:пример.рф", "пример.рф")
+
+    state = _state(routes=_routes(("Пример.РФ", "direct")))
+    result = build_map(state, {"youtube_via_vpn": True})
+
+    item = _target(result, "dom:пример.рф")
+    assert item["label"] == "Пример.РФ"
+    assert item["domains"] == ["Пример.РФ"]
+    assert item["count"] == 1
+    assert result["paths"]["пример.рф"]["path"] == "direct"
+
+
+def test_idn_in_profile_services_keeps_display_name():
+    from omavpn_core.netmap import group_services
+
+    services = group_services(["Пример.РФ", "пример.рф", "api.Пример.РФ"])
+    assert len(services) == 1
+    assert services[0]["id"] == "dom:пример.рф"
+    assert services[0]["domains"] == ["Пример.РФ", "api.Пример.РФ"]
+
+
+def test_ipv6_loopback_id_is_readable():
+    from omavpn_core.netmap import classify_domain
+
+    assert classify_domain("::1") == ("dom:[::1]", "::1")
+    assert classify_domain("[::1]:8080") == ("dom:[::1]", "::1")
+
+
+def test_ports_stay_separate_in_paths():
+    state = _state(routes=_routes(
+        ("example.com:443", "direct"),
+        ("example.com:8080", "proxy"),
+        ("example.com", "proxy"),
+        ("[2001:db8::1]:8443", "direct"),
+    ))
+    result = build_map(state, {"youtube_via_vpn": True})
+
+    assert set(result["paths"]) == {
+        "example.com:443",
+        "example.com:8080",
+        "example.com",
+        "[2001:db8::1]:8443",
+    }
+    assert result["paths"]["example.com:443"]["path"] == "direct"
+    assert result["paths"]["example.com:8080"]["path"] == "vpn"
+    # Один хост — одна строка группы, порты живут только в paths.
+    assert _target(result, "dom:example.com")["count"] == 1

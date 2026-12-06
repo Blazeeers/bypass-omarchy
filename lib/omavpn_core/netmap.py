@@ -16,9 +16,17 @@ Telegram, заблокированные, пользовательские ма�
 
 from __future__ import annotations
 
+import ipaddress
 from typing import Any, Mapping
 
-__all__ = ["build_map", "classify_domain", "entry_path"]
+__all__ = [
+    "build_map",
+    "classify_domain",
+    "entry_path",
+    "group_services",
+    "normalize_host",
+    "registrable_domain",
+]
 
 _PATHS = ("direct", "dpi", "vpn")
 #: В режиме «весь трафик через VPN» эти адресаты идут в туннель, если он поднят.
@@ -31,6 +39,104 @@ _CATEGORY_LABELS = {
     "tailscale": "Tailscale",
     "max": "MAX",
 }
+#: Классификатор отдаёт id в пространстве сервисов (``svc:<id>``), а неизвестные
+#: домены — в пространстве доменов (``dom:<eTLD+1>``): domain ``steam`` не должен
+#: склеиваться с сервисом Steam. У YouTube, Discord и Telegram в графе есть
+#: именованные адресаты с простыми id — домены этих сервисов дописываем им.
+_NAMED_TARGET_IDS = {
+    "svc:youtube": "youtube",
+    "svc:discord": "discord",
+    "svc:telegram": "telegram",
+}
+
+#: Известные сервисы графа: доменный суффикс → ``(id, подпись)``.
+#: Таблица локальная (никакой сети и внешних списков): один сервис часто
+#: живёт на нескольких регистрируемых доменах — Steam на steampowered.com,
+#: steamcommunity.com, steamstatic.com и т.д. Расширяется одной строкой.
+#: Сортировка по длине суффикса — чтобы ``steamcdn-a.akamaihd.net`` проверялся
+#: раньше более общего правила.
+_SERVICE_TABLE: tuple[tuple[str, tuple[str, str]], ...] = tuple(
+    sorted(
+        (
+            # Steam: магазин, сообщество, CDN загрузок и Remote Play.
+            ("steampowered.com", ("steam", "Steam")),
+            ("steamcommunity.com", ("steam", "Steam")),
+            ("steamstatic.com", ("steam", "Steam")),
+            ("steamcontent.com", ("steam", "Steam")),
+            ("steamusercontent.com", ("steam", "Steam")),
+            ("steamcdn-a.akamaihd.net", ("steam", "Steam")),
+            ("steamserver.net", ("steam", "Steam")),
+            # Discord: клиент, голос и CDN.
+            ("discord.com", ("discord", "Discord")),
+            ("discord.gg", ("discord", "Discord")),
+            ("discordapp.com", ("discord", "Discord")),
+            ("discordapp.net", ("discord", "Discord")),
+            ("discord.media", ("discord", "Discord")),
+            ("discordcdn.com", ("discord", "Discord")),
+            # Telegram: сайт, короткие ссылки, клиент.
+            ("telegram.org", ("telegram", "Telegram")),
+            ("telegram.me", ("telegram", "Telegram")),
+            ("tdesktop.com", ("telegram", "Telegram")),
+            ("t.me", ("telegram", "Telegram")),
+            # Игры и лаунчеры из предустановленных профилей.
+            ("epicgames.com", ("epic", "Epic Games")),
+            ("epicgames.dev", ("epic", "Epic Games")),
+            ("fortnite.com", ("epic", "Epic Games")),
+            ("unrealengine.com", ("epic", "Epic Games")),
+            ("easyanticheat.net", ("epic", "Epic Games")),
+            ("ea.com", ("ea", "EA")),
+            ("origin.com", ("ea", "EA")),
+            ("ubisoft.com", ("ubisoft", "Ubisoft")),
+            ("ubi.com", ("ubisoft", "Ubisoft")),
+            ("ubisoftconnect.com", ("ubisoft", "Ubisoft")),
+            ("blizzard.com", ("battlenet", "Battle.net")),
+            ("battle.net", ("battlenet", "Battle.net")),
+            ("battlenet.com", ("battlenet", "Battle.net")),
+            ("riotgames.com", ("riot", "Riot Games")),
+            ("leagueoflegends.com", ("riot", "Riot Games")),
+            ("playvalorant.com", ("riot", "Riot Games")),
+            ("xbox.com", ("xbox", "Xbox")),
+            ("xboxlive.com", ("xbox", "Xbox")),
+            ("xboxservices.com", ("xbox", "Xbox")),
+            ("twitch.tv", ("twitch", "Twitch")),
+            ("ttvnw.net", ("twitch", "Twitch")),
+            ("jtvnw.net", ("twitch", "Twitch")),
+            ("twitchcdn.net", ("twitch", "Twitch")),
+            ("ext-twitch.tv", ("twitch", "Twitch")),
+            ("roblox.com", ("roblox", "Roblox")),
+            ("rbxcdn.com", ("roblox", "Roblox")),
+            ("robloxlabs.com", ("roblox", "Roblox")),
+            ("warthunder.com", ("warthunder", "War Thunder")),
+            ("gaijinent.com", ("warthunder", "War Thunder")),
+            ("warframe.com", ("warframe", "Warframe")),
+            ("digitalextremes.com", ("warframe", "Warframe")),
+            ("wfcdn.com", ("warframe", "Warframe")),
+            ("minecraft.net", ("minecraft", "Minecraft")),
+            ("mojang.com", ("minecraft", "Minecraft")),
+            ("minecraftservices.com", ("minecraft", "Minecraft")),
+            ("binance.com", ("binance", "Binance")),
+            ("binance.cloud", ("binance", "Binance")),
+            ("coinbase.com", ("coinbase", "Coinbase")),
+            ("coinbaseusercontent.com", ("coinbase", "Coinbase")),
+        ),
+        key=lambda item: len(item[0]),
+        reverse=True,
+    )
+)
+
+#: Двухуровневые публичные зоны, которые встречаются в маршрутах. Это не полный
+#: Public Suffix List (его тянуть незачем): только чтобы eTLD+1 не резался
+#: посередине зоны вроде ``co.uk``.
+_TWO_LEVEL_SUFFIXES = frozenset(
+    {
+        "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk",
+        "com.au", "net.au", "org.au", "co.nz",
+        "co.jp", "ne.jp", "or.jp",
+        "com.br", "com.mx", "com.ar", "com.tr", "com.cn", "com.tw", "com.hk",
+        "com.sg", "com.my", "co.kr", "co.in", "co.za", "co.il", "com.ua",
+        "com.pl", "com.es", "com.it", "co.id", "com.vn", "com.ph", "co.th",
+    }
+)
 
 
 def _dict(value: Any) -> dict:
@@ -45,6 +151,261 @@ def _text(value: Any) -> str:
     return "" if value is None else str(value)
 
 
+def _ip_text(text: str) -> str | None:
+    """Канонический вид IP-адреса или ``None``, если это не IP."""
+    try:
+        return str(ipaddress.ip_address(text))
+    except ValueError:
+        return None
+
+
+def _valid_host(host: str) -> bool:
+    """Домен без мусора: метки из букв/цифр/дефиса/подчёркивания.
+
+    Буквы — любые: IDN на кириллице и других письменностях не выбрасываем.
+    Регистр к этому моменту уже снят.
+    """
+    if len(host) > 253:
+        return False
+    labels = host.split(".")
+    if any(not label for label in labels):
+        return False
+    # Четыре числовых метки — заявка на IPv4; невалидный адрес не считаем доменом.
+    if len(labels) == 4 and all(label.isdigit() for label in labels):
+        return False
+    return all(
+        len(label) <= 63
+        and any(ch.isalnum() for ch in label)
+        and all(ch.isalnum() or ch in "-_" for ch in label)
+        for label in labels
+    )
+
+
+def _parse_address(value: Any) -> tuple[str, str] | None:
+    """Разобрать вход на ``(host, port)``; ``None`` — пустое или битое.
+
+    ``host`` — как ввели (trim, без порта, регистр сохранён), у IPv6 — со
+    скобками: так ``_display_host`` вернёт исходное имя, а не punycode.
+    Порт отделяем у ``host:port``, ``IPv4:port`` и ``[IPv6]:port``.
+    """
+    text = _text(value).strip()
+    if not text:
+        return None
+    if text.startswith("["):
+        close = text.find("]")
+        if close < 0:
+            return None
+        rest = text[close + 1:]
+        if rest and (not rest.startswith(":") or not rest[1:].isdigit()):
+            return None
+        return text[: close + 1], (rest[1:] if rest else "")
+    if text.count(":") == 1:
+        host, _, port = text.partition(":")
+        if not port.isdigit():
+            return None
+        return host, port
+    if text.count(":") > 1:
+        # Голый IPv6: порт без скобок не отделить, проверяем адрес целиком.
+        return text, ""
+    return text, ""
+
+
+def _normalize_key(host: str) -> str:
+    """Ключ адресата: нижний регистр, канонический IP, битое → ``""``."""
+    raw = host.strip()
+    if raw.startswith("["):
+        return _ip_text(raw[1:-1]) or ""
+    raw = raw.strip().strip(".")
+    if not raw:
+        return ""
+    ip = _ip_text(raw)
+    if ip is not None:
+        return ip
+    key = raw.lower()
+    if not _valid_host(key):
+        return ""
+    return key
+
+
+def _display_host(host: str, key: str) -> str:
+    """Имя для показа: исходный регистр/письменность, без порта."""
+    if not key:
+        return ""
+    if host.startswith("["):
+        return "[" + key + "]"
+    if _ip_text(key) is not None:
+        return key
+    return host.strip().strip(".")
+
+
+def _address(value: Any) -> tuple[str, str, str] | None:
+    """``(ключ, имя для показа, порт)`` или ``None`` для битого/пустого."""
+    parsed = _parse_address(value)
+    if parsed is None:
+        return None
+    host, port = parsed
+    key = _normalize_key(host)
+    if not key:
+        return None
+    return key, _display_host(host, key), port
+
+
+def _address_key(key: str, port: str = "") -> str:
+    """Ключ адресата для ``paths``: порт не теряем, IPv6 — в скобках."""
+    if not port:
+        return key
+    host = "[" + key + "]" if ":" in key else key
+    return host + ":" + port
+
+
+def _domain_id(base: str) -> str:
+    """id неизвестного домена; IPv6 — в скобках, чтобы не было ``dom:::1``."""
+    return "dom:[" + base + "]" if ":" in base else "dom:" + base
+
+
+def normalize_host(value: Any) -> str:
+    """Единая нормализация адресата: trim, lower, снять порт, отбросить битое.
+
+    ``SteamPowered.COM:443`` → ``steampowered.com``;
+    ``203.0.113.7:8080`` → ``203.0.113.7``;
+    ``[2001:db8::1]:8080`` → ``2001:db8::1``. IDN (``Пример.РФ`` →
+    ``пример.рф``) не выбрасываем — только нижний регистр. Порт отделяем у
+    ``host:port`` и ``[IPv6]:port``; голый IPv6 не трогаем. Пустое и битое
+    (``http://…``, ``host:abc``, ``999.1.1.1``) → ``""``: такие записи не рисуем.
+    """
+    address = _address(value)
+    return address[0] if address else ""
+
+
+def registrable_domain(domain: Any) -> str:
+    """Регистрируемый домен (eTLD+1) без внешнего PSL.
+
+    ``api.steampowered.com:443`` → ``steampowered.com``,
+    ``shop.example.co.uk`` → ``example.co.uk``. IP-адрес и односложное имя
+    возвращаются как есть: у них нет регистрируемой части.
+    """
+    text = normalize_host(domain)
+    if not text:
+        return ""
+    if _ip_text(text) is not None:
+        return text
+    labels = text.split(".")
+    if len(labels) < 2:
+        return text
+    if len(labels) >= 3 and ".".join(labels[-2:]) in _TWO_LEVEL_SUFFIXES:
+        return ".".join(labels[-3:])
+    return ".".join(labels[-2:])
+
+
+def _known_service(text: str) -> tuple[str, str] | None:
+    """Известный сервис по доменному суффиксу (точка — граница метки)."""
+    for suffix, service in _SERVICE_TABLE:
+        if text == suffix or text.endswith("." + suffix):
+            return service
+    return None
+
+
+def _classify_service(domain: Any) -> tuple[str, str, bool]:
+    """``(id, подпись, известен ли сервис)``; третье поле — для подписи.
+
+    id всегда с префиксом пространства: ``svc:<сервис>`` для известных
+    сервисов, ``dom:<eTLD+1>`` для остальных. Иначе домен ``steam`` совпал бы
+    с id сервиса Steam и склеился с ним.
+    """
+    text = normalize_host(domain)
+    if not text:
+        return "", "", False
+    labels = text.split(".")
+    head = labels[0]
+    # YouTube: сам домен, короткие youtu/ytimg/ytstatic и видео-хосты googlevideo.
+    if head.startswith(("youtub", "youtu", "ytimg", "ytstatic")) or any(
+        part.startswith("googlevideo") for part in labels
+    ):
+        return "svc:youtube", _CATEGORY_LABELS["youtube"], True
+    if (
+        any(part.startswith(("yandex", "yastatic")) for part in labels)
+        or text == "ya.ru"
+        or text.endswith(".ya.ru")
+    ):
+        return "svc:yandex", _CATEGORY_LABELS["yandex"], True
+    if any(part.startswith("deepseek") for part in labels):
+        return "svc:deepseek", _CATEGORY_LABELS["deepseek"], True
+    if (
+        any(part.startswith("tailscale") for part in labels)
+        or text == "ts.net"
+        or text.endswith(".ts.net")
+    ):
+        return "svc:tailscale", _CATEGORY_LABELS["tailscale"], True
+    if text == "max.ru" or text.endswith(".max.ru"):
+        return "svc:max", _CATEGORY_LABELS["max"], True
+    known = _known_service(text)
+    if known is not None:
+        return "svc:" + known[0], known[1], True
+    # Неизвестный сервис группируем по eTLD+1: поддомены одного сайта — одна строка.
+    base = registrable_domain(text)
+    return _domain_id(base), base, False
+
+
+def _bare_service(category_id: str) -> str:
+    """Имя известного сервиса без префикса: ``svc:telegram`` → ``telegram``.
+
+    Префикс ``dom:`` не снимаем: домен ``telegram`` — не сервис Telegram.
+    """
+    prefix = "svc:"
+    return category_id[len(prefix):] if category_id.startswith(prefix) else category_id
+
+
+def classify_domain(domain: Any) -> tuple[str, str]:
+    """Категория домена: ``(category_id, category_label)``, регистр не важен.
+
+    Известный сервис → ``svc:<id>`` (в графе одна строка со счётчиком);
+    неизвестный домен → ``dom:<eTLD+1>`` (``api.example.com`` →
+    ``dom:example.com``), а одиночный такой домен показывается своим именем.
+    """
+    category_id, label, _known = _classify_service(domain)
+    return category_id, label
+
+
+def group_services(domains: Any) -> list[dict]:
+    """Домены профиля → сервисы в порядке первого появления.
+
+    Профиль в графе раскрывается по клику; его домены показываем строками
+    сервисов (``Steam · 3``), а не сплошным списком. Порядок стабилен: как в
+    профиле, без сортировки — иначе строки прыгали бы при каждом обновлении.
+    Одиночный неизвестный домен остаётся собой (без обёртки-сервиса).
+    Повторы (в т.ч. отличающиеся регистром или портом) схлопываются;
+    в ``domains`` показываем исходное имя (IDN не превращаем в punycode).
+    """
+    out: list[dict] = []
+    index: dict[str, dict] = {}
+    seen: set[str] = set()
+    for raw in domains or []:
+        address = _address(raw)
+        if address is None:
+            continue
+        key, display, _port = address
+        if key in seen:
+            continue
+        seen.add(key)
+        service_id, label, known = _classify_service(key)
+        item = index.get(service_id)
+        if item is None:
+            item = {
+                "id": service_id,
+                "label": label if known else display,
+                "count": 0,
+                "domains": [],
+            }
+            index[service_id] = item
+            out.append(item)
+        item["domains"].append(display)
+        item["count"] = len(item["domains"])
+        # У одиночного домена подпись — сам домен; появился второй — eTLD+1.
+        if not known and item["count"] > 1:
+            item["label"] = registrable_domain(key)
+    return out
+
+
 def entry_path(path: Any) -> str:
     """Нормализовать путь маршрута CLI в один из ``direct/dpi/vpn``."""
     text = _text(path).lower()
@@ -53,39 +414,6 @@ def entry_path(path: Any) -> str:
     if text in ("zapret", "dpi", "bypass"):
         return "dpi"
     return "direct"
-
-
-def classify_domain(domain: Any) -> tuple[str, str]:
-    """Категория домена: ``(category_id, category_label)``, регистр не важен.
-
-    Известный сервис → общая категория (в графе одна строка со счётчиком);
-    неизвестный домен → одиночная категория ``(domain, domain)``.
-    """
-    text = _text(domain).strip().lower()
-    labels = [part for part in text.split(".") if part]
-    head = labels[0] if labels else ""
-    # YouTube: сам домен, короткие youtu/ytimg/ytstatic и видео-хосты googlevideo.
-    if head.startswith(("youtub", "youtu", "ytimg", "ytstatic")) or any(
-        part.startswith("googlevideo") for part in labels
-    ):
-        return "youtube", _CATEGORY_LABELS["youtube"]
-    if (
-        any(part.startswith(("yandex", "yastatic")) for part in labels)
-        or text == "ya.ru"
-        or text.endswith(".ya.ru")
-    ):
-        return "yandex", _CATEGORY_LABELS["yandex"]
-    if any(part.startswith("deepseek") for part in labels):
-        return "deepseek", _CATEGORY_LABELS["deepseek"]
-    if (
-        any(part.startswith("tailscale") for part in labels)
-        or text == "ts.net"
-        or text.endswith(".ts.net")
-    ):
-        return "tailscale", _CATEGORY_LABELS["tailscale"]
-    if text == "max.ru" or text.endswith(".max.ru"):
-        return "max", _CATEGORY_LABELS["max"]
-    return text, text
 
 
 def _youtube_path(state: dict, settings: dict, zapret_active: bool) -> tuple[str, str]:
@@ -294,7 +622,8 @@ def build_map(
 
     # Активные профили (наборы доменных маршрутов) — отдельной строкой в графе.
     # Признак активности: правило с reason="profile:<id>" в маршрутах.
-    profile_domains: dict[str, list[str]] = {}
+    # pid → {ключ: имя для показа}; дедуп по ключу (регистр/порт), показ — как ввели.
+    profile_domains: dict[str, dict[str, str]] = {}
     for entry in list(routes.get("entries") or []) + list(routes.get("overrides") or []):
         if not isinstance(entry, dict):
             continue
@@ -302,9 +631,10 @@ def build_map(
         if not reason.startswith("profile:"):
             continue
         pid = reason[len("profile:"):]
-        dom = _text(entry.get("domain")).strip()
-        if pid and dom and dom not in profile_domains.setdefault(pid, []):
-            profile_domains[pid].append(dom)
+        address = _address(entry.get("domain"))
+        if pid and address is not None:
+            key, display, _port = address
+            profile_domains.setdefault(pid, {}).setdefault(key, display)
 
     profiles_out: list[dict] = []
     covered: set[str] = set()
@@ -314,12 +644,13 @@ def build_map(
         pid = _text(item.get("id"))
         if not pid or not _bool(item.get("enabled")):
             continue
-        doms = profile_domains.get(pid) or []
-        if not doms:
+        routes_for_pid = profile_domains.get(pid) or {}
+        if not routes_for_pid:
             continue
+        doms = list(routes_for_pid.values())
         intended = "vpn" if _text(item.get("path")).lower() == "proxy" else "direct"
         path = _effective(intended, f"profile:{pid}")
-        covered.update(doms)
+        covered.update(routes_for_pid)
         profiles_out.append(
             {
                 "id": pid,
@@ -329,35 +660,53 @@ def build_map(
                 "intended": intended,
                 "domains": doms,
                 "count": len(doms),
+                # Раскрытие профиля: строки сервисов, а не сплошной список
+                # доменов. Считается здесь, QML только рисует.
+                "services": group_services(doms),
             }
         )
 
     # Пользовательские маршруты и оверрайды: показываем фактический путь,
-    # но группируем домены в КАТЕГОРИИ — один target на (категория, путь),
-    # чтобы одна категория не расползалась по веткам разных путей.
+    # но группируем домены в СЕРВИСЫ — один target на (сервис, путь),
+    # чтобы сервис не расползался по веткам разных путей, а десяток его
+    # доменов не занимал десяток строк (Steam: steampowered.com, steamcommunity.com…).
     groups: dict[tuple[str, str], dict] = {}
     seen: set[str] = set()
+    # Домены внутри группы дедуплицируем по нормализованному ключу, а показываем
+    # исходное имя (регистр/IDN). id(item) — потому что target может быть
+    # именованным адресатом и жить дольше одного прохода.
+    group_domain_keys: dict[int, set[str]] = {}
+    # Сервисы, собранные по eTLD+1: одиночный домен подписываем им же, а не
+    # обрезанным доменом (``api.example.com`` остаётся собой, пока он один).
+    fallback_items: list[dict] = []
     for entry in list(routes.get("entries") or []) + list(routes.get("overrides") or []):
         if not isinstance(entry, dict):
             continue
-        domain = _text(entry.get("domain")).strip()
-        if not domain or domain in seen or domain in covered:
+        address = _address(entry.get("domain"))
+        if address is None:
             continue
-        seen.add(domain)
+        key, display, port = address
+        # Ключ paths — с портом: два разных порта одного хоста не склеиваются.
+        path_key = _address_key(key, port)
+        if path_key in seen or key in covered:
+            continue
+        seen.add(path_key)
         path = entry_path(entry.get("path"))
         reason = _text(entry.get("reason")) or f"маршрут {path}"
-        cat_id, cat_label = classify_domain(domain)
-        forced = routing_all and vpn_on and cat_id in _ALL_MODE_TARGETS
+        cat_id, cat_label, known = _classify_service(key)
+        service = _bare_service(cat_id)
+        forced = routing_all and vpn_on and service in _ALL_MODE_TARGETS
         intended = "vpn" if forced else (path if path in _PATHS else "direct")
-        actual = "vpn" if forced else _effective(intended, cat_id)
+        actual = "vpn" if forced else _effective(intended, service)
         cat_reason = f"{reason} (резерв: {actual})" if actual != intended else reason
-        paths[domain] = {"path": actual, "reason": cat_reason}
+        paths[path_key] = {"path": actual, "reason": cat_reason}
         item = groups.get((cat_id, actual))
         if item is None:
             # Именованный адресат (например, YouTube) уже в списке: домены
-            # его категории дописываем туда, дубль «YouTube» не плодим.
+            # его сервиса дописываем туда, дубль «YouTube» не плодим.
+            named_id = _NAMED_TARGET_IDS.get(cat_id)
             item = next(
-                (t for t in targets if t["id"] == cat_id and t["path"] == actual),
+                (t for t in targets if t["id"] == named_id and t["path"] == actual),
                 None,
             )
             if item is None:
@@ -371,10 +720,20 @@ def build_map(
                     "count": 0,
                 }
                 targets.append(item)
+                if not known:
+                    fallback_items.append(item)
             groups[(cat_id, actual)] = item
-        if domain not in item["domains"]:
-            item["domains"].append(domain)
+        keys = group_domain_keys.setdefault(id(item), set())
+        if key not in keys:
+            keys.add(key)
+            item["domains"].append(display)
             item["count"] = len(item["domains"])
+
+    # Одиночный домен из eTLD+1-группы показываем им же, как до группировки:
+    # имя сервиса появляется, только когда доменов действительно несколько.
+    for item in fallback_items:
+        if len(item["domains"]) == 1:
+            item["label"] = item["domains"][0]
 
     return {
         "nodes": nodes,
