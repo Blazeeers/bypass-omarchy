@@ -5,6 +5,9 @@
 #
 # Запуск: sudo bash ~/.local/share/omavpn/zapret-blockcheck.sh [quick|standard|force]
 set -uo pipefail
+_HERE="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck source=/dev/null
+[ -f "$_HERE/zapret-env.sh" ] && . "$_HERE/zapret-env.sh"
 
 if [ "$(id -u)" -ne 0 ]; then
   echo "Запусти через sudo: sudo bash $0 [quick|standard|force]"
@@ -84,17 +87,18 @@ echo "==> Сеть: $KEY, уровень перебора: $LEVEL, домен: $
 echo "==> Останавливаю zapret и VPN (для честного теста, бот временно молчит)"
 # Состояние фиксируем ДО остановки: по нему восстанавливаемся в трапе.
 ZAPRET_WAS_ON=0
-systemctl is-active --quiet zapret.service 2>/dev/null && ZAPRET_WAS_ON=1
+systemctl is-active --quiet "$ZAPRET_SERVICE" 2>/dev/null && ZAPRET_WAS_ON=1
 WOW_WAS_ON=0
 omavpn_running && WOW_WAS_ON=1
 OPT_TOUCHED=0
 ORIG_OPT="$(python3 - "$CFG" <<'PY'
-import re, sys
+import os, re, sys
 try:
     t = open(sys.argv[1], encoding="utf-8").read()
 except OSError:
     sys.exit(0)
-m = re.search(r'NFQWS_OPT="(.*?)"', t, re.S)
+key = os.environ.get('ZAPRET_OPT_VAR', 'NFQWS_OPT')
+m = re.search(re.escape(key) + r'="(.*?)"', t, re.S)
 print(m.group(1).strip() if m else "")
 PY
 )"
@@ -107,10 +111,10 @@ zapret_off
 echo "==> Запускаю blockcheck (может занять 10-30 минут, не прерывай)"
 BATCH=1 DOMAINS="$BCDOMAIN" IPVS=4 SCANLEVEL="$LEVEL" \
   ENABLE_HTTP=0 ENABLE_HTTPS_TLS12=1 ENABLE_HTTPS_TLS13=0 REPEATS=1 SKIP_TPWS=1 \
-  /opt/zapret/blockcheck.sh > "$LOG" 2>&1
+  "$ZAPRET_BLOCKCHECK" > "$LOG" 2>&1
 echo "==> blockcheck завершён, лог: $LOG"
 
-STRAT="$(grep -oE 'working strategy found for ipv4 [^:]+: nfqws .*' "$LOG" | head -1 | sed -E 's/.*: nfqws //; s/ *!!!!! *$//')"
+STRAT="$(grep -oE 'working strategy found for ipv4 [^:]+: nfqws2? .*' "$LOG" | head -1 | sed -E 's/.*: nfqws2? //; s/ *!!!!! *$//')"
 
 if [ -z "$STRAT" ]; then
   echo "==> blockcheck НЕ нашёл рабочую стратегию для $BCDOMAIN."

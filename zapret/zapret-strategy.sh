@@ -9,16 +9,19 @@
 # автоматически: применяется ровно то, что записано там. scan перебирает
 # пресеты и оставляет первый, который открывает и YouTube, и Discord.
 set -euo pipefail
+_HERE="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck source=/dev/null
+[ -f "$_HERE/zapret-env.sh" ] && . "$_HERE/zapret-env.sh"
 
 if [ "$(id -u)" -ne 0 ]; then
   echo "Запусти через sudo: sudo bash $0 $*"
   exit 1
 fi
 
-CFG=/opt/zapret/config
-F=/opt/zapret/files/fake
-G=/opt/zapret/ipset/list-google.txt
-U=/opt/zapret/ipset/zapret-hosts-user.txt
+CFG="${ZAPRET_CONFIG:-/opt/zapret/config}"
+F="${ZAPRET_FAKE:-/opt/zapret/files/fake}"
+G="${ZAPRET_GOOGLE:-/opt/zapret/ipset/list-google.txt}"
+U="${ZAPRET_ULIST:-/opt/zapret/ipset/zapret-hosts-user.txt}"
 
 write_lists() {
   cat > "$G" <<'EOF'
@@ -104,14 +107,15 @@ apply_preset() {
   trap 'rm -f "$optf"' EXIT
   printf '%s\n' "$opt" > "$optf"
   if python3 - "$CFG" "$optf" <<'PY'
-import re, sys
+import os, re, sys
 cfg, optf = sys.argv[1], sys.argv[2]
 opt = open(optf).read().strip()
 text = open(cfg).read()
-if re.search(r'NFQWS_OPT=".*?"', text, re.S):
-    text = re.sub(r'NFQWS_OPT=".*?"', 'NFQWS_OPT="' + opt + '"', text, flags=re.S)
+key = os.environ.get('ZAPRET_OPT_VAR', 'NFQWS_OPT')
+if re.search(re.escape(key) + r'=".*?"', text, re.S):
+    text = re.sub(re.escape(key) + r'=".*?"', key + '="' + opt + '"', text, flags=re.S)
 else:
-    text = text.rstrip() + '\nNFQWS_OPT="' + opt + '"\n'
+    text = text.rstrip() + '\n' + key + '="' + opt + '"\n'
 open(cfg, 'w').write(text)
 PY
   then
@@ -122,7 +126,7 @@ PY
   rm -f "$optf"
   trap - EXIT
   [ "$rc" -eq 0 ] || { echo "Не удалось записать NFQWS_OPT в $CFG (код $rc)" >&2; return 1; }
-  systemctl restart zapret.service
+  systemctl restart "$ZAPRET_SERVICE"
   sleep 3
 }
 
@@ -145,7 +149,7 @@ case "${1:-}" in
     name="${2:?Укажи пресет: $(IFS=' '; echo "${ORDER[*]}")}"
     write_lists
     apply_preset "$name"
-    echo "Применён пресет: $name ($(systemctl is-active zapret.service))"
+    echo "Применён пресет: $name ($(systemctl is-active "$ZAPRET_SERVICE"))"
     ;;
   scan)
     write_lists

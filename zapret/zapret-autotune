@@ -12,14 +12,17 @@
 # Устанавливается установщиком zapret-autotune-install.sh. Запускается от root
 # сервисом zapret-autotune.service (по смене сети и по таймеру).
 set -uo pipefail
+_HERE="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck source=/dev/null
+[ -f "$_HERE/zapret-env.sh" ] && . "$_HERE/zapret-env.sh"
 
 CONF=/etc/zapret-autotune.conf
 CACHE=/var/lib/zapret-autotune
 LOG=/var/log/zapret-autotune.log
-CFG=/opt/zapret/config
-F=/opt/zapret/files/fake
-GOOGLE=/opt/zapret/ipset/list-google.txt
-ULIST=/opt/zapret/ipset/zapret-hosts-user.txt
+CFG="${ZAPRET_CONFIG:-/opt/zapret/config}"
+F="${ZAPRET_FAKE:-/opt/zapret/files/fake}"
+GOOGLE="${ZAPRET_GOOGLE:-/opt/zapret/ipset/list-google.txt}"
+ULIST="${ZAPRET_ULIST:-/opt/zapret/ipset/zapret-hosts-user.txt}"
 LOCK=/run/zapret-autotune.lock
 
 # --- конфиг установки -------------------------------------------------------
@@ -422,14 +425,15 @@ try:
 except OSError as exc:
     print(f"не читается {cfg}: {exc}", file=sys.stderr)
     sys.exit(4)
-m = re.search(r'NFQWS_OPT="(.*?)"', t, re.S)
+key = os.environ.get('ZAPRET_OPT_VAR', 'NFQWS_OPT')
+m = re.search(re.escape(key) + r'="(.*?)"', t, re.S)
 cur = m.group(1).strip() if m else ""
 if cur == opt:
     sys.exit(3)
 if m:
-    t = t[:m.start()] + 'NFQWS_OPT="' + opt + '"' + t[m.end():]
+    t = t[:m.start()] + key + '="' + opt + '"' + t[m.end():]
 else:
-    t = t.rstrip() + '\nNFQWS_OPT="' + opt + '"\n'
+    t = t.rstrip() + '\n' + key + '="' + opt + '"\n'
 
 dst_dir = os.path.dirname(cfg) or "."
 tmp = None
@@ -476,16 +480,16 @@ apply_opt() {
 }
 
 activate() {
-  systemctl restart zapret.service >/dev/null 2>&1
+  systemctl restart "$ZAPRET_SERVICE" >/dev/null 2>&1
   sleep 2
-  systemctl is-active --quiet zapret.service
+  systemctl is-active --quiet "$ZAPRET_SERVICE"
 }
 
 ensure_zapret_on() {
-  systemctl is-active --quiet zapret.service || activate
+  systemctl is-active --quiet "$ZAPRET_SERVICE" || activate
 }
 
-zapret_off() { systemctl stop zapret.service >/dev/null 2>&1 || true; }
+zapret_off() { systemctl stop "$ZAPRET_SERVICE" >/dev/null 2>&1 || true; }
 
 # --- omavpn -----------------------------------------------------------------
 # Возвращает встроенный direct-список omavpn. rc ≠ 0 — импорт не удался

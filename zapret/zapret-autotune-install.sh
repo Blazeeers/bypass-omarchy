@@ -3,6 +3,9 @@
 # под текущую сеть. Запуск один раз:
 #     sudo bash ~/.local/share/omavpn/zapret-autotune-install.sh
 set -euo pipefail
+_HERE="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck source=/dev/null
+[ -f "$_HERE/zapret-env.sh" ] && . "$_HERE/zapret-env.sh"
 
 if [ "$(id -u)" -ne 0 ]; then
   echo "Запусти через sudo: sudo bash $0"
@@ -39,6 +42,7 @@ if ! command -v yt-dlp >/dev/null 2>&1; then
 fi
 echo "==> Ставлю скрипт в /usr/local/bin/zapret-autotune"
 install -Dm755 "$HERE/zapret-autotune" /usr/local/bin/zapret-autotune
+install -Dm755 "$HERE/zapret-env.sh" /usr/local/bin/zapret-env.sh
 
 mkdir -p /var/lib/zapret-autotune
 # подчистить мусорные записи от моментов без сети
@@ -68,15 +72,15 @@ EOF
 chmod 644 /etc/zapret-autotune.conf
 
 echo "==> Гарантирую базовые настройки zapret"
-python3 - /opt/zapret/config <<'PY'
-import re, sys
+python3 - "$ZAPRET_CONFIG" <<'PY'
+import os, re, sys
 p = sys.argv[1]
 t = open(p).read()
 def setopt(t, k, v):
     if re.search(rf'^#?\s*{k}=', t, re.M):
         return re.sub(rf'^#?\s*{k}=.*$', f'{k}={v}', t, count=1, flags=re.M)
     return t.rstrip() + f"\n{k}={v}\n"
-t = setopt(t, 'NFQWS_ENABLE', '1')
+t = setopt(t, os.environ.get('ZAPRET_ENABLE_VAR', 'NFQWS_ENABLE'), '1')
 t = setopt(t, 'MODE_FILTER', 'hostlist')
 t = setopt(t, 'INIT_APPLY_FW', '1')
 open(p, 'w').write(t)

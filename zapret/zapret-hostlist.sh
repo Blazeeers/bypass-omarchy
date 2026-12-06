@@ -3,14 +3,17 @@
 # zapret-hosts-user.txt (Discord/YouTube), остальной трафик не трогается.
 # Запуск: sudo bash ~/.local/share/omavpn/zapret-hostlist.sh
 set -euo pipefail
+_HERE="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck source=/dev/null
+[ -f "$_HERE/zapret-env.sh" ] && . "$_HERE/zapret-env.sh"
 
 if [ "$(id -u)" -ne 0 ]; then
   echo "Запусти через sudo: sudo bash $0"
   exit 1
 fi
 
-CFG=/opt/zapret/config
-LIST=/opt/zapret/ipset/zapret-hosts-user.txt
+CFG="${ZAPRET_CONFIG:-/opt/zapret/config}"
+LIST="${ZAPRET_ULIST:-/opt/zapret/ipset/zapret-hosts-user.txt}"
 
 [ -f "$CFG" ] || { echo "Нет $CFG — zapret не установлен?"; exit 1; }
 
@@ -51,8 +54,8 @@ chmod 644 "$LIST"
 
 echo "==> $(grep -E '^MODE_FILTER=' "$CFG")"
 echo "==> hostlist: $(grep -c . "$LIST") доменов"
-systemctl restart zapret.service
+systemctl restart "$ZAPRET_SERVICE"
 sleep 3
-echo "==> status: $(systemctl is-active zapret.service)"
-pgrep -a nfqws | cut -c1-400
+echo "==> status: $(systemctl is-active "$ZAPRET_SERVICE")"
+pgrep -a "$NFQWS_BIN" | cut -c1-400
 echo

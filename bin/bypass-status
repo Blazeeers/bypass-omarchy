@@ -457,7 +457,7 @@ def zapret_status(iface: str) -> dict:
     key = net_key(iface)
     mode = _read_text(os.path.join(AUTOTUNE_DIR, f"{key}.strategy")).strip()
     st = {
-        "service": run(["systemctl", "is-active", "zapret.service"]) or "unknown",
+        "service": run(["systemctl", "is-active", ("zapret2.service" if os.path.isdir("/opt/zapret2") else "zapret.service")]) or "unknown",
         "autotune": run(["systemctl", "is-active", "zapret-autotune.service"]) or "unknown",
         "timer": run(["systemctl", "is-active", "zapret-autotune.timer"]) or "unknown",
         "iface": iface,

@@ -491,7 +491,7 @@ def zapret_service_active() -> bool:
     жив, но стратегия сети `vpn`» лечатся по-разному.
     """
     try:
-        return subprocess.run(["systemctl", "is-active", "--quiet", "zapret.service"],
+        return subprocess.run(["systemctl", "is-active", "--quiet", ("zapret2.service" if os.path.isdir("/opt/zapret2") else "zapret.service")],
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                               timeout=3).returncode == 0
     except (OSError, subprocess.SubprocessError):

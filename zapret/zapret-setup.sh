@@ -9,6 +9,9 @@
 #   2. пишет IP серверов omavpn в nozapret-исключение (чтобы не ломать туннель);
 #   3. включает и перезапускает zapret.service.
 set -euo pipefail
+_HERE="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck source=/dev/null
+[ -f "$_HERE/zapret-env.sh" ] && . "$_HERE/zapret-env.sh"
 
 if [ "$(id -u)" -ne 0 ]; then
   echo "Запусти через sudo: sudo bash $0"
@@ -17,8 +20,8 @@ fi
 
 USER_NAME="${SUDO_USER:-$USER}"
 USER_HOME="$(getent passwd "$USER_NAME" | cut -d: -f6)"
-CFG=/opt/zapret/config
-EXCL=/opt/zapret/ipset/zapret-ip-exclude.txt
+CFG="${ZAPRET_CONFIG:-/opt/zapret/config}"
+EXCL="${ZAPRET_EXCLUDE:-/opt/zapret/ipset/zapret-ip-exclude.txt}"
 
 # WAN определяется сам (раньше здесь было жёстко wlp2s0 — на кабеле и на другой
 # машине zapret вставал не на тот интерфейс и не ловил трафик). VPN-интерфейсы
@@ -51,7 +54,7 @@ echo "==> Конфиг сохранён: $CFG.bak.$stamp"
 
 echo "==> WAN=$WAN, пользователь=$USER_NAME"
 python3 - "$CFG" "$WAN" <<'PY'
-import re, sys
+import os, re, sys
 path, wan = sys.argv[1], sys.argv[2]
 text = open(path).read()
 
@@ -61,7 +64,7 @@ def setopt(text, key, value):
     return text.rstrip() + f"\n{key}={value}\n"
 
 text = setopt(text, 'IFACE_WAN', f'"{wan}"')
-text = setopt(text, 'NFQWS_ENABLE', '1')
+text = setopt(text, os.environ.get('ZAPRET_ENABLE_VAR', 'NFQWS_ENABLE'), '1')
 text = setopt(text, 'MODE_FILTER', 'none')
 text = setopt(text, 'INIT_APPLY_FW', '1')
 open(path, 'w').write(text)
@@ -132,12 +135,12 @@ echo "    $EXCL_COUNT адресов исключено"
 
 echo "==> Перезапуск zapret.service"
 systemctl daemon-reload
-systemctl enable zapret.service >/dev/null 2>&1 || true
-systemctl restart zapret.service
+systemctl enable "$ZAPRET_SERVICE" >/dev/null 2>&1 || true
+systemctl restart "$ZAPRET_SERVICE"
 sleep 3
 
-echo "==> Статус: $(systemctl is-active zapret.service)"
-pgrep -a nfqws || echo "nfqws НЕ запущен"
+echo "==> Статус: $(systemctl is-active "$ZAPRET_SERVICE")"
+pgrep -a "$NFQWS_BIN" || echo "$NFQWS_BIN НЕ запущен"
 echo "==> nozapret (исключения):"
 nft list set inet zapret nozapret 2>/dev/null | sed -n '1,12p' || ipset list nozapret 2>/dev/null | head -12 || true
 echo "==> Готово"

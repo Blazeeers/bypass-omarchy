@@ -7,8 +7,11 @@
 > в omavpn (`updater.py`) тянет релизы `bol-van/zapret2` и выбирает архив под
 > Linux (generic `.tar.gz`, не `openwrt-embedded`, не `sha256sum.txt`).
 > Часть параметров ниже (`/opt/zapret/config`, `NFQWS_OPT`, `nfqws`) относится
-> к zapret1; у zapret2 бинарь — `nfqws2`, а конфиг/стратегии отличаются, поэтому
-> миграция рантайма ведётся отдельно (см. `docs/upgrade-plan.md`, §10.4).
+> к zapret1; у zapret2 бинарь — `nfqws2`, а конфиг/стратегии отличаются. Скрипты
+> `zapret/` (setup, strategy, hostlist, blockcheck, autotune) **уже
+> версионно-осознанные**: общий `zapret-env.sh` выбирает zapret2 при наличии
+> `/opt/zapret2` (`NFQWS2_OPT`, `NFQWS2_ENABLE`, `zapret2.service`, `nfqws2`,
+> `blockcheck2.sh`), иначе zapret1. Переопределение: `ZAPRET_FORCE_VERSION=2|1`.
 
 Как устроен обход блокировок Discord/YouTube без VPN и как подбирается рабочая
 стратегия под конкретную сеть.

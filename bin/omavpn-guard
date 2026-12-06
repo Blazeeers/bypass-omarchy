@@ -23,6 +23,8 @@
 #   omavpn-guard --status     короткий JSON для отладки (без блокировки)
 
 set -uo pipefail
+ZAPRET_SERVICE=zapret.service
+[ -d /opt/zapret2 ] && ZAPRET_SERVICE=zapret2.service
 
 HOME_DIR="${HOME:?}"
 OMAVPN="$HOME_DIR/.local/bin/omavpn"
@@ -510,7 +512,7 @@ autotune_lastscan() {
     echo "${v:-0}"
 }
 
-zapret_active() { systemctl is-active --quiet zapret.service 2>/dev/null; }
+zapret_active() { systemctl is-active --quiet "$ZAPRET_SERVICE" 2>/dev/null; }
 
 # Идёт ли перебор стратегий прямо сейчас (автотюн ходит под своим flock).
 autotune_running() { systemctl is-active --quiet zapret-autotune.service 2>/dev/null; }
