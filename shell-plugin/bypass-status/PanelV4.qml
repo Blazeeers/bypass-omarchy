@@ -50,6 +50,8 @@ Panel {
       StatusIcon {
         level: root.level
         busy: root.busy
+        tuning: root.snap.zapret ? root.snap.zapret.testing === true : false
+        vpnSelecting: root.snap.vpn ? root.snap.vpn.selecting === true : false
         size: Style.space(15)
         foreground: root.tintForeground
         accent: Color.accent
