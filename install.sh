@@ -24,6 +24,31 @@ SB_URL="https://github.com/SagerNet/sing-box/releases/download/v${SB_VER}/sing-b
 say() { printf '\033[1;36m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m[!]\033[0m %s\n' "$*"; }
 
+usage() {
+  cat <<EOF
+Установка omavpn (обходы: Xray + sing-box, CLI, агент, панель Omarchy).
+
+  ./install.sh                полная установка: бинари, CLI, агент, панель,
+                              хуки, юниты и таймеры. Root — только setcap и хуки.
+  ./install.sh --plugin-only  только QML-панель в $PLUGIN_DIR.
+                              Без root (sudo/pkexec/setcap), без бинарей, агента,
+                              CLI, lib, хуков, юнитов и таймеров. Алиас: --no-root.
+  ./install.sh --help         эта справка.
+EOF
+}
+
+# Режим выбирается до любых проверок зависимостей и записей: --plugin-only не
+# должен требовать curl/jq и тем более трогать VPN-часть.
+PLUGIN_ONLY=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --plugin-only|--no-root) PLUGIN_ONLY=1 ;;
+    -h|--help) usage; exit 0 ;;
+    *) printf 'Неизвестный аргумент: %s\n\n' "$1" >&2; usage >&2; exit 2 ;;
+  esac
+  shift
+done
+
 # Готовность агента — это ответ по RPC, а не «юнит active». У юнита Type=simple
 # active выставляется до открытия сокета, поэтому одна проверка status через
 # фиксированную паузу давала ложный отказ на медленном старте. Ждём ограниченно
@@ -46,9 +71,13 @@ wait_agent_ready() { # $1 — общий дедлайн в секундах (п�
 # и установщик говорил «Готово» даже когда виджет не встал. Теперь причина
 # складывается в PANEL_FAIL (глобальная: по ней итог и блокировка таймеров).
 PANEL_FAIL=""
+# Файлы плагина легли на диск (ещё не значит «включён»): по этому флагу
+# --plugin-only отличает «не скопировал» от «скопировал, но оболочка не приняла».
+PLUGIN_COPIED=0
 install_panel_plugin() {
   local src="$HERE/shell-plugin/bypass-status" out
   PANEL_FAIL=""
+  PLUGIN_COPIED=0
   if [ ! -d "$src" ]; then
     PANEL_FAIL="каталог shell-plugin/bypass-status не найден"
     return 1
@@ -93,6 +122,7 @@ install_panel_plugin() {
     PANEL_FAIL="в корне проекта нет manifest.json"
     return 1
   fi
+  PLUGIN_COPIED=1
   if ! command -v omarchy-shell >/dev/null 2>&1; then
     PANEL_FAIL="omarchy-shell не найден — плагин не включён"
     return 1
@@ -115,6 +145,48 @@ install_panel_plugin() {
   fi
   return 0
 }
+
+# --- Режим «только панель» ---------------------------------------------------
+# Ставит ровно QML-виджет и завершается: ни sudo/pkexec/setcap, ни бинарей,
+# ни агента, ни CLI/lib, ни хуков, ни юнитов и таймеров. Ранний выход — до
+# проверки зависимостей и до любых записей в ~/.local.
+if [ "$PLUGIN_ONLY" = 1 ]; then
+  if install_panel_plugin; then
+    cat <<EOF
+
+Готово: панель «Обходы» поставлена и включена ($PLUGIN_ID).
+
+VPN-часть НЕ устанавливалась: --plugin-only не трогает Xray, sing-box, агент,
+omavpnctl, omavpn_core, хуки, юниты и таймеры. Если VPN ещё не стоит, полная
+установка:
+  ./install.sh
+EOF
+    exit 0
+  fi
+  # Не ложный успех: файлы могли лечь, но без omarchy-команд плагин не включён
+  # и в баре не появится. Это по-прежнему ошибка (rc=1), с путём ручного шага.
+  if [ "$PLUGIN_COPIED" = 1 ]; then
+    cat >&2 <<EOF
+
+Плагин скопирован в $PLUGIN_DIR, но не включён: $PANEL_FAIL
+
+Включите вручную (когда оболочка доступна):
+  omarchy plugin enable $PLUGIN_ID
+  omarchy bar move $PLUGIN_ID --section right
+или перезапустите оболочку: omarchy restart shell
+
+VPN-часть не устанавливалась: --plugin-only. Полная установка: ./install.sh
+EOF
+  else
+    cat >&2 <<EOF
+
+Плагин НЕ установлен: $PANEL_FAIL
+
+VPN-часть не устанавливалась: --plugin-only. Полная установка: ./install.sh
+EOF
+  fi
+  exit 1
+fi
 
 # Юнит systemd пишем только если содержимое изменилось: раньше `cat >` каждый
 # раз затирал файл, и правки пользователя (интервал в таймере, Environment=)

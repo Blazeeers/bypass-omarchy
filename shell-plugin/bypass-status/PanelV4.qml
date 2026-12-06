@@ -24,8 +24,23 @@ Panel {
     ? root.snap.icon : ({})
   readonly property string level: String(root.iconState.level || "unknown")
   readonly property bool busy: root.iconState.busy === true
-  readonly property color tintForeground: root.bar ? root.bar.foreground : Color.foreground
-  readonly property color tintUrgent: root.bar ? root.bar.urgent : Color.urgent
+  // bar.foreground/urgent на старте бывают undefined (бар ещё не собрал тему), и
+  // прямое присваивание такого значения в color даёт в консоли
+  // «Unable to assign [undefined] to QColor». Проверяем и подставляем роль темы,
+  // а если и она не готова — литерал из палитры Omarchy. Вид не меняется.
+  function safeColor(value, fallback) {
+    return (value === undefined || value === null) ? fallback : value
+  }
+  readonly property color tintForeground: root.safeColor(
+    root.bar ? root.bar.foreground : undefined,
+    root.safeColor(Color.foreground, "#cacccc"))
+  readonly property color tintUrgent: root.safeColor(
+    root.bar ? root.bar.urgent : undefined,
+    root.safeColor(Color.urgent, "#a55555"))
+  readonly property color accentColor: root.safeColor(Color.accent, "#cacccc")
+  readonly property color warningColor: root.safeColor(Color.warning, "#c4a35a")
+  readonly property color mutedColor: root.safeColor(Color.muted, "#707880")
+  readonly property color cutoutColor: root.safeColor(Color.background, "#101315")
 
   function levelText() {
     if (root.level === "ok") return "всё в порядке"
@@ -44,7 +59,7 @@ Panel {
     bar: root.bar
     active: true
     activeColor: root.level === "down" ? root.tintUrgent
-      : (root.level === "degraded" ? Color.warning : Color.accent)
+      : (root.level === "degraded" ? root.warningColor : root.accentColor)
     tooltipText: "Обходы: " + root.levelText()
     iconComponent: Component {
       StatusIcon {
@@ -54,11 +69,11 @@ Panel {
         vpnSelecting: root.snap.vpn ? root.snap.vpn.selecting === true : false
         size: Style.space(15)
         foreground: root.tintForeground
-        accent: Color.accent
+        accent: root.accentColor
         urgent: root.tintUrgent
-        warning: Color.warning
-        muted: Color.muted
-        cutout: Color.background
+        warning: root.warningColor
+        muted: root.mutedColor
+        cutout: root.cutoutColor
       }
     }
     onPressed: function() {

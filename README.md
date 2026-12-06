@@ -116,8 +116,27 @@ bash tgwsproxy/install.sh
 
 **Как плагин Omarchy:**
 
+Плагин лежит не в корне репозитория, а в `shell-plugin/bypass-status/` — там
+`manifest.json` и `PanelV4.qml` рядом. Корневой `manifest.json` описывает пакет
+целиком, и `omarchy plugin add <repo>` клонирует именно корень: валидатор ищет
+`PanelV4.qml` рядом с манифестом, не находит и отказывает. Поэтому ставим
+каталог плагина через установщик:
+
 ```bash
-omarchy plugin add https://github.com/Blazeeers/bypass-omarchy.git --enable
+git clone https://github.com/Blazeeers/bypass-omarchy.git
+cd bypass-omarchy
+
+./install.sh --plugin-only   # только виджет: без root и без VPN-части
+./install.sh                 # всё сразу: Xray, sing-box, агент, CLI, таймеры, виджет
+```
+
+`--plugin-only` (алиас `--no-root`) не вызывает `sudo`/`pkexec`, не ставит
+бинари, агент, `omavpnctl`, `omavpn_core`, хуки, юниты и таймеры. Если VPN уже
+стоит и нужен только виджет — этого достаточно. Если нет — полная установка
+`./install.sh`. Проверить каталог перед установкой можно так:
+
+```bash
+omarchy plugin validate shell-plugin/bypass-status
 ```
 
 Если виджета не видно в баре:
