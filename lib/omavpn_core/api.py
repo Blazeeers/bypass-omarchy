@@ -1,0 +1,437 @@
+"""JSON-RPC 2.0 API агента на unix-сокете.
+
+Транспорт — unix-socket (по умолчанию ``$XDG_RUNTIME_DIR/omavpn/agent.sock``),
+одна строка — один JSON-объект. Авторизация не нужна: сокет лежит в каталоге
+0700 и имеет права 0600, то есть доступен только владельцу.
+
+Белый список методов (план 3.4). Всё, что относится к Ф1+, пока возвращает
+честную заглушку ``{"ok": false, "error": "not_implemented"}``: агент не должен
+делать вид, что умеет управлять VPN, пока логика не перенесена.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import queue
+import socket
+import threading
+from pathlib import Path
+from typing import Any
+
+from . import config, paths, state
+from .events import EventBus, state_event
+from .jobs import JobManager
+
+__all__ = [
+    "ERROR_CODES",
+    "STUB_METHODS",
+    "Api",
+    "JsonRpcServer",
+    "RpcError",
+    "default_socket_path",
+    "not_implemented",
+]
+
+#: Коды JSON-RPC 2.0 (стандартные).
+ERROR_CODES = {
+    "parse": -32700,
+    "invalid_request": -32600,
+    "method_not_found": -32601,
+    "invalid_params": -32602,
+    "internal": -32603,
+}
+
+_STUB_RESULT = {"ok": False, "error": "not_implemented"}
+
+#: Методы будущих фаз. Пока — заглушка, но имя уже занято контрактом.
+STUB_METHODS = frozenset(
+    {
+        # чтение (Ф1/Ф6/Ф7)
+        "health.get",
+        "history.get",
+        "diagnose.get",
+        "updates.get",
+        # VPN (Ф2)
+        "vpn.on",
+        "vpn.off",
+        "vpn.restart",
+        "vpn.select",
+        "vpn.best",
+        "vpn.probe",
+        "vpn.mode",
+        "vpn.strict",
+        # сервисы (Ф1/Ф4)
+        "zapret.start",
+        "zapret.stop",
+        "zapret.restart",
+        "zapret.set",
+        "zapret.rescan",
+        "tgws.start",
+        "tgws.restart",
+        "refilter.on",
+        "refilter.off",
+        "refilter.update",
+        # маршруты (Ф1)
+        "route.set",
+        "route.unset",
+        "route.audit",
+        "route.audit_apply",
+        "youtube.via_vpn",
+        "telegram.mode",
+        # профили (Ф3)
+        "profile.list",
+        "profile.apply",
+        "profile.create",
+        "profile.update",
+        "profile.delete",
+        "profile.template",
+        # сценарии (Ф5)
+        "preset.apply",
+        "preset.state",
+        # мастер (Ф5)
+        "wizard.status",
+        "wizard.next",
+        "wizard.back",
+        "wizard.skip",
+        "wizard.test",
+        "wizard.finish",
+        "wizard.reset",
+        # сервис (Ф7)
+        "transfer.export",
+        "transfer.import",
+        "theme.set",
+        "autoconnect.set",
+        "autoheal.set",
+        "quiet.set",
+        # обновления (Ф7)
+        "updates.check",
+        "updates.update_all",
+        "updates.update_component",
+        # авария (Ф7)
+        "panic.disable_all",
+    }
+)
+
+
+def not_implemented() -> dict[str, Any]:
+    """Копия заглушки: вызывающий не должен случайно менять общий словарь."""
+    return dict(_STUB_RESULT)
+
+
+def default_socket_path(root: str | os.PathLike[str] | None = None) -> Path:
+    """Путь к сокету агента внутри песочницы или XDG runtime."""
+    return paths.runtime_dir(root) / "agent.sock"
+
+
+class RpcError(Exception):
+    """Ошибка JSON-RPC с кодом. ``data`` — необязательные подробности."""
+
+    def __init__(self, code: int, message: str, data: Any = None) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.data = data
+
+
+class Api:
+    """Обработчик методов. Не знает про сокет — это удобно тестировать."""
+
+    def __init__(
+        self,
+        root: str | os.PathLike[str] | None = None,
+        *,
+        bus: EventBus | None = None,
+        jobs: JobManager | None = None,
+    ) -> None:
+        self.root = root
+        self.bus = bus if bus is not None else EventBus()
+        self.jobs = jobs if jobs is not None else JobManager(self.bus)
+
+    # --- данные -----------------------------------------------------------
+    def snapshot(self) -> dict[str, Any]:
+        """Снапшот ``state.json`` с намерением из ``settings.json``.
+
+        Только чтение: рантайм-состояние пишет агент, API его не создаёт.
+        """
+        current = state.load_state(self.root)
+        settings = config.load_settings(self.root).data
+        state.merge_intent(current, settings)
+        return current
+
+    # --- вызовы -----------------------------------------------------------
+    def call(self, method: Any, params: Any = None) -> Any:
+        """Выполнить метод. Ошибки — :class:`RpcError`."""
+        if not isinstance(method, str) or not method:
+            raise RpcError(ERROR_CODES["invalid_request"], "метод должен быть строкой")
+        if params is None:
+            params = {}
+        if not isinstance(params, dict):
+            raise RpcError(ERROR_CODES["invalid_params"], "params должен быть объектом")
+
+        if method in ("status.get", "status.snapshot"):
+            return self.snapshot()
+        if method == "jobs.list":
+            return {"jobs": self.jobs.list()}
+        if method in ("job.status", "job.cancel"):
+            job_id = params.get("job_id") or params.get("id")
+            if not isinstance(job_id, str) or not job_id:
+                raise RpcError(ERROR_CODES["invalid_params"], "нужен job_id")
+            if method == "job.status":
+                job = self.jobs.status(job_id)
+                if job is None:
+                    raise RpcError(ERROR_CODES["invalid_params"], f"неизвестная задача: {job_id}")
+                return job
+            return {"ok": True, "cancel_requested": self.jobs.cancel(job_id)}
+        if method in STUB_METHODS:
+            return not_implemented()
+        raise RpcError(ERROR_CODES["method_not_found"], f"метод не найден: {method}")
+
+
+class JsonRpcServer:
+    """Unix-socket сервер: поток на соединение, JSON-RPC 2.0, NDJSON-события."""
+
+    def __init__(
+        self,
+        api: Api,
+        socket_path: str | os.PathLike[str] | None = None,
+        *,
+        backlog: int = 16,
+    ) -> None:
+        self.api = api
+        self.socket_path = Path(socket_path) if socket_path else default_socket_path()
+        self._backlog = max(1, int(backlog))
+        self._sock: socket.socket | None = None
+        self._accept_thread: threading.Thread | None = None
+        self._stop = threading.Event()
+        self._clients: set[socket.socket] = set()
+        self._threads: set[threading.Thread] = set()
+        self._lock = threading.Lock()
+        self._ready = threading.Event()
+        self.error: str = ""
+
+    # --- жизненный цикл ---------------------------------------------------
+    def start(self) -> "JsonRpcServer":
+        """Создать каталог/сокет и начать принимать соединения (не блокирует)."""
+        paths.ensure_dir(self.socket_path.parent)
+        self._unlink_stale()
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.bind(str(self.socket_path))
+            os.chmod(self.socket_path, 0o600)
+            sock.listen(self._backlog)
+            sock.settimeout(0.2)
+        except OSError:
+            sock.close()
+            raise
+        self._sock = sock
+        self._stop.clear()
+        self._accept_thread = threading.Thread(
+            target=self._accept_loop, name="omavpn-api-accept", daemon=True
+        )
+        self._accept_thread.start()
+        self._ready.set()
+        return self
+
+    def serve_forever(self) -> None:
+        """Запустить (если нужно) и блокироваться до :meth:`stop`.
+
+        Ждём короткими отрезками: так сигнал в главном потоке успевает
+        выполнить обработчик, который позовёт ``stop()``.
+        """
+        if self._sock is None:
+            self.start()
+        thread = self._accept_thread
+        while thread is not None and thread.is_alive() and not self._stop.is_set():
+            thread.join(timeout=0.2)
+
+    def stop(self, timeout: float = 2.0) -> None:
+        """Остановить сервер: закрыть listen, разбудить клиентов, убрать сокет."""
+        self._stop.set()
+        sock = self._sock
+        self._sock = None
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+        with self._lock:
+            clients = list(self._clients)
+            threads = list(self._threads)
+        for conn in clients:
+            try:
+                conn.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                conn.close()
+            except OSError:
+                pass
+        if self._accept_thread is not None:
+            self._accept_thread.join(timeout=timeout)
+        for thread in threads:
+            thread.join(timeout=timeout)
+        try:
+            if self.socket_path.exists() or self.socket_path.is_symlink():
+                self.socket_path.unlink()
+        except OSError:
+            pass
+        self._ready.clear()
+
+    @property
+    def running(self) -> bool:
+        return self._sock is not None and not self._stop.is_set()
+
+    def _unlink_stale(self) -> None:
+        """Убрать сокет, оставшийся от убитого процесса (bind иначе упадёт)."""
+        if self.socket_path.is_socket():
+            self.socket_path.unlink()
+        elif self.socket_path.exists():
+            raise OSError(f"{self.socket_path} существует и это не сокет")
+
+    # --- соединения -------------------------------------------------------
+    def _accept_loop(self) -> None:
+        while not self._stop.is_set():
+            sock = self._sock
+            if sock is None:
+                break
+            try:
+                conn, _ = sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            thread = threading.Thread(
+                target=self._client_loop, args=(conn,), name="omavpn-api-client", daemon=True
+            )
+            with self._lock:
+                self._clients.add(conn)
+                self._threads.add(thread)
+            thread.start()
+
+    def _client_loop(self, conn: socket.socket) -> None:
+        try:
+            conn.settimeout(None)
+            reader = conn.makefile("rb")
+            try:
+                while not self._stop.is_set():
+                    raw = reader.readline()
+                    if not raw:
+                        break
+                    self._handle_line(conn, raw)
+            finally:
+                try:
+                    reader.close()
+                except OSError:
+                    pass
+        except OSError:
+            pass
+        finally:
+            with self._lock:
+                self._clients.discard(conn)
+                self._threads.discard(threading.current_thread())
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def _handle_line(self, conn: socket.socket, raw: bytes) -> None:
+        try:
+            request = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError) as exc:
+            self._send_error(conn, None, ERROR_CODES["parse"], f"битый JSON: {exc}")
+            return
+        if not isinstance(request, dict):
+            self._send_error(conn, None, ERROR_CODES["invalid_request"], "ожидался объект")
+            return
+
+        request_id = request.get("id")
+        method = request.get("method")
+        if not isinstance(method, str):
+            self._send_error(
+                conn, request_id, ERROR_CODES["invalid_request"], "нет строкового method"
+            )
+            return
+
+        if method == "events.watch":
+            self._serve_events(conn, request)
+            return
+
+        try:
+            result = self.api.call(method, request.get("params"))
+        except RpcError as exc:
+            self._send_error(conn, request_id, exc.code, exc.message, exc.data)
+            return
+        except Exception as exc:  # внутренняя ошибка не должна ронять соединение
+            self._send_error(
+                conn,
+                request_id,
+                ERROR_CODES["internal"],
+                f"internal error: {type(exc).__name__}: {exc}",
+            )
+            return
+        if request_id is not None:
+            self._send(conn, {"jsonrpc": "2.0", "id": request_id, "result": result})
+
+    def _serve_events(self, conn: socket.socket, request: dict[str, Any]) -> None:
+        """Подписка на события: поток ``{"jsonrpc":"2.0","method":"event",...}``."""
+        request_id = request.get("id")
+        params = request.get("params") if isinstance(request.get("params"), dict) else {}
+        types = params.get("types")
+        types_set = (
+            frozenset(item for item in types if isinstance(item, str))
+            if isinstance(types, list) and types
+            else None
+        )
+        count = params.get("count")
+        limit = count if isinstance(count, int) and count > 0 else None
+
+        events_queue: queue.Queue = queue.Queue(maxsize=256)
+        subscriber = self.api.bus.subscribe(events_queue=events_queue, types=types_set)
+        sent = 0
+        try:
+            if types_set is None or "state" in types_set:
+                snapshot = self.api.snapshot()
+                self._send(conn, self._event_message(state_event(snapshot)))
+                sent += 1
+            while not self._stop.is_set() and (limit is None or sent < limit):
+                try:
+                    event = events_queue.get(timeout=0.2)
+                except queue.Empty:
+                    continue
+                self._send(conn, self._event_message(event))
+                sent += 1
+        except OSError:
+            pass
+        finally:
+            self.api.bus.unsubscribe(subscriber)
+        if request_id is not None and not self._stop.is_set():
+            try:
+                self._send(
+                    conn,
+                    {"jsonrpc": "2.0", "id": request_id, "result": {"ok": True, "count": sent}},
+                )
+            except OSError:
+                pass
+
+    @staticmethod
+    def _event_message(event: dict[str, Any]) -> dict[str, Any]:
+        return {"jsonrpc": "2.0", "method": "event", "params": event}
+
+    def _send_error(
+        self,
+        conn: socket.socket,
+        request_id: Any,
+        code: int,
+        message: str,
+        data: Any = None,
+    ) -> None:
+        error: dict[str, Any] = {"code": code, "message": message}
+        if data is not None:
+            error["data"] = data
+        self._send(conn, {"jsonrpc": "2.0", "id": request_id, "error": error})
+
+    @staticmethod
+    def _send(conn: socket.socket, payload: dict[str, Any]) -> None:
+        line = json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n"
+        conn.sendall(line.encode("utf-8"))
