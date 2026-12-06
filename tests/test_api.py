@@ -92,9 +92,61 @@ def test_stub_methods_return_not_implemented(agent):
     assert "panic.disable_all" not in STUB_METHODS  # Ф7a: реализован
     assert "telegram.config" not in STUB_METHODS  # Ф7b: чтение конфига
     assert "app.uninstall_plan" not in STUB_METHODS  # Ф7b: план удаления
+    # Ф8 закрыл последние заглушки: health.get, refilter.*, route.*, telegram.mode,
+    # tgws.*, zapret.*, wizard.test. Список обязан остаться пустым.
+    assert STUB_METHODS == frozenset()
     for method in sorted(STUB_METHODS):
         result = rpc(agent.socket_path, method)["result"]
         assert result == {"ok": False, "error": "not_implemented"}, method
+
+
+def test_service_methods_dispatch_and_validate(agent, monkeypatch):
+    """Ф8: методы отвечают, валидируют params и не зовут реальный systemctl."""
+    import subprocess
+
+    from omavpn_core import actions, vpn
+
+    health = rpc(agent.socket_path, "health.get")["result"]
+    assert health["ok"] is True
+    assert health["age"] >= 0
+
+    bad_route = rpc(
+        agent.socket_path, "route.set", {"domain": "example.com", "path": "tunnel"}
+    )
+    assert bad_route["error"]["code"] == -32602
+    bad_mode = rpc(agent.socket_path, "telegram.mode", {"mode": "через-луну"})
+    assert bad_mode["error"]["code"] == -32602
+
+    omavpn_calls: list[list[str]] = []
+
+    def fake_omavpn(args, timeout=vpn.DEFAULT_TIMEOUT, *, path=None):
+        omavpn_calls.append([str(item) for item in args])
+        return 0, '{"ok": true, "setting": "proxy", "path": "proxy"}', ""
+
+    monkeypatch.setattr(vpn, "run_omavpn", fake_omavpn)
+    telegram = rpc(agent.socket_path, "telegram.mode", {"mode": "proxy"})["result"]
+    assert telegram["ok"] is True
+    assert omavpn_calls == [["--json", "telegram", "proxy"]]
+
+    systemctl_calls: list[list[str]] = []
+
+    def fake_systemctl(command, timeout=actions.SYSTEMCTL_TIMEOUT):
+        systemctl_calls.append([str(item) for item in command])
+        return subprocess.CompletedProcess(
+            systemctl_calls[-1],
+            1,
+            "",
+            "Failed to start zapret.service: Interactive authentication required.",
+        )
+
+    monkeypatch.setattr(actions, "_run_command", fake_systemctl)
+    zapret = rpc(agent.socket_path, "zapret.start")["result"]
+    # Без прав честный отказ, а не pkexec и не падение.
+    assert zapret["ok"] is False
+    assert zapret["error"] == "needs_privileges"
+    assert systemctl_calls == [["systemctl", "start", "zapret.service"]]
+
+
 
 
 def test_invalid_json_and_bad_params(agent):
@@ -366,7 +418,7 @@ def test_f5_methods_are_not_stubs():
         "wizard.reset",
     ):
         assert method not in STUB_METHODS, method
-    assert "wizard.test" in STUB_METHODS
+    assert "wizard.test" not in STUB_METHODS  # Ф8: быстрый тест реализован
 
 
 def test_preset_apply_and_state_via_api(agent):
@@ -433,8 +485,12 @@ def test_wizard_via_api(agent):
     assert reset["step"] == "transfer"
     assert state_mod.load_state()["wizard"]["step"] == "transfer"
 
-    stub = rpc(agent.socket_path, "wizard.test")["result"]
-    assert stub == {"ok": False, "error": "not_implemented"}
+    quick = rpc(agent.socket_path, "wizard.test")["result"]
+    # Ф8: тест мастера — диагноз без сети (своих проверок нет).
+    assert quick["ok"] is False  # intent on, VPN off — честный down
+    assert quick["level"] == "down"
+    assert any(item["id"] == "vpn_off" for item in quick["items"])
+    assert quick["checks"] == []
 
 
 def test_f6_methods_are_not_stubs():

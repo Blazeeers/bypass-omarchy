@@ -56,11 +56,12 @@ def test_ctl_status_prints_json(running_agent):
 
 
 def test_ctl_action_and_job_list(running_agent):
-    # Берём ещё не реализованный метод: vpn.on в Ф2a уже дёргает реальный CLI,
-    # а тест агента не должен трогать живой VPN.
-    stub = run_ctl(running_agent, "action", "health.get")
-    assert stub.returncode == 0, stub.stderr
-    assert json.loads(stub.stdout) == {"ok": False, "error": "not_implemented"}
+    # health.get — безопасное чтение состояния (Ф8); vpn.on дёргал бы живой VPN.
+    read = run_ctl(running_agent, "action", "health.get")
+    assert read.returncode == 0, read.stderr
+    health = json.loads(read.stdout)
+    assert health["ok"] is True
+    assert "level" in health and "age" in health
 
     bad = run_ctl(running_agent, "action", "health.get", "не-json")
     assert bad.returncode == 2
