@@ -182,7 +182,7 @@ BUILTIN_TEMPLATES: tuple[dict[str, Any], ...] = (
         "description": "Голос — UDP на медиасерверы Discord, доменом не "
                        "описывается: нужен process_name.",
     },
-    # --- лаунчеры и магазины -------------------------------------------------
+    # --- лаунчеры и магазины (сетевые/гео-ограничения) -----------------------
     {
         "id": "epic-games",
         "name": "Epic Games / Fortnite",
@@ -191,9 +191,9 @@ BUILTIN_TEMPLATES: tuple[dict[str, Any], ...] = (
         "domains": ["epicgames.com", "epicgames.dev", "fortnite.com",
                     "unrealengine.com", "easyanticheat.net"],
         "process_only": False,
-        "description": "Магазин, авторизация и загрузки Epic через туннель; "
-                       "игровая сессия идёт по UDP — её охватят только "
-                       "процессные правила (TODO).",
+        "description": "Сетевые сбои и ограничения оплаты/региона с 2022; "
+                       "трафик Epic/Fortnite — через туннель. Игровая сессия — "
+                       "только процессными правилами (TODO).",
     },
     {
         "id": "ea-app",
@@ -202,9 +202,9 @@ BUILTIN_TEMPLATES: tuple[dict[str, Any], ...] = (
         "path": "proxy",
         "domains": ["ea.com", "origin.com"],
         "process_only": False,
-        "description": "Магазин, авторизация EA app/Origin и загрузки через "
-                       "туннель; игровая сессия — UDP, нужны процессные "
-                       "правила (TODO).",
+        "description": "EA app/Origin — сбои доступа через ТСПУ (в реестре "
+                       "нет); магазин и авторизация через туннель. Сессия — "
+                       "process_name (TODO).",
     },
     {
         "id": "ubisoft-connect",
@@ -213,8 +213,9 @@ BUILTIN_TEMPLATES: tuple[dict[str, Any], ...] = (
         "path": "proxy",
         "domains": ["ubisoft.com", "ubi.com", "ubisoftconnect.com"],
         "process_only": False,
-        "description": "Лаунчер, авторизация и загрузки Ubisoft через туннель; "
-                       "игровая сессия — UDP, нужны процессные правила (TODO).",
+        "description": "Ubisoft Connect — сбои подключения (R6 Siege и др.); "
+                       "магазин и авторизация через туннель. Сессия — "
+                       "process_name (TODO).",
     },
     {
         "id": "battlenet",
@@ -223,30 +224,9 @@ BUILTIN_TEMPLATES: tuple[dict[str, Any], ...] = (
         "path": "proxy",
         "domains": ["blizzard.com", "battle.net", "battlenet.com"],
         "process_only": False,
-        "description": "Лаунчер, авторизация и обновления Blizzard через "
-                       "туннель; игровые сессии — UDP, нужны процессные "
-                       "правила (TODO).",
-    },
-    {
-        "id": "gog-galaxy",
-        "name": "GOG Galaxy",
-        "kind": "launcher",
-        "path": "proxy",
-        "domains": ["gog.com", "gog-statics.com", "gogalaxy.com"],
-        "process_only": False,
-        "description": "Магазин, авторизация и загрузки GOG через туннель; "
-                       "игровая сессия — UDP, нужны процессные правила (TODO).",
-    },
-    {
-        "id": "rockstar",
-        "name": "Rockstar Games",
-        "kind": "launcher",
-        "path": "proxy",
-        "domains": ["rockstargames.com", "rockstarwarehouse.com",
-                    "socialclub.rockstargames.com"],
-        "process_only": False,
-        "description": "Клиент Rockstar, Social Club и загрузки через туннель; "
-                       "игровая сессия — UDP, нужны процессные правила (TODO).",
+        "description": "Battle.net/Blizzard — сетевой блок с 07.2026; клиент и "
+                       "авторизация через туннель. Сессия — process_name "
+                       "(TODO).",
     },
     {
         "id": "riot-games",
@@ -255,20 +235,9 @@ BUILTIN_TEMPLATES: tuple[dict[str, Any], ...] = (
         "path": "proxy",
         "domains": ["riotgames.com", "leagueoflegends.com", "playvalorant.com"],
         "process_only": False,
-        "description": "Клиент Riot, авторизация и патчи LoL/Valorant через "
-                       "туннель; игровая сессия — UDP, нужны процессные "
-                       "правила (TODO).",
-    },
-    {
-        "id": "playstation",
-        "name": "PlayStation Network",
-        "kind": "launcher",
-        "path": "proxy",
-        "domains": ["playstation.com", "playstation.net",
-                    "sonyentertainmentnetwork.com"],
-        "process_only": False,
-        "description": "Аккаунт PSN, магазин и обновления через туннель; "
-                       "игровой трафик по UDP доменом не описывается.",
+        "description": "Riot (League/Valorant) — перебои, для стабильности "
+                       "нужен VPN; сайты и логин через туннель. Сессия — "
+                       "process_name (TODO).",
     },
     {
         "id": "xbox",
@@ -277,28 +246,8 @@ BUILTIN_TEMPLATES: tuple[dict[str, Any], ...] = (
         "path": "proxy",
         "domains": ["xbox.com", "xboxlive.com", "xboxservices.com"],
         "process_only": False,
-        "description": "Аккаунт Xbox, Microsoft Store и обновления через "
-                       "туннель; игровой трафик по UDP доменом не описывается.",
-    },
-    {
-        "id": "bethesda",
-        "name": "Bethesda.net",
-        "kind": "launcher",
-        "path": "proxy",
-        "domains": ["bethesda.net", "bethesda.com"],
-        "process_only": False,
-        "description": "Аккаунт, лаунчер и загрузки Bethesda через туннель; "
-                       "игровая сессия — UDP, нужны процессные правила (TODO).",
-    },
-    {
-        "id": "wargaming",
-        "name": "Wargaming (WoT / WoWs)",
-        "kind": "launcher",
-        "path": "proxy",
-        "domains": ["wargaming.net", "worldoftanks.com", "worldofwarships.com"],
-        "process_only": False,
-        "description": "Лаунчер Wargaming, аккаунт и патчи через туннель; бой "
-                       "идёт по UDP — для него нужны процессные правила (TODO).",
+        "description": "Xbox/Microsoft — точечные блокировки Xbox Live, продажи "
+                       "приостановлены; сервисы и магазин через туннель.",
     },
     {
         "id": "war-thunder",
@@ -307,83 +256,10 @@ BUILTIN_TEMPLATES: tuple[dict[str, Any], ...] = (
         "path": "proxy",
         "domains": ["warthunder.com", "gaijinent.com"],
         "process_only": False,
-        "description": "Сайт, лаунчер и CDN Gaijin через туннель; бой идёт по "
-                       "UDP — для него нужен process_name (TODO).",
+        "description": "War Thunder — лаунчер Gaijin требует VPN; сайт и логин "
+                       "через туннель. Бой — process_name (TODO).",
     },
-    # --- сервисы -------------------------------------------------------------
-    {
-        "id": "perplexity",
-        "name": "Perplexity",
-        "kind": "service",
-        "path": "proxy",
-        "domains": ["perplexity.ai"],
-        "process_only": False,
-        "description": "Ограничения по региону — доступ через туннель.",
-    },
-    {
-        "id": "midjourney",
-        "name": "Midjourney",
-        "kind": "service",
-        "path": "proxy",
-        "domains": ["midjourney.com"],
-        "process_only": False,
-        "description": "Ограничения по региону — доступ через туннель.",
-    },
-    {
-        "id": "poe",
-        "name": "Poe",
-        "kind": "service",
-        "path": "proxy",
-        "domains": ["poe.com"],
-        "process_only": False,
-        "description": "Ограничения по региону — доступ через туннель.",
-    },
-    {
-        "id": "suno",
-        "name": "Suno",
-        "kind": "service",
-        "path": "proxy",
-        "domains": ["suno.com"],
-        "process_only": False,
-        "description": "Ограничения по региону — доступ через туннель.",
-    },
-    {
-        "id": "character-ai",
-        "name": "Character.AI",
-        "kind": "service",
-        "path": "proxy",
-        "domains": ["character.ai"],
-        "process_only": False,
-        "description": "Ограничения по региону — доступ через туннель.",
-    },
-    {
-        "id": "runway",
-        "name": "Runway",
-        "kind": "service",
-        "path": "proxy",
-        "domains": ["runwayml.com"],
-        "process_only": False,
-        "description": "Ограничения по региону — доступ через туннель.",
-    },
-    {
-        "id": "reddit",
-        "name": "Reddit",
-        "kind": "service",
-        "path": "proxy",
-        "domains": ["reddit.com", "redd.it", "redditmedia.com",
-                    "reddituploads.com"],
-        "process_only": False,
-        "description": "Ограничения по региону — доступ и медиа через туннель.",
-    },
-    {
-        "id": "pinterest",
-        "name": "Pinterest",
-        "kind": "service",
-        "path": "proxy",
-        "domains": ["pinterest.com", "pinimg.com"],
-        "process_only": False,
-        "description": "Ограничения по региону — доступ и картинки через туннель.",
-    },
+    # --- сервисы (гео/блокировка) --------------------------------------------
     {
         "id": "tumblr",
         "name": "Tumblr",
@@ -391,7 +267,8 @@ BUILTIN_TEMPLATES: tuple[dict[str, Any], ...] = (
         "path": "proxy",
         "domains": ["tumblr.com"],
         "process_only": False,
-        "description": "Ограничения по региону — доступ через туннель.",
+        "description": "Tumblr частично заблокирован в РФ (DNS/медиа) — через "
+                       "туннель.",
     },
     {
         "id": "binance",
@@ -400,7 +277,8 @@ BUILTIN_TEMPLATES: tuple[dict[str, Any], ...] = (
         "path": "proxy",
         "domains": ["binance.com", "binance.cloud"],
         "process_only": False,
-        "description": "Ограничения по региону — доступ через туннель.",
+        "description": "Binance ушла из РФ (гео/комплаенс) — доступ через "
+                       "туннель.",
     },
     {
         "id": "coinbase",
@@ -409,36 +287,10 @@ BUILTIN_TEMPLATES: tuple[dict[str, Any], ...] = (
         "path": "proxy",
         "domains": ["coinbase.com", "coinbaseusercontent.com"],
         "process_only": False,
-        "description": "Ограничения по региону — доступ через туннель.",
+        "description": "Coinbase ограничивает вход из РФ (санкции) — доступ "
+                       "через туннель.",
     },
-    {
-        "id": "figma",
-        "name": "Figma",
-        "kind": "service",
-        "path": "proxy",
-        "domains": ["figma.com"],
-        "process_only": False,
-        "description": "Ограничения по региону — доступ через туннель.",
-    },
-    {
-        "id": "duolingo",
-        "name": "Duolingo",
-        "kind": "service",
-        "path": "proxy",
-        "domains": ["duolingo.com"],
-        "process_only": False,
-        "description": "Ограничения по региону — доступ через туннель.",
-    },
-    {
-        "id": "zoom",
-        "name": "Zoom",
-        "kind": "service",
-        "path": "proxy",
-        "domains": ["zoom.us", "zoom.com"],
-        "process_only": False,
-        "description": "Ограничения по региону — доступ через туннель; сам "
-                       "звонок идёт по UDP (вне доменных правил).",
-    },
+
 )
 
 
