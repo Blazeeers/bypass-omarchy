@@ -20,13 +20,34 @@ from .store import bump_rev, load_json, save_json
 
 __all__ = [
     "STATE_SCHEMA",
+    "ICON_LEVELS",
+    "ICON_MIN_GAP",
     "initial_state",
     "load_state",
     "save_state",
     "merge_intent",
+    "icon_level",
+    "derive",
 ]
 
 STATE_SCHEMA = 2
+
+#: Уровни иконки панели. ``unknown`` — «данных ещё нет», не зелёный и не красный.
+ICON_LEVELS = ("unknown", "ok", "degraded", "down")
+#: Сглаживание иконки: смена уровня не чаще раза в минуту (SPEC 2.1).
+ICON_MIN_GAP = 60.0
+#: Ухудшение принимается после стольких подряд отчётов (SPEC 2.1).
+ICON_DOWN_AFTER = 3
+ICON_DEGRADED_AFTER = 2
+
+_LEVEL_RANK = {"down": 0, "degraded": 1, "unknown": 2, "ok": 3}
+_HEALTH_ALIASES = {
+    "warn": "degraded",
+    "tuning": "degraded",
+    "bad": "down",
+    "error": "down",
+    "idle": "unknown",
+}
 
 
 def initial_state() -> dict[str, Any]:
@@ -227,3 +248,131 @@ def merge_intent(state: dict[str, Any], settings: dict[str, Any]) -> dict[str, A
         }
     )
     return intent
+
+
+def _number(value: Any, default: float) -> float:
+    if isinstance(value, bool):
+        return default
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _normalize_level(value: Any) -> str:
+    text = str(value or "").lower()
+    text = _HEALTH_ALIASES.get(text, text)
+    return text if text in _LEVEL_RANK else "unknown"
+
+
+def icon_level(
+    prev_icon: dict[str, Any] | None,
+    health_level: str,
+    now: float | None = None,
+    *,
+    min_gap: float = ICON_MIN_GAP,
+) -> dict[str, Any]:
+    """Уровень иконки с гистерезисом — чистая функция (тестируется без sleep).
+
+    Правила SPEC 2.1 / план 3.2:
+
+    * ``down`` — после :data:`ICON_DOWN_AFTER` отчётов подряд;
+    * ``degraded`` — после :data:`ICON_DEGRADED_AFTER`;
+    * улучшение применяется сразу, но сама иконка не меняется чаще, чем раз
+      в ``min_gap`` секунд; первый вердикт из ``unknown`` — без задержки.
+
+    Возвращает ``{level, busy, quiet, since}`` плюс служебные счётчики
+    (``down_streak``/``degraded_streak``/``last_change``), которые вызывающий
+    передаёт обратно в ``prev_icon`` на следующем отчёте.
+    """
+    moment = time.time() if now is None else float(now)
+    previous = prev_icon if isinstance(prev_icon, dict) else {}
+    level = _normalize_level(previous.get("level"))
+    target = _normalize_level(health_level)
+
+    down_streak = max(0, int(_number(previous.get("down_streak"), 0)))
+    degraded_streak = max(0, int(_number(previous.get("degraded_streak"), 0)))
+    if target == "down":
+        down_streak += 1
+        degraded_streak = 0
+    elif target == "degraded":
+        degraded_streak += 1
+        down_streak = 0
+    else:
+        down_streak = 0
+        degraded_streak = 0
+
+    candidate = level
+    if target == "down" and down_streak >= ICON_DOWN_AFTER:
+        candidate = "down"
+    elif target == "degraded" and degraded_streak >= ICON_DEGRADED_AFTER:
+        candidate = "degraded"
+    elif target == "ok":
+        candidate = "ok"
+
+    since = _number(previous.get("since"), moment)
+    last_change = _number(previous.get("last_change"), since)
+    if candidate != level:
+        # Первый реальный вердикт применяем сразу; дальше — не чаще min_gap.
+        blocked = level != "unknown" and (moment - last_change) < max(0.0, float(min_gap))
+        if blocked:
+            candidate = level
+    if candidate != level:
+        level = candidate
+        since = moment
+        last_change = moment
+
+    return {
+        "level": level,
+        "busy": bool(previous.get("busy", False)),
+        "quiet": bool(previous.get("quiet", True)),
+        "since": since,
+        # Служебное: нужно для следующего вызова, панель эти поля не рисует.
+        "down_streak": down_streak,
+        "degraded_streak": degraded_streak,
+        "last_change": last_change,
+    }
+
+
+def derive(
+    snapshot: dict[str, Any],
+    settings: dict[str, Any] | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Пересчитать производные поля снапшота из собранных фактов.
+
+    * ``intent`` — из ``settings.json`` (декларация намерения);
+    * ``icon`` — гистерезис по ``health.level`` плюс ``busy`` из активных задач;
+    * ``vpnOn`` — простой признак «туннель сейчас поднят»;
+    * ``ok`` — грубый итог для шапки: нет ``degraded`` и VPN в нужном состоянии.
+
+    Функция ничего не читает и не пишет: только пересчёт. Диагноз и история
+    появятся в Ф6.
+    """
+    moment = time.time() if now is None else float(now)
+    if isinstance(settings, dict):
+        merge_intent(snapshot, settings)
+
+    intent = snapshot.get("intent") if isinstance(snapshot.get("intent"), dict) else {}
+    health = snapshot.get("health") if isinstance(snapshot.get("health"), dict) else {}
+    vpn = snapshot.get("vpn") if isinstance(snapshot.get("vpn"), dict) else {}
+
+    icon = icon_level(snapshot.get("icon"), str(health.get("level", "unknown")), moment)
+    icon["quiet"] = bool(intent.get("quiet", icon.get("quiet", True)))
+    jobs = snapshot.get("jobs") if isinstance(snapshot.get("jobs"), list) else []
+    icon["busy"] = any(
+        isinstance(job, dict) and job.get("status") == "running" for job in jobs
+    )
+    snapshot["icon"] = icon
+
+    vpn_on = str(vpn.get("state", "")) == "on"
+    snapshot["vpnOn"] = vpn_on
+
+    desired = str(intent.get("desired", "on"))
+    degraded = snapshot.get("degraded") if isinstance(snapshot.get("degraded"), list) else []
+    if desired == "off":
+        ok = not degraded and not vpn_on
+    else:
+        ok = vpn_on and not degraded and icon["level"] in ("ok", "degraded", "unknown")
+    snapshot["ok"] = bool(ok)
+    return snapshot
