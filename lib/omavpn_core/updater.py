@@ -1,0 +1,772 @@
+"""Обновления компонентов и программы (Ф7).
+
+Проверка отвечает на вопрос «что устарело», установка — «поставить и не
+сломать». Обе половины работают через инъектируемые callbacks: в тестах сеть,
+скачивание, установка и проверка запуска подменяются фейками, поэтому ни один
+тест не ходит в сеть и не трогает систему.
+
+Правила (план п.9, G5):
+
+* кэш проверки — ``<state>/updates.json``, период — ``settings.update_check_hours``
+  (по умолчанию 24 ч). Сбойная проверка кэшируется короче, чтобы панель не
+  сутки показывала «нет связи» после одного таймаута;
+* **неизвестная установленная версия не считается устаревшей** (G5): пустая
+  версия — это «неизвестно», а не «старая». Иначе панель вечно предлагала бы
+  обновить компонент, поставленный вручную;
+* установка: скачать → сверить SHA256 (если дайджест известен) → бэкап
+  текущего каталога → установить → проверить запуск ``verify``; любой сбой
+  после бэкапа откатывается к прежней версии.
+
+Модуль ничего не делает при импорте. Реальные ``downloader``/``installer``/
+``verify`` срабатывают только при явном вызове и только в рабочем окружении.
+"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.request
+import zipfile
+from pathlib import Path
+from typing import Any, Callable
+from urllib.parse import urlsplit
+
+from . import __version__ as APP_VERSION
+from . import config, paths, store
+
+__all__ = [
+    "COMPONENTS",
+    "PROGRAM",
+    "UpdateError",
+    "installed_versions",
+    "program_version",
+    "cache_path",
+    "cached",
+    "empty_updates",
+    "check",
+    "update_component",
+    "update_all",
+]
+
+#: Компоненты, которые виджет умеет проверять и ставить. Ключи — контракт API.
+COMPONENTS: dict[str, dict[str, str]] = {
+    "zapret": {"label": "Zapret", "repo": "bol-van/zapret"},
+    "tgws": {"label": "tg-ws-proxy", "repo": "Blazeeers/TgWsProxy"},
+    "xray-core": {"label": "Xray-core", "repo": "XTLS/Xray-core"},
+}
+
+#: Сама программа (плагин + пакет) — отдельный блок в ответе проверки.
+PROGRAM = {
+    "label": "omavpn",
+    "repo": "Blazeeers/VPN-TGWSProxy-Zapret-orchestrate",
+}
+
+_GITHUB_LATEST = "https://api.github.com/repos/{repo}/releases/latest"
+_USER_AGENT = "omavpn-agent"
+_DEFAULT_HOURS = 24
+#: Сбой проверки (GitHub не ответил) держим в кэше 10 минут, а не сутки.
+PARTIAL_TTL = 600
+_DOWNLOAD_TIMEOUT = 60
+_INSTALL_TIMEOUT = 900
+_VERIFY_TIMEOUT = 30
+
+
+class UpdateError(RuntimeError):
+    """Установка не удалась; текст пригоден для отчёта пользователю."""
+
+
+# --------------------------------------------------------------------------- #
+# Версии
+# --------------------------------------------------------------------------- #
+
+
+def _version_key(text: str) -> tuple[int, ...] | None:
+    """Числовая версия кортежем; ``None`` — если это не версия.
+
+    ``v``, регистр и хвостовые нули не важны: ``xray version`` печатает
+    «26.3.27», тег релиза — «v26.3.27», версия из манифеста — «1.11.2.0».
+    """
+    value = str(text or "").strip()
+    if value[:1] in ("v", "V"):
+        value = value[1:]
+    parts: list[int] = []
+    for chunk in value.split("."):
+        digits = ""
+        for char in chunk:
+            if not char.isdigit():
+                break
+            digits += char
+        if not digits:
+            break
+        parts.append(int(digits))
+    if not parts:
+        return None
+    while len(parts) > 1 and parts[-1] == 0:
+        parts.pop()
+    return tuple(parts)
+
+
+def _is_outdated(installed: str, latest: str) -> bool:
+    """Установленная версия старше последней (G5: пустая — не устарела)."""
+    have_raw = str(installed or "").strip()
+    want_raw = str(latest or "").strip()
+    if not have_raw or not want_raw:
+        return False
+    have = _version_key(have_raw)
+    want = _version_key(want_raw)
+    if have is None or want is None:
+        # Неразборчивая установленная версия — «неизвестно», а не «старая».
+        return False
+    return have < want
+
+
+def program_version() -> str:
+    """Версия пакета: ``__version__`` из :mod:`omavpn_core`."""
+    return str(APP_VERSION or "")
+
+
+def _versions_file(path: Path) -> dict[str, str]:
+    """Прочитать ``{"zapret": "1.2", ...}``; битый/чужой файл — пусто."""
+    loaded = store.load_json(path, default=None)
+    if not isinstance(loaded.data, dict):
+        return {}
+    out: dict[str, str] = {}
+    for key, value in loaded.data.items():
+        if isinstance(value, (str, int, float)) and not isinstance(value, bool):
+            text = str(value).strip()
+            if text:
+                out[str(key)] = text
+    return out
+
+
+def installed_versions(
+    root: str | os.PathLike[str] | None = None,
+) -> dict[str, str]:
+    """Установленные версии компонентов — терпимо, без запуска процессов.
+
+    Источники по убыванию приоритета: ``<state>/versions.json``,
+    ``<share>/omavpn/versions.json`` и блок ``installed`` в ``state.json``.
+    Отсутствующий/битый файл не ошибка: версия просто неизвестна.
+    """
+    result = {name: "" for name in COMPONENTS}
+    share = paths.root(root) / ".local" / "share" / "omavpn"
+    sources: list[dict[str, str]] = [
+        _versions_file(paths.state_dir(root) / "versions.json"),
+        _versions_file(share / "versions.json"),
+    ]
+    snapshot = store.load_json(paths.state_path(root), default=None)
+    if isinstance(snapshot.data, dict):
+        known = snapshot.data.get("installed")
+        if isinstance(known, dict):
+            sources.append(
+                {
+                    str(key): str(value)
+                    for key, value in known.items()
+                    if isinstance(value, (str, int, float)) and not isinstance(value, bool)
+                }
+            )
+    aliases = {"tgwsproxy": "tgws", "xray": "xray-core"}
+    for source in sources:
+        for key, value in source.items():
+            name = aliases.get(key, key)
+            if name in result and not result[name] and str(value).strip():
+                result[name] = str(value).strip()
+    return result
+
+
+# --------------------------------------------------------------------------- #
+# Проверка и кэш
+# --------------------------------------------------------------------------- #
+
+
+def cache_path(root: str | os.PathLike[str] | None = None) -> Path:
+    """``<state>/updates.json`` — кэш последней проверки."""
+    return paths.state_dir(root) / "updates.json"
+
+
+def empty_updates() -> dict[str, Any]:
+    """Ответ «ещё не проверялось» в форме контракта."""
+    return {
+        "checked": 0,
+        "outdated": [],
+        "components": {name: {"installed": "", "latest": "", "outdated": False} for name in COMPONENTS},
+        "program": {"installed": program_version(), "latest": "", "outdated": False},
+        "error": "",
+        "cached": False,
+    }
+
+
+def _read_cache(root: str | os.PathLike[str] | None = None) -> dict[str, Any] | None:
+    loaded = store.load_json(cache_path(root), default=None)
+    if not isinstance(loaded.data, dict):
+        return None
+    data = loaded.data
+    if not isinstance(data.get("components"), dict):
+        return None
+    return data
+
+
+def cached(root: str | os.PathLike[str] | None = None) -> dict[str, Any]:
+    """Последняя проверка с диска без сети; пустой кэш — «не проверялось»."""
+    data = _read_cache(root)
+    if data is None:
+        return empty_updates()
+    result = copy.deepcopy(data)
+    result.setdefault("outdated", [])
+    result.setdefault("error", "")
+    result["cached"] = True
+    return result
+
+
+def _hours(value: Any) -> int:
+    if isinstance(value, bool):
+        return _DEFAULT_HOURS
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return _DEFAULT_HOURS
+    return max(0, number)
+
+
+def _fetch_json(url: str) -> Any:
+    """Реальный запрос к GitHub API. Вызывается только при явной проверке."""
+    request = urllib.request.Request(
+        url,
+        headers={"Accept": "application/vnd.github+json", "User-Agent": _USER_AGENT},
+    )
+    with urllib.request.urlopen(request, timeout=20) as response:
+        return json.loads(response.read())
+
+
+def _release_info(repo: str, fetch: Callable[[str], Any]) -> dict[str, str]:
+    """Последний релиз: ``tag/url/sha256/error``; сбой — в ``error``, не исключение."""
+    try:
+        data = fetch(_GITHUB_LATEST.format(repo=repo))
+    except Exception as exc:  # noqa: BLE001 - проверка не должна падать
+        return {"tag": "", "url": "", "sha256": "", "error": f"{type(exc).__name__}: {exc}"}
+    if not isinstance(data, dict):
+        return {"tag": "", "url": "", "sha256": "", "error": "GitHub вернул не объект JSON"}
+    tag = str(data.get("tag_name") or "").strip()
+    if not tag:
+        return {"tag": "", "url": "", "sha256": "", "error": "GitHub вернул пустой тег"}
+    url = ""
+    digest = ""
+    assets = data.get("assets")
+    if isinstance(assets, list):
+        for asset in assets:
+            if not isinstance(asset, dict):
+                continue
+            candidate = str(asset.get("browser_download_url") or "").strip()
+            if not candidate:
+                continue
+            if not url:
+                url = candidate
+            raw_digest = str(asset.get("digest") or "").strip().lower()
+            if raw_digest.startswith("sha256:"):
+                digest = raw_digest.split(":", 1)[1].strip()
+                url = candidate
+                break
+    return {"tag": tag, "url": url, "sha256": digest, "error": ""}
+
+
+def check(
+    now: float | None = None,
+    *,
+    root: str | os.PathLike[str] | None = None,
+    settings: dict[str, Any] | None = None,
+    fetch: Callable[[str], Any] | None = None,
+    installed: dict[str, str] | None = None,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Сверить установленные версии с последними релизами.
+
+    Кэш живёт ``settings.update_check_hours`` часов; ``force=True`` — мимо
+    кэша. ``fetch(url)`` возвращает разобранный JSON релиза; в тестах — фейк.
+    """
+    moment = time.time() if now is None else float(now)
+    settings = settings if isinstance(settings, dict) else config.load_settings(root).data
+    hours = _hours(settings.get("update_check_hours", _DEFAULT_HOURS))
+    cache = _read_cache(root)
+    if not force and cache is not None and hours > 0:
+        checked = cache.get("checked", 0)
+        try:
+            checked_ts = float(checked)
+        except (TypeError, ValueError):
+            checked_ts = 0.0
+        ttl = hours * 3600.0
+        if cache.get("error"):
+            ttl = min(ttl, PARTIAL_TTL)
+        if checked_ts > 0 and 0 <= moment - checked_ts < ttl:
+            result = copy.deepcopy(cache)
+            result.setdefault("outdated", [])
+            result.setdefault("program", {"installed": program_version(), "latest": "", "outdated": False})
+            result.setdefault("error", "")
+            result["cached"] = True
+            return result
+
+    fetcher = fetch or _fetch_json
+    installed = installed if isinstance(installed, dict) else installed_versions(root)
+
+    components: dict[str, dict[str, Any]] = {}
+    outdated: list[str] = []
+    failures: list[str] = []
+    for name, meta in COMPONENTS.items():
+        info = _release_info(meta["repo"], fetcher)
+        have = str(installed.get(name) or "").strip()
+        # G5: пустая/неизвестная версия не считается устаревшей.
+        stale = bool(have) and _is_outdated(have, info["tag"])
+        entry: dict[str, Any] = {
+            "installed": have,
+            "latest": info["tag"],
+            "outdated": stale,
+        }
+        if info["url"]:
+            entry["url"] = info["url"]
+        if info["sha256"]:
+            entry["sha256"] = info["sha256"]
+        if info["error"]:
+            entry["error"] = info["error"]
+            failures.append(f"{name}: {info['error']}")
+        components[name] = entry
+        if stale:
+            outdated.append(name)
+
+    program_info = _release_info(PROGRAM["repo"], fetcher)
+    have = program_version()
+    program = {
+        "installed": have,
+        "latest": program_info["tag"],
+        "outdated": bool(have) and _is_outdated(have, program_info["tag"]),
+    }
+    if program_info["url"]:
+        program["url"] = program_info["url"]
+    if program_info["sha256"]:
+        program["sha256"] = program_info["sha256"]
+    if program_info["error"]:
+        program["error"] = program_info["error"]
+        failures.append(f"program: {program_info['error']}")
+
+    error = ""
+    if not any(item.get("latest") for item in components.values()) and not program_info["tag"]:
+        error = "; ".join(failures[:2]) or "нет ответа GitHub"
+    result = {
+        "checked": moment,
+        "outdated": outdated,
+        "components": components,
+        "program": program,
+        "error": error,
+        "cached": False,
+    }
+    try:
+        store.save_json(cache_path(root), result)
+    except OSError:
+        pass  # кэш — удобство, а не условие работы
+    return result
+
+
+# --------------------------------------------------------------------------- #
+# Установка
+# --------------------------------------------------------------------------- #
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _share_dir(root: str | os.PathLike[str] | None) -> Path:
+    return paths.root(root) / ".local" / "share" / "omavpn"
+
+
+def _work_dir(root: str | os.PathLike[str] | None) -> Path:
+    return paths.ensure_dir(paths.cache_dir(root) / "updates")
+
+
+def _ok(value: Any) -> bool:
+    """Результат callback: словарь с ``ok``, ``None`` (успех) или bool."""
+    if isinstance(value, dict):
+        return bool(value.get("ok", False))
+    if value is None:
+        return True
+    return bool(value)
+
+
+def _detail(value: Any) -> str:
+    if isinstance(value, dict):
+        return str(value.get("error") or value.get("reason") or value.get("message") or "")
+    return ""
+
+
+def _default_download(url: str, dest: Path) -> Path:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    request = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT})
+    with urllib.request.urlopen(request, timeout=_DOWNLOAD_TIMEOUT) as response:
+        with dest.open("wb") as handle:
+            shutil.copyfileobj(response, handle)
+    return dest
+
+
+def _safe_members_zip(archive: zipfile.ZipFile, dest: Path) -> None:
+    root = dest.resolve()
+    for member in archive.infolist():
+        target = (dest / member.filename).resolve()
+        if root not in target.parents and target != root:
+            raise UpdateError(f"небезопасный путь в архиве: {member.filename}")
+    archive.extractall(dest)
+
+
+def _safe_extract_tar(archive: tarfile.TarFile, dest: Path) -> None:
+    root = dest.resolve()
+    for member in archive.getmembers():
+        target = (dest / member.name).resolve()
+        if root not in target.parents and target != root:
+            raise UpdateError(f"небезопасный путь в архиве: {member.name}")
+    archive.extractall(dest)
+
+
+def _install_file(source: Path, target: Path) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(source, target)
+    try:
+        os.chmod(target, 0o755)
+    except OSError:
+        pass
+
+
+def _default_installer(
+    name: str,
+    artifact: Path,
+    root: str | os.PathLike[str] | None,
+) -> dict[str, Any]:
+    """Рабочий установщик: распаковывает артефакт релиза в ``share/omavpn``.
+
+    Программа целиком обновляется официальным ``install.sh``: раскладывать
+    исходники поверх рабочего дерева вручную опаснее, чем позвать установщик.
+    """
+    share = _share_dir(root)
+    if name == "tgws":
+        _install_file(artifact, share / "bin" / "tg-ws-proxy")
+        return {"ok": True, "version": ""}
+    if name == "xray-core":
+        staging = Path(tempfile.mkdtemp(prefix="omavpn-xray-", dir=str(_work_dir(root))))
+        try:
+            with zipfile.ZipFile(artifact) as archive:
+                _safe_members_zip(archive, staging)
+            found = next((path for path in staging.rglob("xray") if path.is_file()), None)
+            if found is None:
+                raise UpdateError("в архиве нет бинарника xray")
+            _install_file(found, share / "bin" / "xray")
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+        return {"ok": True, "version": ""}
+    if name == "zapret":
+        target = share / "zapret"
+        staging = Path(tempfile.mkdtemp(prefix="omavpn-zapret-", dir=str(_work_dir(root))))
+        try:
+            if zipfile.is_zipfile(artifact):
+                with zipfile.ZipFile(artifact) as archive:
+                    _safe_members_zip(archive, staging)
+            else:
+                with tarfile.open(artifact) as archive:
+                    _safe_extract_tar(archive, staging)
+            if target.exists():
+                shutil.rmtree(target)
+            shutil.copytree(staging, target)
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+        return {"ok": True, "version": ""}
+    if name == "program":
+        return _run_project_installer(root)
+    raise UpdateError(f"нет установщика для компонента {name!r}")
+
+
+def _project_root() -> Path:
+    """Корень репозитория omavpn (пакет лежит в ``<root>/lib/omavpn_core``)."""
+    return Path(__file__).resolve().parents[2]
+
+
+def _run_project_installer(root: str | os.PathLike[str] | None) -> dict[str, Any]:
+    script = _project_root() / "install.sh"
+    if not script.is_file():
+        raise UpdateError(f"установщик не найден: {script}")
+    env = dict(os.environ)
+    if root is not None:
+        env["HOME"] = str(paths.root(root))
+    try:
+        done = subprocess.run(
+            ["bash", str(script)],
+            capture_output=True,
+            text=True,
+            timeout=_INSTALL_TIMEOUT,
+            env=env,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise UpdateError(f"{type(exc).__name__}: {exc}") from None
+    if done.returncode != 0:
+        tail = (done.stderr or done.stdout or "").strip()[-400:]
+        raise UpdateError(tail or f"install.sh: код {done.returncode}")
+    return {"ok": True, "version": ""}
+
+
+def _default_verify(
+    name: str,
+    root: str | os.PathLike[str] | None,
+) -> bool:
+    """Проверка запуска после установки: бинарь отвечает, пакет импортируется."""
+    share = _share_dir(root)
+    if name == "xray-core":
+        binary = share / "bin" / "xray"
+        return _binary_answers(binary, ["version"])
+    if name == "tgws":
+        binary = share / "bin" / "tg-ws-proxy"
+        return binary.is_file() and os.access(binary, os.X_OK)
+    if name == "zapret":
+        return (share / "zapret").exists()
+    if name == "program":
+        lib = str(Path(__file__).resolve().parents[1])
+        env = dict(os.environ)
+        env["PYTHONPATH"] = lib + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+        try:
+            done = subprocess.run(
+                [sys.executable, "-c", "import omavpn_core"],
+                capture_output=True,
+                timeout=_VERIFY_TIMEOUT,
+                env=env,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        return done.returncode == 0
+    return False
+
+
+def _binary_answers(binary: Path, args: list[str]) -> bool:
+    if not binary.is_file() or not os.access(binary, os.X_OK):
+        return False
+    try:
+        done = subprocess.run(
+            [str(binary), *args],
+            capture_output=True,
+            timeout=_VERIFY_TIMEOUT,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return done.returncode == 0
+
+
+def _default_backup(name: str, root: str | os.PathLike[str] | None) -> Path | None:
+    """Копия рабочего каталога перед установкой; нет каталога — бэкапа нет."""
+    source = _share_dir(root)
+    if not source.is_dir():
+        return None
+    target = _work_dir(root) / f"backup-{name}-{int(time.time())}"
+    shutil.copytree(source, target)
+    return target
+
+
+def _default_restore(
+    name: str,
+    backup: Path | None,
+    root: str | os.PathLike[str] | None,
+) -> bool:
+    if backup is None or not Path(backup).is_dir():
+        return False
+    target = _share_dir(root)
+    if target.exists():
+        shutil.rmtree(target)
+    shutil.copytree(backup, target)
+    return True
+
+
+def _failure(
+    name: str,
+    reason: str,
+    *,
+    failed: list[str] | None = None,
+    rolled_back: list[str] | None = None,
+) -> dict[str, Any]:
+    return {
+        "ok": False,
+        "updated": [],
+        "failed": list(failed or []) + [name],
+        "rolled_back": list(rolled_back or []),
+        "errors": {name: reason},
+    }
+
+
+def update_component(
+    name: str,
+    *,
+    root: str | os.PathLike[str] | None = None,
+    installer: Callable[..., Any] | None = None,
+    downloader: Callable[..., Any] | None = None,
+    verify: Callable[..., Any] | None = None,
+    backup: Callable[..., Any] | None = None,
+    restore: Callable[..., Any] | None = None,
+    url: str | None = None,
+    sha256: str | None = None,
+) -> dict[str, Any]:
+    """Скачать и поставить один компонент (или ``program``) с откатом.
+
+    Callbacks вызываются позиционно: ``downloader(url, dest)``,
+    ``backup(name, root)``, ``installer(name, artifact, root)``,
+    ``verify(name, root)``, ``restore(name, backup, root)``. Возврат callback'ов
+    приводится через :func:`_ok`; причина — из ``error``/``reason``/``message``.
+    """
+    name = str(name or "").strip()
+    if name not in COMPONENTS and name != "program":
+        return _failure(name or "?", f"неизвестный компонент: {name!r}")
+
+    if url is None or sha256 is None:
+        snapshot = cached(root)
+        source = snapshot.get("components", {}).get(name)
+        if not isinstance(source, dict):
+            source = snapshot.get("program") if name == "program" else None
+        source = source if isinstance(source, dict) else {}
+        if url is None:
+            url = str(source.get("url") or "")
+        if sha256 is None:
+            sha256 = str(source.get("sha256") or "")
+    if not url:
+        return _failure(name, "нет адреса загрузки: сначала выполните проверку обновлений")
+
+    suffix = Path(urlsplit(url).path).suffix or ".bin"
+    artifact = _work_dir(root) / f"{name}{suffix}"
+    download = downloader or _default_download
+    try:
+        downloaded = download(url, artifact)
+    except Exception as exc:  # noqa: BLE001 - сбой загрузки в отчёт
+        return _failure(name, f"загрузка: {type(exc).__name__}: {exc}")
+    if isinstance(downloaded, dict):
+        downloaded = downloaded.get("path") or artifact
+    path = Path(downloaded) if downloaded is not None else artifact
+    if not path.is_file():
+        return _failure(name, f"артефакт не скачан: {path}")
+
+    if sha256:
+        actual = _sha256_file(path)
+        if actual.lower() != str(sha256).strip().lower():
+            # Хеш скачанного не совпал — установку не начинаем вовсе.
+            return _failure(name, f"sha256 не совпал: ожидалось {sha256}, получено {actual}")
+
+    backup_path: Any = None
+    try:
+        backup_path = (backup or _default_backup)(name, root)
+    except Exception as exc:  # noqa: BLE001 - без бэкапа установку не начинаем
+        return _failure(name, f"бэкап: {type(exc).__name__}: {exc}")
+
+    install = installer or _default_installer
+    try:
+        installed = install(name, path, root)
+    except Exception as exc:  # noqa: BLE001 - откат ниже
+        reason = f"установка: {type(exc).__name__}: {exc}"
+        return _rollback(name, reason, backup_path, root, restore)
+
+    if not _ok(installed):
+        reason = _detail(installed) or "установщик вернул ошибку"
+        return _rollback(name, reason, backup_path, root, restore)
+
+    check_run = verify or _default_verify
+    try:
+        alive = check_run(name, root)
+    except Exception as exc:  # noqa: BLE001 - «не запустилось» тоже провал
+        reason = f"проверка запуска: {type(exc).__name__}: {exc}"
+        return _rollback(name, reason, backup_path, root, restore)
+
+    if not _ok(alive):
+        return _rollback(
+            name, _detail(alive) or "новая версия не прошла проверку запуска", backup_path, root, restore
+        )
+
+    return {
+        "ok": True,
+        "updated": [name],
+        "failed": [],
+        "rolled_back": [],
+        "errors": {},
+    }
+
+
+def _rollback(
+    name: str,
+    reason: str,
+    backup_path: Any,
+    root: str | os.PathLike[str] | None,
+    restore: Callable[..., Any] | None,
+) -> dict[str, Any]:
+    """Вернуть прежнюю версию; честно сказать, удалось ли это."""
+    rolled: list[str] = []
+    if backup_path is not None:
+        try:
+            restored = (restore or _default_restore)(name, backup_path, root)
+        except Exception:  # noqa: BLE001 - об ошибке отката сообщим в причине
+            restored = False
+        if _ok(restored):
+            rolled.append(name)
+        else:
+            reason += "; откат не удался"
+    return _failure(name, reason, rolled_back=rolled)
+
+
+def update_all(
+    *,
+    root: str | os.PathLike[str] | None = None,
+    fetch: Callable[[str], Any] | None = None,
+    installer: Callable[..., Any] | None = None,
+    downloader: Callable[..., Any] | None = None,
+    verify: Callable[..., Any] | None = None,
+    backup: Callable[..., Any] | None = None,
+    restore: Callable[..., Any] | None = None,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Поставить всё устаревшее: компоненты из ``outdated`` и программу.
+
+    Ничего не устарело — пустой успешный отчёт. Нет связи и ни одного
+    известного обновления — ``ok=False`` с текстом ошибки, а не ложное
+    «всё актуально».
+    """
+    info = check(root=root, fetch=fetch, force=force)
+    names = [str(name) for name in info.get("outdated") or [] if name in COMPONENTS]
+    program = info.get("program") if isinstance(info.get("program"), dict) else {}
+    if program.get("outdated"):
+        names.append("program")
+
+    result: dict[str, Any] = {
+        "ok": True,
+        "updated": [],
+        "failed": [],
+        "rolled_back": [],
+        "errors": {},
+    }
+    if not names:
+        if info.get("error"):
+            result["ok"] = False
+            result["errors"]["fetch"] = str(info["error"])
+        return result
+
+    for name in names:
+        single = update_component(
+            name,
+            root=root,
+            installer=installer,
+            downloader=downloader,
+            verify=verify,
+            backup=backup,
+            restore=restore,
+        )
+        result["updated"].extend(single.get("updated") or [])
+        result["failed"].extend(single.get("failed") or [])
+        result["rolled_back"].extend(single.get("rolled_back") or [])
+        result["errors"].update(single.get("errors") or {})
+    result["ok"] = not result["failed"]
+    return result
