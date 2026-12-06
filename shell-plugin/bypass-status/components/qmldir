@@ -11,6 +11,8 @@ ServiceRow 1.0 ServiceRow.qml
 HealthList 1.0 HealthList.qml
 ActivityList 1.0 ActivityList.qml
 UpdatesCard 1.0 UpdatesCard.qml
+TelegramCard 1.0 TelegramCard.qml
+PanicButton 1.0 PanicButton.qml
 VpnCard 1.0 VpnCard.qml
 ServerList 1.0 ServerList.qml
 ProfileCard 1.0 ProfileCard.qml
