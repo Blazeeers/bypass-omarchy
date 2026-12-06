@@ -114,6 +114,12 @@ Item {
   readonly property real baseW: 640
   readonly property real s: width / baseW
 
+  // Шрифт масштабируется вместе с блоками, но не ниже пола читаемости:
+  // иначе на узкой панели подписи вылезают за коробки и режутся в многоточия.
+  readonly property real fBody: Math.max(10, Style.font.body * root.s)
+  readonly property real fBodySmall: Math.max(9, Style.font.bodySmall * root.s)
+  readonly property real fCaption: Math.max(9, Style.font.caption * root.s)
+
   // --- действия --------------------------------------------------------
   property string note: ""
   // В превью действия не идут к агенту: просим хозяина переключить состояние.
@@ -191,23 +197,24 @@ Item {
     width: root.width
     spacing: 8 * root.s
 
-    Lane { idx: 0; pathName: "direct"; title: "Напрямую"; chipLabel: "Прямой путь"
+    Lane { idx: 0; pathName: "direct"; title: "Напрямую"; chipLabel: "Прямо"
            chipEnabled: false; tone: root.directColor; on: true
            sub: "↓ " + root.fmtRate(root.traffic.rx) + "  ↑ " + root.fmtRate(root.traffic.tx) }
-    Lane { idx: 1; pathName: "dpi"; title: "Через обход DPI"
-           chipLabel: root.zapretOn ? "Выключить обход" : "Включить обход"
+    Lane { idx: 1; pathName: "dpi"; title: "Обход DPI"
+           chipLabel: root.zapretOn ? "Обход вкл" : "Обход выкл"
            tone: root.dpiColor; on: root.zapretOn
-           sub: root.zapretOn ? "обход DPI включён" : "выключен"
+           sub: root.zapretOn ? "включён" : "выключен"
            onChipTapped: root.toggleZapret() }
-    Lane { idx: 2; pathName: "vpn"; title: "Через VPN"
-           chipLabel: root.vpnOn ? "Отключить VPN" : "Подключить VPN"
+    Lane { idx: 2; pathName: "vpn"; title: "VPN"
+           chipLabel: root.vpnOn ? "VPN вкл" : "VPN выкл"
            tone: root.accent; on: root.vpnOn
-           sub: root.vpnOn ? root.vpnMech : "не подключён"
+           sub: root.vpnOn ? (root.vpnMode === "tun" ? "туннель TUN" : "прокси")
+                           : "не подключён"
            onChipTapped: root.toggleVpn() }
-    Lane { idx: 3; pathName: "tgws"; title: "tg-ws-proxy"
-           chipLabel: root.tgwsOn ? "Отключить мост" : "Включить tg-ws-proxy"
+    Lane { idx: 3; pathName: "tgws"; title: "tg-ws"
+           chipLabel: root.tgwsOn ? "tg-ws вкл" : "tg-ws выкл"
            tone: root.tgwsColor; on: root.tgwsOn
-           sub: root.tgwsOn ? "локальный мост Telegram" : "выключен"
+           sub: root.tgwsOn ? "локальный мост" : "выключен"
            onChipTapped: root.toggleTgws() }
   }
 
@@ -227,14 +234,14 @@ Item {
         Rectangle { width: 8 * root.s; height: 8 * root.s; radius: width / 2
                     anchors.verticalCenter: parent.verticalCenter; color: root.directColor }
         Text { text: "Компьютер"; color: root.foreground; font.bold: true
-               font.family: root.fontFamily; font.pixelSize: Style.font.body
+               font.family: root.fontFamily; font.pixelSize: root.fBody
                anchors.verticalCenter: parent.verticalCenter }
       }
       Text { width: parent.width; text: "весь исходящий трафик"; color: root.dim
-             font.family: root.fontFamily; font.pixelSize: Style.font.caption
+             font.family: root.fontFamily; font.pixelSize: root.fCaption
              wrapMode: Text.WordWrap }
       Text { width: parent.width; text: "маршрут по умолчанию"; color: root.dim
-             font.family: root.fontFamily; font.pixelSize: Style.font.caption
+             font.family: root.fontFamily; font.pixelSize: root.fCaption
              wrapMode: Text.WordWrap }
     }
   }
@@ -259,7 +266,7 @@ Item {
                       anchors.verticalCenter: parent.verticalCenter
                       color: root.pathColor(modelData.p, true) }
           Text { text: modelData.t; color: root.dim; font.family: root.fontFamily
-                 font.pixelSize: Style.font.caption; anchors.verticalCenter: parent.verticalCenter }
+                 font.pixelSize: root.fCaption; anchors.verticalCenter: parent.verticalCenter }
         }
       }
     }
@@ -269,11 +276,11 @@ Item {
           + "TUN — интерфейс VPN-ветки (" + root.tunIface + "): в нём трафик уходит на VPN-сервер. "
           + "▸ — категория сайтов, клик раскрывает домены. "
           + "▣ — активный профиль (набор доменов) в своей ветке."
-      color: root.dim; font.family: root.fontFamily; font.pixelSize: Style.font.caption
+      color: root.dim; font.family: root.fontFamily; font.pixelSize: root.fCaption
       wrapMode: Text.WordWrap
     }
     Text { width: parent.width; text: root.note; color: root.dim; visible: text !== ""
-           font.family: root.fontFamily; font.pixelSize: Style.font.caption; wrapMode: Text.WordWrap }
+           font.family: root.fontFamily; font.pixelSize: root.fCaption; wrapMode: Text.WordWrap }
   }
 
   implicitHeight: footer.y + footer.implicitHeight + 6 * root.s
@@ -406,7 +413,7 @@ Item {
       border.color: lane.on ? Qt.rgba(lane.tone.r, lane.tone.g, lane.tone.b, 0.6) : root.hairline
       Text { anchors.centerIn: parent; width: parent.width - 10 * root.s
              text: lane.chipLabel; color: lane.on ? lane.tone : root.dim
-             font.family: root.fontFamily; font.pixelSize: Style.font.caption
+             font.family: root.fontFamily; font.pixelSize: root.fCaption
              elide: Text.ElideRight; horizontalAlignment: Text.AlignHCenter }
       MouseArea { anchors.fill: parent; enabled: lane.chipEnabled; cursorShape: Qt.PointingHandCursor
                   onClicked: lane.chipTapped() }
@@ -429,13 +436,13 @@ Item {
                       anchors.verticalCenter: parent.verticalCenter
                       color: lane.on ? lane.tone : root.dim }
           Text { text: lane.title; color: lane.on ? root.foreground : root.dim
-                 font.bold: true; font.family: root.fontFamily; font.pixelSize: Style.font.bodySmall
+                 font.bold: true; font.family: root.fontFamily; font.pixelSize: root.fBodySmall
                  anchors.verticalCenter: parent.verticalCenter; elide: Text.ElideRight
-                 width: parent.width - 20 * root.s }
+                 width: parent.width - 8 * root.s - parent.spacing }
         }
         Text { width: parent.width; text: lane.sub; visible: text !== ""
                color: root.dim; font.family: root.fontFamily
-               font.pixelSize: Style.font.caption; elide: Text.ElideRight }
+               font.pixelSize: root.fCaption; elide: Text.ElideRight }
       }
     }
 
@@ -450,43 +457,75 @@ Item {
       Column {
         anchors.left: parent.left; anchors.right: parent.right
         anchors.verticalCenter: parent.verticalCenter
-        anchors.leftMargin: Style.space(9); anchors.rightMargin: Style.space(6)
+        // Отступы тоже поджимаются вместе с коробкой, чтобы тексту осталось место.
+        anchors.leftMargin: Math.max(4, 9 * root.s)
+        anchors.rightMargin: Math.max(3, 6 * root.s)
         spacing: root.itemGap * root.s
         Repeater {
           model: lane.destItems
           delegate: Item {
+            id: destRow
             required property var modelData
             readonly property bool isCategory: !modelData.summary && modelData.isProfile !== true
                                                 && modelData.domains !== undefined
                                                 && modelData.domains.length > 0
             readonly property bool isDomainRow: modelData.isDomainRow === true
+            readonly property bool hasBadge: !isDomainRow && Number(modelData.count || 0) > 0
+            readonly property real indent: isDomainRow ? 12 * root.s : 0
+            readonly property real dotW: (isDomainRow ? 6 : 7) * root.s
+            // Слот под маркер: цветная точка пути или «▣» профиля.
+            readonly property real glyphW: modelData.isProfile === true
+                                           ? Math.max(dotW, root.fCaption) : dotW
+            readonly property real gap: 4 * root.s
             width: parent ? parent.width : 0
             height: root.itemH * root.s
-            Row {
-              x: isDomainRow ? 12 * root.s : 0
+
+            Rectangle { visible: modelData.isProfile !== true
+                        x: destRow.indent
+                        width: destRow.dotW; height: width; radius: width / 2
+                        anchors.verticalCenter: parent.verticalCenter
+                        color: root.pathColor(String(modelData.path || "direct"), lane.on) }
+            Text { visible: modelData.isProfile === true; text: "▣"
+                   x: destRow.indent; width: destRow.glyphW
+                   color: root.pathColor(String(modelData.path || "direct"), lane.on)
+                   font.family: root.fontFamily; font.pixelSize: root.fCaption
+                   anchors.verticalCenter: parent.verticalCenter
+                   elide: Text.ElideRight }
+            // Шеврон раскрытия — крайний справа.
+            Text { id: chevron; visible: destRow.isCategory
+                   text: modelData.expanded === true ? "▾" : "▸"
+                   color: root.dim
+                   font.family: root.fontFamily; font.pixelSize: root.fCaption
+                   anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter }
+            // Счётчик — отдельный бейдж, а не «Label · 12» внутри строки.
+            Rectangle {
+              id: badge
+              visible: destRow.hasBadge
+              anchors.right: chevron.visible ? chevron.left : parent.right
+              anchors.rightMargin: (chevron.visible ? destRow.gap : 0) + 2 * root.s
               anchors.verticalCenter: parent.verticalCenter
-              spacing: 6 * root.s
-              Rectangle { visible: !modelData.isProfile
-                          width: (isDomainRow ? 6 : 7) * root.s
-                          height: (isDomainRow ? 6 : 7) * root.s; radius: width / 2
-                          anchors.verticalCenter: parent.verticalCenter
-                          color: root.pathColor(String(modelData.path || "direct"), lane.on) }
-              Text { visible: modelData.isProfile; text: "▣"
-                     color: root.pathColor(String(modelData.path || "direct"), lane.on)
-                     font.family: root.fontFamily; font.pixelSize: Style.font.caption
-                     anchors.verticalCenter: parent.verticalCenter }
-              Text { text: String(modelData.label || "")
-                       + (Number(modelData.count || 0) > 0 ? " · " + Number(modelData.count) : "")
-                     color: isDomainRow ? root.dim : (lane.on ? root.foreground : root.dim)
-                     font.bold: modelData.isProfile === true
-                     font.family: root.fontFamily; font.pixelSize: Style.font.caption
-                     anchors.verticalCenter: parent.verticalCenter
-                     elide: Text.ElideRight
-                     width: (root.baseW - root.destLeft - (isCategory ? 58 : 44)) * root.s }
-              Text { visible: isCategory; text: modelData.expanded === true ? "▾" : "▸"
-                     color: root.dim
-                     font.family: root.fontFamily; font.pixelSize: Style.font.caption
-                     anchors.verticalCenter: parent.verticalCenter }
+              width: badgeText.implicitWidth + 6 * root.s
+              height: Math.max(10 * root.s, root.fCaption + 3)
+              radius: height / 2
+              color: lane.on ? Qt.rgba(lane.tone.r, lane.tone.g, lane.tone.b, 0.16)
+                             : Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.08)
+              Text { id: badgeText; anchors.centerIn: parent
+                     text: String(Number(modelData.count || 0))
+                     color: lane.on ? lane.tone : root.dim
+                     font.family: root.fontFamily; font.pixelSize: root.fCaption }
+            }
+            // Подпись занимает ровно остаток строки: между маркером и бейджем/шевроном.
+            Text {
+              x: destRow.indent + destRow.glyphW + destRow.gap
+              width: Math.max(0, parent.width - x
+                              - (badge.visible ? badge.width + destRow.gap : 0)
+                              - (chevron.visible ? chevron.implicitWidth + destRow.gap : 0))
+              text: String(modelData.label || "")
+              color: destRow.isDomainRow ? root.dim : (lane.on ? root.foreground : root.dim)
+              font.bold: modelData.isProfile === true
+              font.family: root.fontFamily; font.pixelSize: root.fCaption
+              anchors.verticalCenter: parent.verticalCenter
+              elide: Text.ElideRight
             }
             MouseArea {
               anchors.fill: parent; cursorShape: Qt.PointingHandCursor
@@ -505,7 +544,7 @@ Item {
           }
         }
         Text { visible: lane.destItems.length === 0; text: "—"; color: root.dim
-               font.family: root.fontFamily; font.pixelSize: Style.font.caption }
+               font.family: root.fontFamily; font.pixelSize: root.fCaption }
       }
     }
   }
