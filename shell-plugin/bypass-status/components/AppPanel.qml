@@ -24,6 +24,8 @@ KeyboardPanel {
 
   // Демо-данные профилей: если заданы, вкладка «Профили» работает без агента.
   property var profilesPreview: null
+  // Демо-данные истории: { rows, summary, history_summary }.
+  property var historyPreview: null
   // Демо-данные настроек: { presets, active, settings } вместо preset.state.
   property var settingsPreview: null
   // Мастер: автоматически поверх панели при wizard.needed или по кнопке.
@@ -33,7 +35,7 @@ KeyboardPanel {
   signal closed()
   signal settingsRequested()
 
-  readonly property int settingsIndex: 2
+  readonly property int settingsIndex: 3
   readonly property bool wizardNeeded: root.snapshot !== null
     && root.snapshot !== undefined
     && root.snapshot.wizard !== null && root.snapshot.wizard !== undefined
@@ -41,14 +43,19 @@ KeyboardPanel {
   readonly property var tabs: [
     { id: "dashboard", label: "Главная" },
     { id: "profiles", label: "Профили" },
+    { id: "history", label: "История" },
     { id: "settings", label: "Настройки" }
   ]
-  readonly property var pages: [root.dashboardPage, root.profilesPage, root.settingsPage]
+  readonly property var pages: [root.dashboardPage, root.profilesPage, root.historyPage,
+                                root.settingsPage]
   readonly property Component dashboardPage: Component {
     DashboardPage { snapshot: root.snapshot }
   }
   readonly property Component profilesPage: Component {
     ProfilesPage { previewModel: root.profilesPreview }
+  }
+  readonly property Component historyPage: Component {
+    HistoryPage { snapshot: root.snapshot; previewModel: root.historyPreview }
   }
   readonly property Component settingsPage: Component {
     SettingsPage {
@@ -84,7 +91,8 @@ KeyboardPanel {
     onTextKey: function(text) {
       if (text === "1") root.selectTab(0)
       else if (text === "2") root.selectTab(1)
-      else if (text === "3") root.selectTab(root.settingsIndex)
+      else if (text === "3") root.selectTab(2)
+      else if (text === "4") root.selectTab(root.settingsIndex)
     }
   }
 
