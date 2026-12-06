@@ -283,6 +283,14 @@ Item {
         out.push({ label: String(pr.name || pr.id || ""), count: Number(pr.count || 0),
                    path: pp, isProfile: true, domains: pr.domains })
       }
+      // Не раздуваем ветку: показываем первые MAXI, остальное — «+N ещё».
+      var MAXI = 7
+      if (out.length > MAXI) {
+        var hidden = out.length - (MAXI - 1)
+        out = out.slice(0, MAXI - 1)
+        out.push({ label: "+" + hidden + " ещё", count: 0, path: lane.pathName,
+                   isProfile: false, summary: true, targetRef: null })
+      }
       return out
     }
 

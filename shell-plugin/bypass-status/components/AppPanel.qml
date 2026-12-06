@@ -32,7 +32,6 @@ KeyboardPanel {
   property bool wizardOpen: false
   property bool wizardDismissed: false
 
-  signal closed()
   signal settingsRequested()
 
   readonly property int settingsIndex: 4
