@@ -143,4 +143,15 @@ echo "==> Статус: $(systemctl is-active "$ZAPRET_SERVICE")"
 pgrep -a "$NFQWS_BIN" || echo "$NFQWS_BIN НЕ запущен"
 echo "==> nozapret (исключения):"
 nft list set inet zapret nozapret 2>/dev/null | sed -n '1,12p' || ipset list nozapret 2>/dev/null | head -12 || true
+
+# Автоподбор стратегии — только для zapret2: у него есть blockcheck2 и маркеры
+# <HOSTLIST>. Отключается через ZAPRET2_STRATEGY_INSTALL=0 (например, когда
+# стратегией управляют вручную).
+if [ "${ZAPRET_VERSION:-}" = 2 ] && [ "${ZAPRET2_STRATEGY_INSTALL:-1}" = 1 ] \
+   && [ -f "$_HERE/zapret2-strategy-install.sh" ]; then
+  echo "==> Автоподбор стратегии zapret2 (таймер + NM-хук)"
+  bash "$_HERE/zapret2-strategy-install.sh" \
+    || echo "[!] автоподбор не установился — повтори вручную: sudo bash $_HERE/zapret2-strategy-install.sh"
+fi
+
 echo "==> Готово"

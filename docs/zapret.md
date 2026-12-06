@@ -233,6 +233,48 @@ systemctl show -p KillMode zapret-autotune.service zapret-autotune-rescan.servic
 Если в выводе `control-group` — переустанови автотюн
 (`sudo bash zapret/zapret-autotune-install.sh`) и сделай `systemctl daemon-reload`.
 
+## Автоподбор стратегии zapret2 (`zapret2-strategy`)
+
+Для zapret2 есть отдельный автоматический подборщик: `zapret/zapret2-strategy.sh`
+(устанавливается `zapret2-strategy-install.sh`, а также сам из `zapret-setup.sh`
+при наличии `/opt/zapret2`). Он не перебирает встроенные пресеты, а гоняет
+штатный `blockcheck2.sh` и переносит найденные аргументы в `NFQWS2_OPT`.
+
+- **Сеть.** `WAN` — физический выход (туннели/мосты пропускаются), ключ сети:
+  `wifi-<SSID>`, иначе `net-<iface>-<MAC шлюза>`. Кэш:
+  `/var/lib/omavpn/zapret2-strategy/<ключ>.conf` (+ `.opt` с применённым телом).
+- **Кэш-хит.** Если стратегия из кэша совпадает с текущим `NFQWS2_OPT` и прямые
+  проверки проходят — сервис не перезапускается, выход 0.
+- **Подбор.** Бэкап `/opt/zapret2/config` в `backup-<ts>`, остановка
+  `zapret2.service`, `BATCH=1 TEST=standard DOMAINS="youtube.com googlevideo.com"
+  IPVS=4 SCANLEVEL=veryquick REPEATS=1 PARALLEL=0 CURL_OPT="--interface $WAN"`
+  (таймаут 540 с). VPN и TUN не трогаются: тестовый трафик идёт через WAN
+  привязкой `--interface`.
+- **Применение.** Из строки `working strategy found` берётся стратегия с
+  максимальным покрытием (`* COVERAGE`), в неё вставляется маркер
+  `<HOSTLIST>` (tcp) или `<HOSTLIST_NOAUTO>` (udp/quic); заменяется только
+  сегмент того же протокола, остальные строки конфига остаются дефолтными.
+- **Проверка результата.** `curl -4 --interface $WAN` → youtube.com = 200,
+  redirector.googlevideo.com/generate_204 = 204, кусок видео ≥ 150 КиБ.
+  Плюс сервис активен, `nfqws2` запущен, в nft есть `queue … 300`.
+- **Провал.** Конфиг восстанавливается из бэкапа, `zapret2.service` всегда
+  поднимается (в том числе по трапу на INT/TERM/EXIT и по таймауту blockcheck),
+  в кэш пишется `no-strategy` с TTL 6 ч, код возврата 3.
+
+Запуск: `systemd`-таймер `zapret2-strategy.timer` (`OnBootSec=90s`,
+`OnUnitInactiveSec=30min`, `RandomizedDelaySec=120`) и NM-хук
+`/etc/NetworkManager/dispatcher.d/90-zapret2-strategy` на `up` /
+`connectivity-change`. Старый хук `90-zapret-autotune` (стратегии zapret1)
+установщик переименовывает в `.disabled`.
+
+```bash
+sudo zapret2-strategy run|rescan
+sudo zapret2-strategy show
+```
+
+Лог: `/var/log/zapret2-strategy.log`, последний вывод blockcheck —
+`/var/lib/omavpn/zapret2-strategy/last-blockcheck.log`.
+
 ## Глубокий подбор (`blockcheck`)
 
 `zapret/zapret-blockcheck.sh` запускает штатный `/opt/zapret/blockcheck.sh`

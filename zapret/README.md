@@ -18,6 +18,8 @@
 | `zapret-env.sh` | подключается | выбор версии zapret и общих путей/переменных |
 | `zapret-autotune` | от root (сервис) | подбор/применение стратегии, кэш по сетям, откат на VPN |
 | `zapret-autotune-install.sh` | `sudo bash` | установка сервиса, таймера, NM-хука |
+| `zapret2-strategy.sh` | от root (сервис) | автоподбор рабочей стратегии штатным `blockcheck2.sh`, кэш по сети |
+| `zapret2-strategy-install.sh` | `sudo bash` | установка юнитов таймера и NM-хука автоподбора |
 | `zapret-blockcheck.sh` | `sudo bash` | глубокий перебор штатным `blockcheck(2).sh` |
 | `zapret-setup.sh` | `sudo bash` | базовый конфиг zapret + исключение серверов omavpn |
 | `zapret-hostlist.sh` | `sudo bash` | режим hostlist + списки Discord/YouTube |
@@ -29,7 +31,17 @@
 yay -S zapret-git            # или установка zapret2 (bol-van/zapret2)
 sudo bash zapret-setup.sh
 sudo bash zapret-hostlist.sh
-sudo bash zapret-autotune-install.sh
+sudo bash zapret-autotune-install.sh   # (по желанию) watchdog zapret1-эпохи
+```
+
+Автоподбор стратегии **zapret2** (blockcheck2 → `NFQWS2_OPT`, кэш по сети,
+таймер + NM-хук) ставится сам из `zapret-setup.sh` для версии 2; отключается
+через `ZAPRET2_STRATEGY_INSTALL=0` или запуском вручную:
+
+```bash
+sudo bash zapret2-strategy-install.sh
+sudo zapret2-strategy rescan
+sudo zapret2-strategy show
 ```
 
 Управление:
