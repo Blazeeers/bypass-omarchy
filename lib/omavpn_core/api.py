@@ -20,9 +20,10 @@
 ``discord.via``): сеть и установка инъектируются, тесты работают на фейках.
 Ф7b добавляет два чтения: ``telegram.config`` (готовый конфиг Telegram, секрет
 MTProto маскируется) и ``app.uninstall_plan`` (только список путей, без
-удаления). Всё, что относится к Ф8+, по-прежнему возвращает честную заглушку
-``{"ok": false, "error": "not_implemented"}``: агент не должен делать вид, что
-умеет то, чего ещё нет.
+удаления). Ф8 закрывает последние методы (:data:`STUB_METHODS` пуст):
+``health.get``, ``refilter.*``, ``route.*``, ``telegram.mode``, ``tgws.*``,
+``zapret.*`` и ``wizard.test`` — тонкими обёртками :mod:`actions`; в тестах
+подменяются ``run_omavpn``/systemctl, живые службы не трогаются.
 """
 
 from __future__ import annotations
@@ -36,6 +37,7 @@ from pathlib import Path
 from typing import Any
 
 from . import (
+    actions,
     checks,
     config,
     diagnose,
@@ -76,34 +78,10 @@ ERROR_CODES = {
 
 _STUB_RESULT = {"ok": False, "error": "not_implemented"}
 
-#: Методы будущих фаз. Пока — заглушка, но имя уже занято контрактом.
-STUB_METHODS = frozenset(
-    {
-        # чтение (Ф1/Ф6)
-        "health.get",
-        # сервисы (Ф1/Ф4)
-        "zapret.start",
-        "zapret.stop",
-        "zapret.restart",
-        "zapret.set",
-        "zapret.rescan",
-        "tgws.start",
-        "tgws.restart",
-        "refilter.on",
-        "refilter.off",
-        "refilter.update",
-        # маршруты (Ф1)
-        "route.set",
-        "route.unset",
-        "route.audit",
-        "route.audit_apply",
-        "telegram.mode",
-        # профили (Ф3) реализованы в profiles.py и сюда не входят.
-        # сценарии (Ф5) реализованы в presets.py и сюда не входят.
-        # мастер (Ф5) реализован в wizard.py; вне его — только wizard.test.
-        "wizard.test",
-    }
-)
+#: Методы будущих фаз. Ф8 закрыл список: заглушек не осталось. Механизм
+#: сохранён, чтобы контракт «имя занято, но не реализовано» был явным, если
+#: появится новая группа.
+STUB_METHODS: frozenset[str] = frozenset()
 
 
 def not_implemented() -> dict[str, Any]:
@@ -122,6 +100,30 @@ WIZARD_METHODS = frozenset(
         "wizard.skip",
         "wizard.finish",
         "wizard.reset",
+    }
+)
+
+#: Ф8: действия через :mod:`actions`. Валидация — здесь (``invalid_params``),
+#: сама команда — в обёртке; живые службы тесты не трогают.
+SERVICE_METHODS = frozenset(
+    {
+        "health.get",
+        "refilter.on",
+        "refilter.off",
+        "refilter.update",
+        "route.set",
+        "route.unset",
+        "route.audit",
+        "route.audit_apply",
+        "telegram.mode",
+        "tgws.start",
+        "tgws.restart",
+        "zapret.start",
+        "zapret.stop",
+        "zapret.restart",
+        "zapret.set",
+        "zapret.rescan",
+        "wizard.test",
     }
 )
 
@@ -412,6 +414,80 @@ class Api:
             raise RpcError(ERROR_CODES["invalid_params"], str(exc)) from None
         state.save_state(current, self.root)
         return result
+
+    # --- службы, маршруты и мастер (Ф8) -----------------------------------
+    @staticmethod
+    def _route_domain(params: dict[str, Any]) -> str:
+        """Домен из ``domain`` с защитой от аргумента-опции (``-…``)."""
+        try:
+            return actions._domain_arg(params.get("domain"))
+        except ValueError as exc:
+            raise RpcError(ERROR_CODES["invalid_params"], str(exc)) from None
+
+    @staticmethod
+    def _text_param(params: dict[str, Any], *keys: str, limit: int = 200) -> str:
+        """Необязательная строка: не строка — ``invalid_params``."""
+        for key in keys:
+            if key not in params:
+                continue
+            value = params[key]
+            if not isinstance(value, str):
+                raise RpcError(
+                    ERROR_CODES["invalid_params"], f"{key} должен быть строкой"
+                )
+            return value.strip()[:limit]
+        return ""
+
+    def _service_call(self, method: str, params: dict[str, Any]) -> Any:
+        """Ф8: чтение health, Re:filter, маршруты, Telegram, службы, тест мастера.
+
+        Всё, что может изменить систему, идёт через :mod:`actions`; здесь
+        только разбор параметров. Ошибка валидации — ``invalid_params``,
+        а отказ прав (``needs_privileges``) — обычный ответ, не исключение.
+        """
+        if method == "health.get":
+            return actions.health_get(root=self.root)
+        if method.startswith("refilter."):
+            return actions.refilter(method.split(".", 1)[1])
+        if method == "route.set":
+            domain = self._route_domain(params)
+            route_path = params.get("path", params.get("via"))
+            if not isinstance(route_path, str) or route_path not in actions.ROUTE_PATHS:
+                raise RpcError(
+                    ERROR_CODES["invalid_params"],
+                    f"path должен быть один из {actions.ROUTE_PATHS}",
+                )
+            reason = self._text_param(params, "reason")
+            return actions.route_set(domain, route_path, reason)
+        if method == "route.unset":
+            return actions.route_unset(self._route_domain(params))
+        if method in ("route.audit", "route.audit_apply"):
+            return actions.route_audit(apply=method == "route.audit_apply")
+        if method == "telegram.mode":
+            mode = params.get("mode", params.get("value"))
+            if not isinstance(mode, str) or mode not in actions.TELEGRAM_PATHS:
+                raise RpcError(
+                    ERROR_CODES["invalid_params"],
+                    f"mode должен быть один из {actions.TELEGRAM_PATHS}",
+                )
+            return actions.telegram_mode(mode, self._text_param(params, "reason"))
+        if method.startswith("tgws."):
+            return actions.tgws(method.split(".", 1)[1])
+        if method.startswith("zapret."):
+            op = method.split(".", 1)[1]
+            if op == "set":
+                strategy = self._text_param(params, "strategy", "value", limit=120)
+                if not strategy:
+                    raise RpcError(
+                        ERROR_CODES["invalid_params"], "нужен строковый strategy"
+                    )
+                return actions.zapret_set(strategy, root=self.root)
+            if op == "rescan":
+                return actions.zapret_rescan()
+            return actions.zapret(op)
+        if method == "wizard.test":
+            return actions.wizard_test(root=self.root, prober=self.prober)
+        raise RpcError(ERROR_CODES["method_not_found"], f"метод не найден: {method}")
 
     # --- история и диагностика (Ф6) ---------------------------------------
     def _history_call(self, method: str, params: dict[str, Any]) -> Any:
@@ -873,6 +949,8 @@ class Api:
             return self._panic_call(method, params)
         if method == "telegram.config":
             return self._telegram_call(method, params)
+        if method in SERVICE_METHODS:
+            return self._service_call(method, params)
         if method == "app.uninstall_plan":
             return self._uninstall_call(method, params)
         if method in STUB_METHODS:
