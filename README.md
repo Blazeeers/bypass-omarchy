@@ -68,8 +68,8 @@
 Нужны Omarchy (Arch/Hyprland), `yay`, `curl`, `python3`. Ставится от обычного пользователя; root попросят один раз — выдать права `sing-box`.
 
 ```bash
-git clone https://github.com/Blazeeers/VPN-TGWSProxy-Zapret-orchestrate.git
-cd VPN-TGWSProxy-Zapret-orchestrate
+git clone https://github.com/Blazeeers/bypass-omarchy.git
+cd bypass-omarchy
 ./install.sh
 ```
 
@@ -105,7 +105,7 @@ bash tgwsproxy/install.sh
 **Как плагин Omarchy:**
 
 ```bash
-omarchy plugin add https://github.com/Blazeeers/VPN-TGWSProxy-Zapret-orchestrate.git --enable
+omarchy plugin add https://github.com/Blazeeers/bypass-omarchy.git --enable
 ```
 
 Если виджета не видно в баре:

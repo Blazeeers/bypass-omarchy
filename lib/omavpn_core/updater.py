@@ -68,7 +68,7 @@ COMPONENTS: dict[str, dict[str, str]] = {
 #: Сама программа (плагин + пакет) — отдельный блок в ответе проверки.
 PROGRAM = {
     "label": "omavpn",
-    "repo": "Blazeeers/VPN-TGWSProxy-Zapret-orchestrate",
+    "repo": "Blazeeers/bypass-omarchy",
 }
 
 _GITHUB_LATEST = "https://api.github.com/repos/{repo}/releases/latest"

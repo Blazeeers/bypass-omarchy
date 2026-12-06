@@ -1880,7 +1880,7 @@ Panel {
     // curl страхуют от «полуживой» сети: без них процесс висел бы до сторожа.
     command: ["bash", "-lc",
       "mkdir -p '" + root.updaterDir + "' && curl -fsSL --connect-timeout 10 --max-time 60 --retry 2"
-        + " https://raw.githubusercontent.com/Blazeeers/VPN-TGWSProxy-Zapret-orchestrate/main/bin/omavpn-updater"
+        + " https://raw.githubusercontent.com/Blazeeers/bypass-omarchy/main/bin/omavpn-updater"
         + " -o '" + root.updaterPath + "' && chmod 755 '" + root.updaterPath + "'"]
     stderr: StdioCollector { id: fetchErr; waitForEnd: true }
     // Не запустился сам bash — снимаем флаг, иначе повторов не будет вовсе.
