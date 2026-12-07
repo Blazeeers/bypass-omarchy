@@ -405,9 +405,11 @@ Item {
           root.actionErrorId = String(id)
           return
         }
+        var pending = !!(result && (result.pending_apply === true
+                                    || result.requires_restart === true))
         root.notice = enabled
-          ? "«" + root.nameOf(id) + "» включён"
-          : "«" + root.nameOf(id) + "» выключен"
+          ? "«" + root.nameOf(id) + "» включён" + (pending ? "; применится при перезапуске VPN" : "")
+          : "«" + root.nameOf(id) + "» выключен" + (pending ? "; применится при перезапуске VPN" : "")
         root.profileToggled(String(id), enabled)
         root.loadProfiles()
       })

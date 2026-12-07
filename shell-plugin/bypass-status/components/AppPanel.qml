@@ -49,7 +49,10 @@ KeyboardPanel {
   readonly property var pages: [root.dashboardPage, root.trafficPage, root.profilesPage,
                                 root.historyPage, root.settingsPage]
   readonly property Component dashboardPage: Component {
-    DashboardPage { snapshot: root.snapshot }
+    DashboardPage {
+      snapshot: root.snapshot
+      onSettingsRequested: root.selectTab(root.settingsIndex)
+    }
   }
   readonly property Component trafficPage: Component {
     TrafficPage { snapshot: root.snapshot }

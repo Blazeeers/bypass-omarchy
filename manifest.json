@@ -18,16 +18,8 @@
     "category": "System",
     "allowMultiple": false,
     "defaultSection": "right",
-    "defaults": {
-      "autoconnect": false
-    },
+    "defaults": {},
     "schema": [
-      {
-        "key": "autoconnect",
-        "type": "boolean",
-        "label": "Подключаться при входе",
-        "defaultValue": false
-      },
       {
         "key": "quietBar",
         "type": "boolean",

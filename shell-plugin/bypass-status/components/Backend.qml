@@ -329,6 +329,7 @@ QtObject {
     if (root._rpcUp || root.watchSocket.connected || root.fallbackActive) return
     root.snapshot = ({})
     root.rev = 0
+    root.job = null
   }
 
   function _onSocketError(error) {

@@ -1,10 +1,9 @@
 pragma ComponentBehavior: Bound
 
-// Новая панель v4 для бара Omarchy (Ф1b-1). Рабочая Panel.qml не тронута —
-// этот вход ещё не прописан в manifest.json и нужен для разработки/демо.
+// Новая панель v4 для бара Omarchy (Ф1b-1).
 //
 // Виджет ничего не решает: рисует Backend.snapshot.icon и открывает AppPanel.
-// Действия — только через Backend.invoke(...) из страниц, когда они появятся.
+// Действия — только через Backend.invoke(...) из страниц.
 import QtQuick
 import qs.Commons
 import qs.Ui
@@ -13,8 +12,7 @@ import "components"
 Panel {
   id: root
 
-  // Отдельный id: v4 не должен пересекаться с IPC рабочей панели.
-  moduleName: "io.github.blazeers.omavpn.v4"
+  moduleName: "io.github.blazeeers.omavpn"
   ipcTarget: root.moduleName
   manageIpc: false
 
@@ -24,6 +22,8 @@ Panel {
     ? root.snap.icon : ({})
   readonly property string level: String(root.iconState.level || "unknown")
   readonly property bool busy: root.iconState.busy === true
+  // Тихая иконка из настроек виджета: приглушаем, когда всё в порядке.
+  readonly property bool quietBar: root.setting("quietBar", true) === true
   // bar.foreground/urgent на старте бывают undefined (бар ещё не собрал тему), и
   // прямое присваивание такого значения в color даёт в консоли
   // «Unable to assign [undefined] to QColor». Проверяем и подставляем роль темы,
@@ -65,6 +65,8 @@ Panel {
       StatusIcon {
         level: root.level
         busy: root.busy
+        // Приглушаем только «всё хорошо» и «выключено»: проблемы видны всегда.
+        opacity: (root.quietBar && (root.level === "ok" || root.level === "off")) ? 0.5 : 1.0
         tuning: root.snap.zapret ? root.snap.zapret.testing === true : false
         vpnSelecting: root.snap.vpn ? root.snap.vpn.selecting === true : false
         size: Style.space(15)

@@ -162,6 +162,15 @@ Item {
   // Адресаты сгруппированы по категориям (YouTube, Яндекс, …); конкретные
   // домены показываются по клику. Состояние локально: ключ «ветка:категория».
   property var expanded: ({})
+  // «Показать все» для ветки: снимает свёртку в «+N ещё».
+  property var showAll: ({})
+  function toggleShowAll(lanePath) {
+    if (root.showAll[lanePath] === true) return
+    var next = {}
+    for (var k in root.showAll) next[k] = root.showAll[k]
+    next[lanePath] = true
+    root.showAll = next
+  }
   function expandKey(lanePath, id) { return String(lanePath) + ":" + String(id) }
   function isExpanded(lanePath, id) {
     return root.expanded[root.expandKey(lanePath, id)] === true
@@ -350,7 +359,7 @@ Item {
       }
       // Не раздуваем ветку: показываем первые MAXI, остальное — «+N ещё»
       // (свёрнутые сервисы; раскрываются по клику).
-      var MAXI = 7
+      var MAXI = root.showAll[lane.pathName] === true ? top.length : 7
       var capped = top
       if (top.length > MAXI) {
         var hidden = top.length - (MAXI - 1)
@@ -614,7 +623,10 @@ Item {
             MouseArea {
               anchors.fill: parent; cursorShape: Qt.PointingHandCursor
               onClicked: {
-                if (modelData.summary) return
+                if (modelData.summary) {
+                  root.toggleShowAll(lane.pathName)
+                  return
+                }
                 if (destRow.isDomainRow) {
                   // Домен внутри профиля задаётся профилем — здесь только подпись.
                   if (modelData.fromProfile === true)

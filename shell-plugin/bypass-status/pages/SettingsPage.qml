@@ -333,7 +333,7 @@ Item {
       params = { value: value === true }
     } else if (key === "youtube_via_vpn") {
       method = "youtube.via_vpn"
-      params = { via_vpn: value === true }
+      params = { value: value === true }
     } else {
       // TODO Ф7: discord.set в API нет; список заблокированных меняет сценарий.
       root.notice = "«" + root.keyLabel(key) + "» пока меняется только сценарием (Ф7)"

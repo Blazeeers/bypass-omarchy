@@ -40,6 +40,9 @@ Card {
   property int profileCursor: -1
   property var nodesCache: ({})
   property bool nodesLoading: false
+  // Регион, выбранный во время загрузки: подхватываем после колбэка, чтобы
+  // клик по региону не терялся.
+  property int queuedProfile: -1
   property string loadError: ""
   property string actionError: ""
   property bool actionBusy: false
@@ -216,12 +219,18 @@ Card {
       root.nodes = root.nodesCache[key]
       return
     }
-    if (root.nodesLoading) return
+    if (root.nodesLoading) {
+      root.queuedProfile = index
+      return
+    }
     root.nodesLoading = true
     Backend.invoke("vpn.nodes", { "profile_index": index }, function(result, error) {
       root.nodesLoading = false
+      var queued = root.queuedProfile
+      root.queuedProfile = -1
       if (error) {
         root.loadError = error
+        if (queued >= 0 && String(queued) !== key) root.loadNodes(queued, false)
         return
       }
       var list = (result && result.nodes) ? result.nodes : []
@@ -234,6 +243,7 @@ Card {
       if (result && result.ok === false) {
         root.loadError = String(result.error || "серверы не получены")
       }
+      if (queued >= 0 && String(queued) !== key) root.loadNodes(queued, false)
     })
   }
 
