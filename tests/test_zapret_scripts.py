@@ -596,8 +596,8 @@ esac
             "usrbin": usrbin, "units": units, "nm": nm, "env": env}
 
 
-def _run_strategy_install(world: dict) -> subprocess.CompletedProcess[str]:
-    return subprocess.run([BASH, str(world["script"])], capture_output=True,
+def _run_strategy_install(world: dict, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run([BASH, str(world["script"]), *args], capture_output=True,
                           text=True, env={**os.environ, **world["env"]},
                           timeout=30)
 
@@ -658,3 +658,54 @@ def test_strategy_install_refuses_symlink_even_if_legacy(tmp_path: Path):
     assert done.returncode != 0
     assert "Не заменяю существующий неуправляемый файл" in done.stderr
     assert real.read_text(encoding="utf-8") == _legacy_strategy_text()
+
+
+def _log_systemctl(world: dict, tmp_path: Path) -> Path:
+    """systemctl-заглушка с журналом: видно, трогали ли таймер/службу."""
+    bindir = Path(world["env"]["PATH"].split(os.pathsep)[0])
+    log = tmp_path / "systemctl.log"
+    stub = bindir / "systemctl"
+    stub.write_text(
+        "#!/bin/sh\n"
+        f"printf '%s\\n' \"$*\" >> \"{log}\"\n"
+        "case \"$1\" in\n"
+        "  enable|daemon-reload) exit 0 ;;\n"
+        "  *) exit 1 ;;\n"
+        "esac\n",
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+    return log
+
+
+def test_strategy_install_update_refreshes_files_without_timer(tmp_path: Path):
+    """Апгрейд уже управляемой установки: файлы обновлены, таймер не тронут."""
+    world = _strategy_install_world(tmp_path)
+    world["bin"].write_text(
+        "#!/bin/sh\n# Managed by omavpn zapret2\n# версия 4.0.5 без status\n",
+        encoding="utf-8")
+    world["bin"].chmod(0o755)
+    log = _log_systemctl(world, tmp_path)
+
+    done = _run_strategy_install(world, "--update")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert world["bin"].read_bytes() == (ZDIR / "zapret2-strategy.sh").read_bytes()
+    record = Path(world["env"]["ZAPRET2_STATE_DIR"]) / "installed.sha256"
+    assert record.is_file(), "отпечаток установленного скрипта нужен для --update"
+    calls = log.read_text(encoding="utf-8").splitlines()
+    assert "daemon-reload" in calls
+    assert not any(call.startswith("enable") for call in calls), calls
+    assert not any("start" in call for call in calls), calls
+
+
+def test_strategy_install_update_keeps_manually_changed_bin(tmp_path: Path):
+    world = _strategy_install_world(tmp_path)
+    first = _run_strategy_install(world)
+    assert first.returncode == 0, first.stdout + first.stderr
+    modified = world["bin"].read_text(encoding="utf-8") + "\n# моя правка\n"
+    world["bin"].write_text(modified, encoding="utf-8")
+
+    done = _run_strategy_install(world, "--update")
+    assert done.returncode == 2, done.stdout + done.stderr
+    assert "изменён вручную" in done.stderr
+    assert world["bin"].read_text(encoding="utf-8") == modified

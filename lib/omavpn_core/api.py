@@ -386,6 +386,24 @@ class Api:
             raise RpcError(
                 ERROR_CODES["internal"], f"настройки не записаны: {exc}"
             ) from None
+        # Сохранение ≠ применение. Живой туннель собран по прежнему
+        # singbox.json: без перезапуска route.final в нём останется старым, а
+        # панель уже говорила «применён». Честный ответ — «сохранено, ждёт
+        # применения»; перезапуск делает следующий on/restart, чтобы API не
+        # трогал сеть под неожиданным пользователем.
+        runtime = state.load_state(self.root)
+        vpn = runtime.get("vpn") if isinstance(runtime, dict) else None
+        live = bool(
+            isinstance(vpn, dict)
+            and (vpn.get("state") == "on" or vpn.get("sbox_alive") or vpn.get("xray_alive"))
+        )
+        if live:
+            result["pending_apply"] = True
+            result["requires_restart"] = True
+            result["note"] = (
+                "сохранено; текущий туннель работает по прежним настройкам — "
+                "сценарий применится при следующем перезапуске VPN"
+            )
         return result
 
     # --- перенос настроек (Ф5) --------------------------------------------

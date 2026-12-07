@@ -2,6 +2,10 @@
 # Установка автоматического подбора стратегии zapret2: скрипт, systemd-юниты
 # (по таймеру) и NM-хук (по смене сети). Запуск от root:
 #     sudo bash zapret/zapret2-strategy-install.sh
+#     sudo bash zapret/zapret2-strategy-install.sh --update
+#
+# `--update` обновляет файлы штатной установки, но не запускает подбор и не
+# меняет состояние таймера: так очередной ./install.sh не дёргает сеть.
 #
 # Идемпотентно: юнит/хук перезаписываются только при изменении содержимого,
 # прежняя версия сохраняется рядом как .bak-<ts>. Сторонние файлы и службы
@@ -14,10 +18,22 @@ _HERE="$(cd "$(dirname "$0")" && pwd)"
 
 [ "$(id -u)" -eq 0 ] || { echo "Запусти через sudo: sudo bash $0"; exit 1; }
 
+UPDATE_ONLY=0
+for arg in "$@"; do
+  case "$arg" in
+    --update|--files-only) UPDATE_ONLY=1 ;;
+    -h|--help) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "Неизвестный аргумент: $arg" >&2; exit 2 ;;
+  esac
+done
+
 BIN=/usr/local/bin/zapret2-strategy
 UNIT_DIR=/etc/systemd/system
 NM_DIR=/etc/NetworkManager/dispatcher.d
 STATE_DIR=/var/lib/omavpn/zapret2-strategy
+# Отпечаток установленного нами скрипта: по нему `--update` отличает нашу
+# прошлую версию от файла, отредактированного вручную.
+RECORD="$STATE_DIR/installed.sha256"
 
 if ! zapret2_managed "$ZAPRET_CONFIG" && ! zapret2_adopted "$ZAPRET_CONFIG"; then
   echo "Нужен управляемый zapret2; сначала настрой его через zapret-setup.sh." >&2
@@ -52,7 +68,7 @@ done
 # Запись файла только при изменении: иначе правки пользователя (интервалы в
 # таймере) молча пропадали при повторной установке.
 write_file() { # $1 путь, $2 режим
-  local dst="$1" mode="$2" tmp
+  local dst="$1" mode="$2" tmp bak
   tmp="$(mktemp)"
   cat > "$tmp"
   if [ -f "$dst" ] && cmp -s "$tmp" "$dst"; then
@@ -60,14 +76,42 @@ write_file() { # $1 путь, $2 режим
     return 0
   fi
   if [ -f "$dst" ]; then
-    cp -p "$dst" "$dst.bak.$(date +%Y%m%d-%H%M%S)" 2>/dev/null || true
+    bak="$dst.bak.$(date +%Y%m%d-%H%M%S)"
+    if cp -p "$dst" "$bak" 2>/dev/null; then
+      say "обновляю $dst (прежняя версия: $bak)"
+    fi
   fi
   install -Dm"$mode" "$tmp" "$dst"
   rm -f "$tmp"
 }
 
-say "Ставлю $BIN"
-write_file "$BIN" 755 < "$_HERE/zapret2-strategy.sh"
+sha_of() { sha256sum "$1" 2>/dev/null | awk '{print $1}'; }
+
+# Свой прошлый файл и текущий исходник различаются — обновляем. Но если
+# установленный BIN отличается и от нашего отпечатка, и от нового исходника,
+# его правили руками: молча не затираем, а сообщаем.
+MANUAL_BIN=0
+NEW_BIN_SHA="$(sha_of "$_HERE/zapret2-strategy.sh")"
+if [ "$UPDATE_ONLY" = 1 ] && [ -f "$BIN" ] && [ -f "$RECORD" ]; then
+  installed_sha="$(cat "$RECORD" 2>/dev/null || true)"
+  current_sha="$(sha_of "$BIN")"
+  if [ -n "$installed_sha" ] && [ -n "$current_sha" ] &&
+     [ "$current_sha" != "$installed_sha" ] && [ "$current_sha" != "$NEW_BIN_SHA" ]; then
+    echo "[!] $BIN изменён вручную — не заменяю." >&2
+    echo "    Сохрани свои правки и удали файл, либо повтори установку без --update." >&2
+    MANUAL_BIN=1
+  fi
+fi
+
+if [ "$MANUAL_BIN" = 1 ]; then
+  say "Пропускаю $BIN: файл изменён вручную"
+else
+  say "Ставлю $BIN"
+  write_file "$BIN" 755 < "$_HERE/zapret2-strategy.sh"
+  mkdir -p "$STATE_DIR"
+  chmod 700 "$STATE_DIR"
+  sha_of "$BIN" > "$RECORD"
+fi
 { printf '%s\n' "$ZAPRET2_MANAGED"; cat "$_HERE/zapret-env.sh"; } | write_file "$BIN-env.sh" 644
 { printf '%s\n' "$ZAPRET2_MANAGED"; cat "$_HERE/zapret2-wan.sh"; } | write_file "$BIN-wan.sh" 644
 mkdir -p "$STATE_DIR"
@@ -125,11 +169,27 @@ esac
 systemctl start --no-block zapret2-strategy.service
 EOF
 
-say "Включаю таймер"
 systemctl daemon-reload
-systemctl enable --now zapret2-strategy.timer
+if [ "$UPDATE_ONLY" = 1 ]; then
+  say "Обновление файлов: таймер и подбор не тронуты"
+else
+  say "Включаю таймер"
+  systemctl enable --now zapret2-strategy.timer
+fi
 
-cat <<EOF
+if [ "$UPDATE_ONLY" = 1 ]; then
+  cat <<EOF
+
+Готово (обновление).
+
+  Лог:            /var/log/zapret2-strategy.log
+  Статус:         sudo zapret2-strategy status
+  Таймер:         systemctl status zapret2-strategy.timer
+
+Файлы обновлены; подбор не запускался, состояние таймера не менялось.
+EOF
+else
+  cat <<EOF
 
 Готово.
 
@@ -143,3 +203,7 @@ cat <<EOF
 Учти: на время перебора zapret2.service останавливается; VPN не трогается.
 При откате zapret2 запускается только при валидной привязке к текущему WAN.
 EOF
+fi
+
+[ "$MANUAL_BIN" = 1 ] && exit 2
+exit 0

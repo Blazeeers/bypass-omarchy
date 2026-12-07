@@ -2074,6 +2074,13 @@ def bypass_viable() -> tuple[bool, str]:
         return False, "zapret: " + service
     if mode == "vpn":
         return False, "autotune счёл обход нерабочим"
+    if mode == "no-strategy":
+        # zapret2: активный юнит и отсутствие стратегии — не одно и то же.
+        # Отрицательная сводка подбора запрещает уводить зависимые домены
+        # напрямую: прямого пути для них сейчас нет.
+        return False, "zapret2: стратегия не подобрана (no-strategy)"
+    if mode == "off":
+        return False, "zapret: обход выключен"
     return True, ""
 
 

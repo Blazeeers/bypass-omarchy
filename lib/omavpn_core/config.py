@@ -34,6 +34,9 @@ DESIRED_MODES = ("on", "off", "auto")
 THEMES = ("auto", "light", "dark")
 DISCORD_PATHS = ("zapret", "vpn")
 VPN_MODES = ("tun", "proxy")
+#: Режимы маршрутизации: ``normal`` — обычные правила (final=direct),
+#: ``all`` — весь трафик в туннель (final=proxy, сценарий «Максимум»).
+ROUTING_MODES = ("normal", "all")
 TUN_STACKS = ("gvisor", "system")
 STACK_ALIASES = {"": "gvisor", "mixed": "gvisor"}
 # Границы MTU TUN: меньше 1280 ломает крупные пакеты и PMTU. Верхняя граница —
@@ -105,6 +108,32 @@ def _coerce_bool(value: Any, default: bool) -> bool:
     return default
 
 
+def _legacy_refilter(raw: Any) -> bool | None:
+    """Легаси-ключ Re:filter (``refilter_enabled`` новее ``refilter``).
+
+    ``None`` — ключа нет; мусор — тоже ``None``, чтобы вызывающий взял
+    современный ``blocked_list_enabled`` и не переключал фильтр наугад.
+    """
+    if not isinstance(raw, dict):
+        return None
+    for key in ("refilter_enabled", "refilter"):
+        if key not in raw:
+            continue
+        value = raw[key]
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)):
+            return bool(value)
+        if isinstance(value, str):
+            text = value.strip().lower()
+            if text in _TRUE:
+                return True
+            if text in _FALSE:
+                return False
+        return None
+    return None
+
+
 def _coerce_int(value: Any, default: int, minimum: int | None = None) -> int:
     if isinstance(value, bool):
         return default
@@ -158,21 +187,27 @@ def normalize_settings(raw: Any) -> dict[str, Any]:
     if not isinstance(raw, dict):
         return settings
 
-    # --- v1 -> v2: Re:filter был булевым ключом. `refilter_enabled` новее и
-    # при конфликте важнее.
-    if "refilter_enabled" in raw:
-        settings["blocked_list_enabled"] = _coerce_bool(
-            raw["refilter_enabled"], settings["blocked_list_enabled"]
-        )
-    elif "refilter" in raw:
-        settings["blocked_list_enabled"] = _coerce_bool(
-            raw["refilter"], settings["blocked_list_enabled"]
-        )
-
     for key, value in raw.items():
         if key in LEGACY_KEYS:
             continue
         settings[key] = value
+
+    # --- v1 -> v2: Re:filter был булевым ключом. `refilter_enabled` новее и
+    # при конфликте важнее. Легаси-ключ применяется ПОСЛЕ копии сырых значений:
+    # старый CLI писал `refilter=false` рядом с уже существующим
+    # `blocked_list_enabled=true`, и копия раньше затирала выбор пользователя.
+    # Если современный ключ и легаси расходятся, выключение важнее включения:
+    # иначе фильтр, выключенный в одной версии, сам включался после записи другой.
+    legacy = _legacy_refilter(raw)
+    if legacy is not None:
+        modern = (
+            _coerce_bool(raw["blocked_list_enabled"], True)
+            if "blocked_list_enabled" in raw
+            else None
+        )
+        settings["blocked_list_enabled"] = (
+            legacy if modern is None else bool(modern and legacy)
+        )
 
     settings["desired_mode"] = (
         raw.get("desired_mode")
@@ -215,10 +250,9 @@ def normalize_settings(raw: Any) -> dict[str, Any]:
         settings.get("node_index"), int(DEFAULT_SETTINGS["node_index"]), minimum=-1
     )
     routing = settings.get("routing_mode")
+    routing = routing.strip().lower() if isinstance(routing, str) else ""
     settings["routing_mode"] = (
-        routing.strip()
-        if isinstance(routing, str) and routing.strip()
-        else DEFAULT_SETTINGS["routing_mode"]
+        routing if routing in ROUTING_MODES else DEFAULT_SETTINGS["routing_mode"]
     )
     settings["health_checks"] = _norm_dict_list(settings.get("health_checks"))
     settings["profiles"] = _norm_dict_list(settings.get("profiles"))
@@ -289,10 +323,14 @@ def validate_settings(settings: dict[str, Any]) -> dict[str, Any]:
     for key in ("health_checks", "profiles"):
         if present(key) and not isinstance(settings[key], list):
             raise SettingsError(f"{key} должно быть списком")
-    if present("routing_mode") and (
-        not isinstance(settings["routing_mode"], str) or not settings["routing_mode"].strip()
-    ):
-        raise SettingsError("routing_mode должно быть непустой строкой")
+    if present("routing_mode"):
+        value = settings["routing_mode"]
+        if not isinstance(value, str) or value.strip().lower() not in ROUTING_MODES:
+            # Опечатка при импорте не должна менять маршрут: неизвестный режим
+            # раньше сохранялся, а генератор молча брал normal/direct.
+            raise SettingsError(
+                f"routing_mode={value!r}: нужно одно из {ROUTING_MODES}"
+            )
     if present("scenario_snapshot") and settings["scenario_snapshot"] is not None and not isinstance(
         settings["scenario_snapshot"], dict
     ):
