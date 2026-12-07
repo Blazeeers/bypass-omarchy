@@ -1173,6 +1173,75 @@ install_zapret2() {
 }
 install_zapret2
 
+# --- Версии установленного ---------------------------------------------------
+# Снимок того, что реально лежит на диске: агент читает его в
+# updater.installed_versions и без файла показывает компоненты как «неизвестно».
+# Best-effort: любой сбой записи (нет python3, нечитаемый бинарь) не меняет код
+# установки — файл просто не появится.
+write_versions_file() {
+  python3 - "$HOME_DIR/.local/state/omavpn/versions.json" \
+    "$HERE/lib/omavpn_core/__init__.py" "$BIN_DIR" "$HOME_DIR" <<'PY' || true
+import json, os, re, subprocess, sys
+
+target, init_py, bin_dir, home = sys.argv[1:5]
+
+
+def module_version(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            text = handle.read()
+    except OSError:
+        return ""
+    match = re.search(r'^__version__\s*=\s*["\']([^"\']+)["\']', text, re.MULTILINE)
+    return match.group(1).strip() if match else ""
+
+
+def first_line(argv):
+    try:
+        done = subprocess.run(argv, capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    lines = (done.stdout or done.stderr or "").strip().splitlines()
+    return lines[0].strip() if lines else ""
+
+
+def package_version():
+    try:
+        done = subprocess.run(["pacman", "-Q", "zapret2-bin"], capture_output=True,
+                              text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    parts = (done.stdout or "").split() if done.returncode == 0 else []
+    return parts[1] if len(parts) > 1 else ""
+
+
+def tgws_version():
+    try:
+        with open(os.path.join(home, ".local", "share", "tgwsproxy", "version"),
+                  encoding="utf-8") as handle:
+            return handle.readline().strip()
+    except OSError:
+        return ""
+
+
+versions = {
+    "program": module_version(init_py),
+    "xray-core": first_line([os.path.join(bin_dir, "xray"), "version"]),
+    "sing-box": first_line([os.path.join(bin_dir, "sing-box"), "version"]),
+    "tgws": tgws_version(),
+    "zapret": package_version(),
+}
+directory = os.path.dirname(target)
+os.makedirs(directory, exist_ok=True)
+tmp = target + ".tmp"
+with open(tmp, "w", encoding="utf-8") as handle:
+    json.dump(versions, handle, ensure_ascii=False, indent=2)
+    handle.write("\n")
+os.replace(tmp, target)
+PY
+}
+write_versions_file
+
 # --- Итог -------------------------------------------------------------------
 # «Готово» без работающего агента — ровно та ошибка, из-за которой панель на
 # чистой установке оставалась без данных. Отсутствие root-части тоже провал:

@@ -132,7 +132,7 @@ def test_second_update_all_is_busy_and_does_not_go_to_network(tmp_path):
 
 # --- program из установленной копии ----------------------------------------
 def test_program_from_installed_copy_is_manual_and_downloads_nothing(tmp_path):
-    """Без install.sh рядом с пакетом — manual, ни загрузки, ни share."""
+    """Без install.sh рядом и без CLI — manual, ни загрузки, ни share."""
     prefix = tmp_path / "prefix"
     package = prefix / "lib" / "omavpn_core"
     shutil.copytree(REPO_ROOT / "lib" / "omavpn_core", package)
@@ -147,6 +147,9 @@ def test_program_from_installed_copy_is_manual_and_downloads_nothing(tmp_path):
     )
     env = dict(os.environ)
     env["PYTHONPATH"] = str(prefix / "lib")
+    # Без изоляции PATH shutil.which нашёл бы настоящий ~/.local/bin/omavpn-updater
+    # и тест ушёл бы в живой обновлятор вместо ручной ветки.
+    env["PATH"] = "/usr/bin:/bin"
     done = subprocess.run(
         [sys.executable, "-c", code, str(root)],
         capture_output=True, text=True, env=env, timeout=30, cwd=str(tmp_path),
@@ -157,7 +160,9 @@ def test_program_from_installed_copy_is_manual_and_downloads_nothing(tmp_path):
     assert result["ok"] is False
     assert result.get("manual") is True, result
     assert "busy" not in result
-    assert "install.sh" in result["errors"]["program"]
+    error = result["errors"]["program"]
+    assert "свежего репозитория" in error, error
+    assert "~/.local/install.sh" not in error, error
     # Ничего не установлено и не скачано: рабочий каталог share не создан.
     assert not (Path(root) / ".local" / "share" / "omavpn").exists()
 

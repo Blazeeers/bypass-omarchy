@@ -984,20 +984,102 @@ def _project_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
-def _run_project_installer(root: str | os.PathLike[str] | None) -> dict[str, Any]:
-    script = _project_root() / "install.sh"
-    if not script.is_file():
-        # Из установленного пакета (~/.local/lib/omavpn_core) исходников и
-        # install.sh рядом нет. Запускать вместо него произвольный сценарий
-        # нельзя, поэтому честно просим ручное обновление: это не успех.
+#: Родитель (этот модуль) уже держит ``update.lock`` и зовёт CLI-обновлятор
+#: дочерним процессом: второй flock на том же файле не рекурсивен и вернул бы
+#: busy, хотя второго писателя нет — пишет только установщик в терминале.
+LOCK_HELD_ENV = "OMAVPN_UPDATE_LOCK_HELD"
+
+
+def _updater_cli(root: str | os.PathLike[str] | None = None) -> Path | None:
+    """CLI-обновлятор установленного экземпляра (``None`` — не найден)."""
+    local = paths.root(root) / ".local" / "bin" / "omavpn-updater"
+    if local.is_file() and os.access(local, os.X_OK):
+        return local
+    found = shutil.which("omavpn-updater")
+    return Path(found) if found else None
+
+
+def _json_object(text: str) -> dict[str, Any] | None:
+    """JSON-объект из вывода: целиком, затем последняя строка с ``{``."""
+    chunks = [text or ""]
+    chunks += [line for line in reversed((text or "").splitlines())]
+    for chunk in chunks:
+        chunk = chunk.strip()
+        if not chunk.startswith("{"):
+            continue
+        try:
+            data = json.loads(chunk)
+        except ValueError:
+            continue
+        if isinstance(data, dict):
+            return data
+    return None
+
+
+def _program_from_installed_copy(
+    root: str | os.PathLike[str] | None,
+) -> dict[str, Any]:
+    """Обновление программы из установленной раскладки — через CLI-обновлятор.
+
+    Рядом с ``~/.local/lib/omavpn_core`` нет ни исходников, ни ``install.sh``,
+    зато есть ``omavpn-updater``: он сам закрепляет тег и коммит, качает архив
+    по SHA и открывает установщик в терминале. Агент повторять этот путь не
+    должен — только позвать и разобрать его JSON.
+    """
+    cli = _updater_cli(root)
+    if cli is None:
+        # Честный ручной путь вместо выдуманного ``~/.local/install.sh``.
         return {
             "ok": False,
             "manual": True,
             "error": (
                 "обновление программы из установленной копии недоступно: "
-                f"нет {script}. Запустите install.sh из свежего репозитория вручную"
+                "omavpn-updater не найден. Обнови вручную из свежего репозитория"
             ),
         }
+    env = dict(os.environ)
+    if root is not None:
+        env["HOME"] = str(paths.root(root))
+    env[LOCK_HELD_ENV] = "1"
+    try:
+        done = subprocess.run(
+            [str(cli), "--update-json", "--only", "program"],
+            capture_output=True,
+            text=True,
+            timeout=_INSTALL_TIMEOUT,
+            env=env,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise UpdateError(f"{type(exc).__name__}: {exc}") from None
+    payload = _json_object(done.stdout)
+    if payload is None:
+        tail = (done.stdout or done.stderr or "").strip()[-400:]
+        raise UpdateError(tail or f"omavpn-updater: код {done.returncode}")
+    message = str(payload.get("message") or "").strip()
+    if not message:
+        messages = payload.get("messages")
+        if isinstance(messages, list):
+            message = "; ".join(str(item) for item in messages if item)
+    if not payload.get("ok"):
+        reason = str(payload.get("error") or message).strip()
+        raise UpdateError(reason or f"omavpn-updater: код {done.returncode}")
+    return {
+        "ok": True,
+        "deferred": bool(payload.get("deferred")),
+        "updated": bool(payload.get("updated")),
+        "version": str(payload.get("version") or ""),
+        "message": message,
+    }
+
+
+def _run_project_installer(root: str | os.PathLike[str] | None) -> dict[str, Any]:
+    script = _project_root() / "install.sh"
+    if not script.is_file():
+        # Из установленного пакета (~/.local/lib/omavpn_core) исходников и
+        # install.sh рядом нет. Произвольный сценарий вместо него не запускаем:
+        # зовём штатный CLI-обновлятор, который работает по закреплённому
+        # коммиту. Нет и его — прежний manual-отказ, но без выдуманного пути.
+        return _program_from_installed_copy(root)
     env = dict(os.environ)
     if root is not None:
         env["HOME"] = str(paths.root(root))
@@ -1439,14 +1521,34 @@ def _update_component_locked(
     if name == "program" and installer is None:
         script = _project_root() / "install.sh"
         if not script.is_file():
-            # Не качаем и не трогаем share: из установленного пакета
-            # доверенного установщика рядом нет.
-            return _failure(
-                name,
-                "обновление программы из установленной копии недоступно: "
-                f"нет {script}. Запустите install.sh из свежего репозитория вручную",
-                manual=True,
-            )
+            # Установленная раскладка: install.sh рядом с пакетом нет, а
+            # артефакт релиза агенту не нужен — архив по закреплённому SHA
+            # качает CLI-обновлятор. Локально ничего не пишем, поэтому бэкап и
+            # откат здесь не нужны: результат делегирования отдаём как есть.
+            try:
+                delegated = _run_project_installer(root)
+            except UpdateError as exc:
+                return _failure(name, str(exc))
+            if not _ok(delegated):
+                return _failure(
+                    name,
+                    _detail(delegated) or "обновлятор вернул ошибку",
+                    manual=bool(delegated.get("manual")),
+                )
+            deferred = bool(delegated.get("deferred"))
+            updated = bool(delegated.get("updated")) and not deferred
+            result = {
+                "ok": True,
+                "updated": [name] if updated else [],
+                "failed": [],
+                "rolled_back": [],
+                "errors": {},
+            }
+            if deferred:
+                result["deferred"] = True
+            if delegated.get("message"):
+                result["messages"] = [str(delegated["message"])]
+            return result
 
     if name == "zapret" and _zapret2_installed(root):
         # До скачивания и бэкапа: zapret2 живёт пакетом, а не tarball'ом.

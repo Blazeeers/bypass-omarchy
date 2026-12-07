@@ -9,7 +9,7 @@ bypass-status только читает (его кэш updates.json) и вызы
     omavpn-updater --state-json [--force]        # состояние + проверка обновлений (кэш 24 ч)
     omavpn-updater --auto-json                   # ТОЛЬКО проверка (для таймера): без установки
     omavpn-updater --auto-json --apply           # явная установка компонентов и виджета
-    omavpn-updater --update-json --only widget|components|core|all
+    omavpn-updater --update-json --only widget|components|core|program|all
     omavpn-updater --note "kind|текст"           # записать действие в журнал
 
 Зависимостей нет (только stdlib), root не нужен: установщик ядра сам спросит
@@ -64,6 +64,12 @@ _LOCK_CACHE = (
           or os.path.join(HOME, ".cache"))
 )
 UPDATE_LOCK = os.path.join(_LOCK_CACHE, APP, "update.lock")
+# Агент (lib/omavpn_core/updater.py) держит тот же update.lock и зовёт отсюда
+# `--only program` дочерним процессом: второй flock на том же файле не
+# рекурсивен и дал бы busy, хотя второго писателя нет — работает только
+# установщик, который откроется в терминале. Переменную ставит агент после
+# своего захвата замка, вручную её выставлять незачем.
+LOCK_HELD_ENV = "OMAVPN_UPDATE_LOCK_HELD"
 EXIT_BUSY = 75  # EX_TEMPFAIL: «занято, повторите позже» — не ошибка установки
 SHARE_BIN = os.path.join(HOME, ".local", "share", APP, "bin")
 SYSTEM_BIN = "/usr/local/libexec/omavpn"
@@ -74,6 +80,8 @@ BIN_DIR = (
     else SHARE_BIN
 )
 LOCAL_BIN = os.path.join(HOME, ".local", "bin")
+LIB_DIR = os.path.join(HOME, ".local", "lib", "omavpn_core")  # установленный пакет
+SHARE_DIR = os.path.join(HOME, ".local", "share", APP)
 PLUGIN_ID = "io.github.blazeeers.omavpn"
 PLUGIN_DIR = os.path.join(HOME, ".config", "omarchy", "plugins", PLUGIN_ID)
 
@@ -1202,6 +1210,101 @@ def _cli_drift(bundle_root: str) -> str:
             f"установленным ({installed_sha[:12]})")
 
 
+def _module_version(path: str) -> str:
+    """``__version__`` из Python-файла без импорта (пакет из архива не грузим)."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            text = handle.read()
+    except OSError:
+        return ""
+    match = re.search(r'^__version__\s*=\s*["\']([^"\']+)["\']', text, re.MULTILINE)
+    return match.group(1).strip() if match else ""
+
+
+def _program_version(root: str) -> str:
+    """Версия программы в распакованном архиве: пакет, затем manifest.json."""
+    version = _module_version(os.path.join(root, "lib", "omavpn_core", "__init__.py"))
+    if version:
+        return version
+    manifest = _read_json(os.path.join(root, "manifest.json"), {})
+    return str((manifest if isinstance(manifest, dict) else {}).get("version") or "").strip()
+
+
+def _installed_program_version() -> str:
+    """Версия установленной программы: ~/.local/lib, затем share/omavpn."""
+    version = _module_version(os.path.join(LIB_DIR, "__init__.py"))
+    if version:
+        return version
+    manifest = _read_json(os.path.join(SHARE_DIR, "manifest.json"), {})
+    return str((manifest if isinstance(manifest, dict) else {}).get("version") or "").strip()
+
+
+def update_program(bundle: RepoBundle) -> dict:
+    """Программа целиком (CLI + пакет + панель) через ``FORCE=1 ./install.sh``.
+
+    Отдельный режим для агента: из установленной раскладки ``install.sh``
+    рядом с пакетом нет, а архив по закреплённому коммиту скачать можно.
+    Виджет и ядро здесь не трогаем — у них свои шаги со своими проверками.
+    """
+    error = bundle.ensure()
+    if error:
+        return {"ok": False, "deferred": False, "error": error}
+
+    new_version = _program_version(bundle.root)
+    installed_version = _installed_program_version()
+    if not new_version:
+        return {"ok": False, "deferred": False,
+                "error": "в архиве нет версии программы "
+                         "(lib/omavpn_core/__init__.py или manifest.json)"}
+    # Предохранитель от отката: релиз может оказаться старше установленного.
+    # Установщик в этом случае не запускаем вовсе — он перезапишет CLI и QML.
+    if installed_version and _ver_tuple(new_version) < _ver_tuple(installed_version):
+        return {"ok": False, "deferred": False, "manual": True,
+                "error": (f"в релизе {bundle.tag or '?'} версия {new_version}, "
+                          f"установлена {installed_version} — это был бы откат; "
+                          "обнови вручную из свежего репозитория")}
+    if installed_version and _ver_tuple(new_version) <= _ver_tuple(installed_version):
+        return {"ok": True, "updated": False,
+                "message": "программа уже актуальна",
+                "version": installed_version}
+
+    manual = f"cd {shlex.quote(bundle.root)} && FORCE=1 ./install.sh"
+    terminal = _terminal()
+    if not terminal:
+        return {"ok": False, "deferred": False, "manual": True,
+                "error": f"обнови вручную: {manual}",
+                "messages": ["терминал не найден (foot/xterm/alacritty/kitty)"]}
+
+    # Как в update_core: read с /dev/tty держит окно открытым (stdin у
+    # терминала DEVNULL), оболочку перезапускаем при любом исходе — install.sh
+    # копирует Panel.qml до setcap, поэтому ненулевой код не значит «старый
+    # виджет остался».
+    script = (
+        f"cd {shlex.quote(bundle.root)} && FORCE=1 ./install.sh; rc=$?; echo; "
+        f"if [ $rc -eq 0 ]; then "
+        f"read -rp 'Установка завершена. Enter — перезапустить оболочку…' _ < /dev/tty; "
+        f"else "
+        f"read -rp 'Установка завершилась ошибкой (часто это только setcap). "
+        f"Enter — перезапустить оболочку…' _ < /dev/tty; "
+        f"fi; omarchy restart shell"
+    )
+    try:
+        subprocess.Popen(terminal + ["bash", "-lc", script],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError as exc:
+        return {"ok": False, "deferred": False, "manual": True,
+                "error": f"обнови вручную: {manual}",
+                "messages": [f"не удалось открыть терминал: {exc}"]}
+
+    bundle.keep = True  # установщик читает файлы отсюда — каталог не удаляем
+    return {"ok": True, "deferred": True, "updated": False,
+            "message": "установщик открыт в терминале",
+            "version": new_version,
+            "messages": [f"обновление программы {installed_version or '?'} → "
+                         f"{new_version} открыто в терминале — введи пароль"]}
+
+
 def update_core(bundle: RepoBundle) -> dict:
     """Ядро обновляем только руками: без setcap sing-box теряет cap_net_admin."""
     _, updates, _partial = network_updates(force=False)
@@ -1306,6 +1409,11 @@ def cmd_update(only: str, *, _locked: bool = False) -> dict:
     """
     if _locked:
         return _cmd_update_locked(only)
+    if only == "program" and os.environ.get(LOCK_HELD_ENV) == "1":
+        # Дочерний вызов агента: он уже держит этот замок. Сам режим program
+        # файлов не пишет — качает архив и открывает установщик, поэтому
+        # повторный flock только превратил бы вызов в busy.
+        return _cmd_update_locked(only)
     with _update_lock() as (acquired, reason):
         if not acquired:
             if reason == "busy":
@@ -1319,7 +1427,42 @@ def cmd_update(only: str, *, _locked: bool = False) -> dict:
         return _cmd_update_locked(only)
 
 
+def _cmd_update_program() -> dict:
+    """Только программа: архив по закреплённому коммиту + install.sh.
+
+    Виджет и ядро не обновляются (у них свои шаги), поэтому чужие версии и
+    манифест виджета здесь не читаются вовсе.
+    """
+    _cleanup_old_temps()
+    bundle = RepoBundle()
+    try:
+        result = update_program(bundle)
+    finally:
+        bundle.cleanup()
+    messages = [str(m) for m in (result.get("messages") or []) if m]
+    if result.get("error"):
+        messages.append(str(result["error"]))
+    elif result.get("message"):
+        messages.append(str(result["message"]))
+    text = "; ".join(messages) or "обновлять нечего"
+    if result.get("deferred") or result.get("updated") or not result.get("ok"):
+        log_action("update", f"program: {text}")
+    return {"ok": bool(result.get("ok")), "only": "program",
+            "updated": bool(result.get("updated")),
+            "deferred": bool(result.get("deferred")),
+            "restart_required": False,
+            "manual": bool(result.get("manual")),
+            "version": str(result.get("version") or ""),
+            "message": text,
+            "messages": messages or ["обновлять нечего"],
+            "detail": {"program": result}}
+
+
 def _cmd_update_locked(only: str) -> dict:
+    if only == "program":
+        # Отдельная ветка: сравнение по манифесту виджета и шаги core/widget
+        # к программе не относятся.
+        return _cmd_update_program()
     _cleanup_old_temps()
     bundle = RepoBundle()
     messages: list[str] = []
@@ -1576,7 +1719,7 @@ def main(argv: list[str]) -> int:
                         help="проверить обновления принудительно, мимо кэша")
     parser.add_argument("--update-json", action="store_true",
                         help="установить обновления (только по явному вызову)")
-    parser.add_argument("--only", choices=("widget", "components", "core", "all"),
+    parser.add_argument("--only", choices=("widget", "components", "core", "program", "all"),
                         default="all", help="что обновлять (по умолчанию all)")
     parser.add_argument("--auto-json", action="store_true",
                         help="проверка обновлений для таймера (без установки); "

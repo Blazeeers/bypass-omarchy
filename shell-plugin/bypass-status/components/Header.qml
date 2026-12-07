@@ -5,11 +5,13 @@
 // агент шлёт state по rev, так что этого достаточно.
 //
 // Настройки живут отдельной вкладкой, поэтому шестерёнки здесь нет: справа
-// кнопка «проверить и установить обновления» — она лишь запускает фоновый
-// юнит, результат появляется в подзаголовке на несколько секунд.
+// кнопка «проверить и обновить» — сначала проверка, и только если она нашла
+// обновления, установка. Клик по кнопке и есть согласие; итог на несколько
+// секунд занимает место подзаголовка, панель установку не ждёт.
 import QtQuick
 import qs.Commons
 import qs.Commons as Commons
+import qs.Ui
 
 Item {
   id: root
@@ -40,7 +42,7 @@ Item {
     && typeof root.updates.outdated.length === "number")
     ? root.updates.outdated.length : 0
 
-  //: Идёт запуск автообновления (сам процесс — в фоне, панель не ждёт).
+  //: Идёт проверка или установка обновлений (панель ответа не ждёт — спиннер).
   property bool updating: false
   //: Короткий итог запуска; несколько секунд заменяет подзаголовок.
   property string updateNote: ""
@@ -97,23 +99,82 @@ Item {
     return root.livenessText !== "" ? base + " · " + root.livenessText : base
   }
 
+  //: Первая содержательная строка: у errors/messages бывает и массив, и
+  //: словарь, и просто строка — панель показывает только эту строку.
+  function _firstLine(value) {
+    if (Array.isArray(value)) {
+      for (let i = 0; i < value.length; i++) {
+        const text = String(value[i] || "").trim()
+        if (text !== "") return text.split("\n")[0]
+      }
+      return ""
+    }
+    if (value && typeof value === "object") {
+      for (const key in value) {
+        const text = String(value[key] || "").trim()
+        if (text !== "") return text.split("\n")[0]
+      }
+      return ""
+    }
+    return String(value || "").trim().split("\n")[0]
+  }
+
+  function _hasUpdates(result) {
+    const outdated = (result && result.outdated
+      && typeof result.outdated.length === "number") ? result.outdated : []
+    const program = (result && result.program
+      && typeof result.program === "object") ? result.program : ({})
+    return outdated.length > 0 || program.outdated === true
+  }
+
+  function _updateNoteFor(result, error) {
+    if (error) return "не удалось обновить: " + String(error)
+    if (!result || typeof result !== "object") return "не удалось обновить"
+    if (result.busy === true) return "обновление уже идёт"
+    // deferred значит «нужен пароль в терминале» и приходит вместе с ok=false:
+    // проверяем раньше общего отказа, иначе подсказка потеряется.
+    if (result.deferred === true) return "установщик открыт в терминале — введи пароль"
+    if (result.ok === false) {
+      const reason = root._firstLine(result.errors) || root._firstLine(result.messages)
+      return reason !== "" ? "не удалось обновить: " + reason : "не удалось обновить"
+    }
+    const done = root._firstLine(result.messages)
+    return done !== "" ? done : "обновления установлены"
+  }
+
   function runAutoUpdate() {
     if (root.updating) return
     root.updating = true
     root.updateNote = ""
-    // ↻ — это проверка, а не установка: кнопка без подписи и без диалога не
-    // имеет права менять код и перезапускать оболочку. Установка — явная
-    // кнопка «Обновить всё» в разделе «Обновления».
+    // ↻ = «проверить и обновить». Установка — только когда проверка нашла
+    // обновления: клик по кнопке и есть явное согласие, но без найденных
+    // обновлений код и оболочка не трогаются.
     Backend.invoke("updates.check", { force: true }, function(result, error) {
-      root.updating = false
-      if (error) {
+      if (error || !result || typeof result !== "object") {
+        root.updating = false
         root.updateNote = "не удалось проверить обновления"
-      } else if (result && result.error) {
-        root.updateNote = "нет ответа GitHub"
-      } else {
-        root.updateNote = "проверка обновлений выполнена"
+        noteTimer.restart()
+        return
       }
+      if (String(result.error || "") !== "") {
+        root.updating = false
+        root.updateNote = "нет ответа GitHub"
+        noteTimer.restart()
+        return
+      }
+      if (!root._hasUpdates(result)) {
+        root.updating = false
+        root.updateNote = "обновлений нет"
+        noteTimer.restart()
+        return
+      }
+      root.updateNote = "ставим обновления…"
       noteTimer.restart()
+      Backend.invoke("updates.update_all", {}, function(report, updateError) {
+        root.updating = false
+        root.updateNote = root._updateNoteFor(report, updateError)
+        noteTimer.restart()
+      })
     })
   }
 
@@ -206,6 +267,12 @@ Item {
       hoverEnabled: true
       cursorShape: Qt.PointingHandCursor
       onClicked: root.runAutoUpdate()
+    }
+
+    PanelToolTip {
+      visible: updateHover.containsMouse
+      text: root.updating ? "Проверяю и обновляю…" : "Проверить и обновить"
+      fontFamily: root.fontFamily
     }
   }
 }
