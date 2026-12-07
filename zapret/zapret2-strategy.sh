@@ -527,6 +527,9 @@ run() { # $1 = force|normal
       zapret2_scope "$CFG" update && start_service || die "не удалось применить WAN"
     PENDING_BACKUP=""
   fi
+  # Список доменов могли перезаписать обновлением пакета. Восстанавливаем до
+  # любых проб: пустой hostlist означает «обход вроде есть, а трафика нет».
+  zapret2_hosts_write || log "не удалось записать hostlist zapret2"
 
   status=""
   if [ "$(cache_get "$key" wan || true)" = "$WAN" ]; then
@@ -600,6 +603,9 @@ case "${1:-run}" in
       zapret2_scope "$CFG" setup || exit 1
       zapret2_scope "$CFG" check || exit 1
     fi
+    # Список доменов — вне пакета, но `pacman -Syu` может его перезаписать;
+    # ExecStartPre поднимает службу, значит, и список возвращает здесь.
+    zapret2_hosts_write || log "не удалось записать hostlist zapret2"
     exit 0
     ;;
   parse)

@@ -124,6 +124,7 @@ cat > "$ZAPRET2_CFG" <<'EOF'
 # Managed by omavpn zapret2
 IFACE_WAN="ztest0"
 IFACE_WAN6="ztest0"
+MODE_FILTER=hostlist
 DISABLE_IPV4=0
 DISABLE_IPV6=1
 INIT_APPLY_FW=1

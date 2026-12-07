@@ -5,7 +5,7 @@
 #
 # Что делает:
 #   1. определяет WAN-интерфейс (или берёт WAN_IFACE), задаёт IFACE_WAN,
-#      включает nfqws, MODE_FILTER=none;
+#      включает nfqws, MODE_FILTER=hostlist и список доменов YouTube/Discord;
 #   2. пишет IP серверов omavpn в nozapret-исключение (чтобы не ломать туннель);
 #   3. перезапускает zapret2.service.
 set -euo pipefail
@@ -162,6 +162,9 @@ if [ -f "$EXCL" ]; then cp -a "$EXCL" "$saved/exclude"; fi
 if systemctl is-active --quiet "$ZAPRET_SERVICE"; then was_active=1; fi
 backup="$saved"
 zapret2_scope "$CFG" setup
+# Список доменов мог стереть pacman -Syu: без него hostlist пуст и обход
+# молча не работает. Best-effort — запись списка не повод валить настройку.
+zapret2_hosts_write || echo "[!] не удалось записать hostlist zapret2" >&2
 if [ -f "$backup/exclude" ]; then
   awk '!seen[$0]++' "$backup/exclude" "$EXCL_NEW" > "$EXCL"
 else

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import stat
 import subprocess
 from pathlib import Path
 
@@ -256,6 +257,7 @@ def test_failed_candidate_restores_config_and_restarts_only_on_valid_wan(
     cfg = tmp_path / "config"
     original = (
         '# Managed by omavpn zapret2\nIFACE_WAN="eth0"\nIFACE_WAN6="eth0"\n'
+        'MODE_FILTER=hostlist\n'
         'DISABLE_IPV4=0\nDISABLE_IPV6=1\nINIT_APPLY_FW=1\nNFQWS2_ENABLE=1\n'
         + DEFAULT_OPT
     )
@@ -350,6 +352,7 @@ def test_check_wan_restores_binding_after_package_update(tmp_path: Path):
     assert "DISABLE_IPV6=1" in text
     assert "INIT_APPLY_FW=1" in text
     assert "NFQWS2_ENABLE=1" in text
+    assert "MODE_FILTER=hostlist" in text
     assert MANAGED_MARKER.strip() in text.splitlines()
 
 
@@ -376,6 +379,125 @@ def test_check_wan_refuses_without_marker_file(tmp_path: Path):
     done = _run("check-wan", env=env)
     assert done.returncode != 0
     assert cfg.read_text() == DEFAULT_OPT, "чужой конфиг не трогаем"
+
+
+# --- zapret2 hostlist: MODE_FILTER и управляемый список доменов ------------
+
+WAN_SH = ZDIR / "zapret2-wan.sh"
+
+
+def _wan_shell(code: str, env: dict[str, str]) -> subprocess.CompletedProcess:
+    """Выполнить код с подключённым zapret2-wan.sh и без /etc-каталога по умолчанию."""
+    merged = {k: v for k, v in os.environ.items()
+              if k not in ("ZAPRET2_HOSTS_FILE", "ZAPRET2_STATE_DIR")}
+    merged.update(env)
+    return subprocess.run([BASH, "-c", f'. "{WAN_SH}"\n{code}'], capture_output=True,
+                          text=True, env=merged)
+
+
+def _scope(mode: str, cfg: Path, tmp_path: Path) -> subprocess.CompletedProcess:
+    return _wan_shell(
+        f'WAN4=eth0 WAN6=eth0; zapret2_scope "{cfg}" {mode}',
+        {"ZAPRET2_STATE_DIR": str(tmp_path / "state")},
+    )
+
+
+def test_scope_setup_uses_hostlist_and_check_requires_it(tmp_path: Path):
+    """none десинкал весь WAN-трафик и ломал Steam; политика — hostlist, и
+    check обязан считать none чужим, иначе миграции не случится."""
+    cfg = _write(tmp_path, "config", "MODE_FILTER=none\n")
+    assert _scope("check", cfg, tmp_path).returncode != 0
+    setup = _scope("setup", cfg, tmp_path)
+    assert setup.returncode == 0, setup.stderr
+    assert "MODE_FILTER=hostlist" in cfg.read_text().splitlines()
+    assert _scope("check", cfg, tmp_path).returncode == 0
+
+
+def test_hosts_write_block_is_idempotent_and_keeps_user_lines(tmp_path: Path):
+    hosts = tmp_path / "ipset" / "zapret-hosts-user.txt"
+    hosts.parent.mkdir()
+    hosts.write_text("example.org\n# мой комментарий\n", encoding="utf-8")
+    # Режим задаём явно: часть тестов меняет umask процесса, и созданный
+    # write_text файл иначе получает другие права — проверка ниже становится
+    # зависимой от порядка тестов.
+    hosts.chmod(0o644)
+    env = {"ZAPRET2_HOSTS_FILE": str(hosts)}
+    first = _wan_shell("zapret2_hosts_write", env)
+    assert first.returncode == 0, first.stderr
+    text = hosts.read_text(encoding="utf-8")
+    lines = text.splitlines()
+    for domain in ("youtube.com", "googlevideo.com", "discord.com", "discord.gg"):
+        assert lines.count(domain) == 1, f"{domain} должен быть ровно один раз"
+    assert lines.count("# BEGIN omavpn hostlist") == 1
+    assert "example.org" in lines and "# мой комментарий" in lines
+    assert stat.S_IMODE(hosts.stat().st_mode) == 0o644
+    assert _wan_shell("zapret2_hosts_write", env).returncode == 0
+    assert hosts.read_text(encoding="utf-8") == text, "повторный вызов не должен менять файл"
+
+
+def test_hosts_write_keeps_existing_mode(tmp_path: Path):
+    hosts = _write(tmp_path, "zapret-hosts-user.txt", "example.org\n")
+    hosts.chmod(0o600)
+    done = _wan_shell("zapret2_hosts_write", {"ZAPRET2_HOSTS_FILE": str(hosts)})
+    assert done.returncode == 0, done.stderr
+    assert stat.S_IMODE(hosts.stat().st_mode) == 0o600
+
+
+def test_hosts_write_failure_is_reported_but_not_fatal(tmp_path: Path):
+    target = tmp_path / "blocked" / "zapret-hosts-user.txt"
+    (tmp_path / "blocked").write_text("не каталог\n", encoding="utf-8")
+    done = _wan_shell("zapret2_hosts_write", {"ZAPRET2_HOSTS_FILE": str(target)})
+    assert done.returncode == 1
+    assert "не удалось записать" in done.stderr
+
+
+def test_check_wan_restores_hostlist_after_package_rewrite(tmp_path: Path):
+    env, _, _ = _check_wan_env(tmp_path, marker=True)
+    hosts = tmp_path / "ipset" / "zapret-hosts-user.txt"
+    hosts.parent.mkdir()
+    hosts.write_text("example.org\n", encoding="utf-8")  # так выглядит файл после пакета
+    env["ZAPRET2_HOSTS_FILE"] = str(hosts)
+    done = _run("check-wan", env=env)
+    assert done.returncode == 0, done.stderr
+    lines = hosts.read_text(encoding="utf-8").splitlines()
+    assert "youtube.com" in lines and "discord.com" in lines and "example.org" in lines
+
+
+def test_run_restores_hostlist_before_using_cache(tmp_path: Path):
+    """ExecStartPre покрывает старт службы, run() — ручной/таймерный запуск."""
+    env = _fake_tools(tmp_path, "eth0", "", "11:22:33:44:55:66")
+    bindir = tmp_path / "bin"
+    state = tmp_path / "state"
+    state.mkdir()
+    key = "net-eth0-11_22_33_44_55_66"
+    (state / f"{key}.conf").write_text(
+        "status=ok\nupdated=9999999999\nwan=eth0\nstrategy=\n", encoding="utf-8")
+    (state / f"{key}.opt").write_text(DEFAULT_OPT.split('"')[1].strip(), encoding="utf-8")
+    _write(tmp_path, "config", MANAGED_MARKER +
+           'IFACE_WAN="eth0"\nIFACE_WAN6="eth0"\nMODE_FILTER=hostlist\n'
+           'DISABLE_IPV4=0\nDISABLE_IPV6=1\nINIT_APPLY_FW=1\nNFQWS2_ENABLE=1\n' + DEFAULT_OPT)
+    hosts = tmp_path / "ipset" / "zapret-hosts-user.txt"
+    hosts.parent.mkdir()
+    hosts.write_text("example.org\n", encoding="utf-8")
+    _stub(bindir, "id", "echo 0")
+    _stub(bindir, "systemctl", "exit 0")
+    _stub(bindir, "curl", """
+case "$*" in
+  *youtube.com*) echo 200 ;;
+  *generate_204*) echo 204 ;;
+  *) echo 300000 ;;
+esac
+""")
+    _stub(bindir, "yt-dlp", "echo https://video.example/x")
+    _stub(tmp_path, "blockcheck2.sh", "exit 0")
+    env.update(ZAPRET_FORCE_VERSION="2", ZAPRET_DIR_OVERRIDE=str(tmp_path),
+               ZAPRET2_STATE_DIR=str(state), ZAPRET2_HOSTS_FILE=str(hosts),
+               STATE_DIR=str(state), LOG=str(tmp_path / "log"), LOCK=str(tmp_path / "lock"))
+    done = _run("run", env=env)
+    assert done.returncode == 0, done.stdout + done.stderr
+    lines = hosts.read_text(encoding="utf-8").splitlines()
+    assert "youtube.com" in lines and "discord.com" in lines and "example.org" in lines
+    assert "кэш работает" in done.stdout
 
 
 # --- zapret-setup: собственный бэкап-каталог не остаётся -------------------

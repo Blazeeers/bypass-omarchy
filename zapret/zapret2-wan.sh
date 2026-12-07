@@ -113,11 +113,15 @@ name, mode, wan4, wan6, marker = sys.argv[1:]
 assert wan4 or wan6
 path = Path(name)
 text = path.read_text()
+# MODE_FILTER=hostlist — часть политики, а не разовая настройка: при none
+# десинкается весь TCP 80/443 и UDP 443 на WAN, и ломается чужой TCP (Steam
+# GetSDRConfig таймаутил, Remote Play не поднимался). Значит, и check обязан
+# требовать hostlist: старый none = конфиг не наш, check-wan переведёт setup'ом.
 values = {"IFACE_WAN": f'"{wan4 or wan6}"', "IFACE_WAN6": f'"{wan6 or wan4}"',
+          "MODE_FILTER": "hostlist",
           "DISABLE_IPV4": str(int(not wan4)), "DISABLE_IPV6": str(int(not wan6)),
           "INIT_APPLY_FW": "1", "NFQWS2_ENABLE": "1"}
 if mode == "setup":
-    values["MODE_FILTER"] = "none"
     if marker not in text.splitlines():
         text = text.rstrip("\n") + "\n" + marker + "\n"
 for key, value in values.items():
@@ -149,4 +153,89 @@ PY
     zapret2_mark "$1" || true
   fi
   return 0
+}
+
+# --- список доменов для MODE_FILTER=hostlist --------------------------------
+# Файл пакету не принадлежит (наши домены), но `pacman -Syu` может его
+# перезаписать своим содержимым — поэтому check-wan/run переписывают
+# управляемый блок при каждом старте. Чужие строки в файле не трогаем.
+ZAPRET2_HOSTS_BEGIN='# BEGIN omavpn hostlist'
+ZAPRET2_HOSTS_END='# END omavpn hostlist'
+
+zapret2_hosts_file() {
+  printf '%s\n' "${ZAPRET2_HOSTS_FILE:-${ZAPRET_ULIST:-${ZAPRET_DIR:-/opt/zapret2}/ipset/zapret-hosts-user.txt}}"
+}
+
+# Атомарно гарантировать управляемый блок доменов YouTube/Discord.
+# Best-effort: ошибка записи не должна валить setup, но возвращает 1 и пишет
+# причину в stderr (вызывающий решает, считать ли это фатальным).
+zapret2_hosts_write() {
+  local file
+  file="$(zapret2_hosts_file)"
+  python3 - "$file" "$ZAPRET2_HOSTS_BEGIN" "$ZAPRET2_HOSTS_END" <<'PY'
+import os, stat, sys, tempfile
+from pathlib import Path
+
+path, begin, end = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+domains = [
+    # YouTube
+    "youtube.com", "youtu.be", "ytimg.com", "googlevideo.com", "ggpht.com",
+    "youtube-nocookie.com", "youtubekids.com", "youtubegaming.com",
+    "youtubeeducation.com", "youtubemusic.com", "ytstatic.com",
+    # Discord
+    "discord.com", "discord.gg", "discordapp.com", "discordapp.net",
+    "discord.co", "discord.dev", "discord.new", "discord.media",
+    "discordmerch.com", "discordstatus.com", "discord-activities.com",
+    "discordactivities.com", "discordpartygames.com", "discordapp.io",
+    "discordcdn.com",
+]
+try:
+    info = path.stat()
+    mode = stat.S_IMODE(info.st_mode)
+except OSError:
+    info, mode = None, 0o644
+try:
+    old = path.read_text(encoding="utf-8", errors="replace").splitlines()
+except OSError:
+    old = []
+
+# Старый блок выкидываем целиком вместе с прошлой версией списка; наши домены,
+# оставшиеся вне блока (старый список zapret1), тоже — их место в блоке.
+own = set(domains)
+kept, in_block = [], False
+for line in old:
+    stripped = line.strip()
+    if stripped == begin:
+        in_block = True
+        continue
+    if stripped == end:
+        in_block = False
+        continue
+    if in_block or stripped.lower() in own:
+        continue
+    kept.append(line)
+while kept and not kept[-1].strip():
+    kept.pop()
+lines = kept + [begin, *domains, end]
+
+try:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".omavpn-hosts-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
+            out.write("\n".join(lines) + "\n")
+            os.fchmod(out.fileno(), mode)
+            if info is not None:
+                try:
+                    os.fchown(out.fileno(), info.st_uid, info.st_gid)
+                except OSError:
+                    pass
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+except OSError as exc:
+    print(f"zapret2 hostlist: не удалось записать {path}: {exc}", file=sys.stderr)
+    sys.exit(1)
+PY
 }
