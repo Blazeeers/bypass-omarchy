@@ -13,7 +13,11 @@
 
 * лента хранит только переходы; отдельно хранятся метки свежих самопроверок
   и их уровни, включая проверки без перехода;
-* обе коллекции ограничены :data:`MAX_AGE_HOURS` и :data:`MAX_ROWS`;
+* лента действий тоже сохраняется сюда: ``activity`` живёт
+  :data:`MAX_AGE_HOURS` и переживает ротацию ``guard.log`` и короткое окно
+  панели, поэтому суточный счётчик лечений не зависит от размера журнала;
+* обе коллекции ограничены :data:`MAX_AGE_HOURS` и :data:`MAX_ROWS`
+  (лента действий — :data:`MAX_ACTIVITY_ROWS`);
 * история вспомогательная: битый/отсутствующий файл даёт пустой список, а не
   исключение. Перезапуск агента историю не теряет — она на диске.
 """
@@ -26,7 +30,7 @@ import threading
 import time
 from typing import Any, Iterable
 
-from . import paths
+from . import activity as activity_mod, paths
 from .store import save_json
 
 __all__ = [
@@ -45,6 +49,9 @@ MAX_AGE_HOURS = 48.0
 #: Предел записей. Штатный темп (раз в 10 минут) даёт 288 за двое суток; потолок
 #: нужен на случай ручных перепроверок и старых раздутых файлов.
 MAX_ROWS = 500
+#: Лента действий хранится в ``history.json`` отдельно от короткой ленты панели:
+#: суточная сводка не должна зависеть от ротации ``guard.log``.
+MAX_ACTIVITY_ROWS = activity_mod.HISTORY_LIMIT
 #: Окно сводки по умолчанию — сутки (история хранится дольше, чем показываем).
 DEFAULT_WINDOW_HOURS = 24.0
 
@@ -77,20 +84,33 @@ def _window(hours: Any) -> float:
     return value
 
 
-def _read(root: str | os.PathLike[str] | None = None) -> tuple[list[dict], list[dict]]:
-    """Переходы и проверки с диска. Для старого списка оценки приближённые."""
+def _read(
+    root: str | os.PathLike[str] | None = None,
+) -> tuple[list[dict], list[dict], list[dict]]:
+    """Переходы, проверки и лента действий с диска.
+
+    Для старого списка оценками проверок служат сами переходы; ленты действий
+    в старом формате нет.
+    """
     try:
         data = json.loads(paths.history_path(root).read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return [], []
+        return [], [], []
 
-    def records(value: Any) -> list[dict]:
+    def records(
+        value: Any, limit: int = MAX_ROWS, newest_first: bool = False
+    ) -> list[dict]:
         if not isinstance(value, list):
             return []
-        return [row for row in value if isinstance(row, dict)][-MAX_ROWS:]
+        rows = [row for row in value if isinstance(row, dict)]
+        return rows[:limit] if newest_first else rows[-limit:]
 
     if isinstance(data, dict):
-        return records(data.get("rows")), records(data.get("checks"))
+        return (
+            records(data.get("rows")),
+            records(data.get("checks")),
+            records(data.get("activity"), MAX_ACTIVITY_ROWS, newest_first=True),
+        )
     transitions = records(data)
     # В старом формате есть только время перехода, не health.checked.
     # Переносим по одному наблюдению на метку: после первой записи это уже
@@ -100,13 +120,30 @@ def _read(root: str | os.PathLike[str] | None = None) -> tuple[list[dict], list[
         at = _as_time(row.get("at"), 0.0)
         if 0 < at < float("inf"):
             legacy_checks[at] = {"at": at, "level": row.get("level"), "legacy": True}
-    return transitions, list(legacy_checks.values())
+    return transitions, list(legacy_checks.values()), []
 
 
 def _trim(rows: Iterable[dict], now: float) -> list[dict]:
     cutoff = now - MAX_AGE_HOURS * 3600.0
     kept = [row for row in rows if _as_time(row.get("at"), 0.0) >= cutoff]
     return kept[-MAX_ROWS:]
+
+
+def _trim_activity(rows: Iterable[dict], now: float) -> list[dict]:
+    """Возраст и лимит сохранённой ленты действий (ключ времени — ``ts``)."""
+    cutoff = now - MAX_AGE_HOURS * 3600.0
+    kept = [
+        row
+        for row in rows
+        if isinstance(row, dict)
+        and _as_time(row.get("ts", row.get("at", 0)), 0.0) >= cutoff
+    ]
+    # Как в ``activity.merge_entries``: новые сверху, лишнее — самые старые.
+    kept.sort(
+        key=lambda row: (_as_time(row.get("ts", row.get("at", 0)), 0.0), _str(row.get("text"))),
+        reverse=True,
+    )
+    return kept[:MAX_ACTIVITY_ROWS]
 
 
 def _row_from_state(state: dict, moment: float) -> dict:
@@ -171,7 +208,7 @@ def append(
         and not health.get("stale")
     )
     with _LOCK:
-        old_rows, old_checks = _read(root)
+        old_rows, old_checks, old_activity = _read(root)
         changed = not old_rows or signature(old_rows[-1]) != signature(row)
         kept = _trim([*old_rows, row] if changed else old_rows, moment)
         if not kept and not changed:
@@ -189,12 +226,30 @@ def append(
             else:
                 checks = [*checks, {"at": checked, "level": row["level"]}]
         checks = _trim(checks, moment)
-        if kept != old_rows or checks != old_checks:
-            save_json(paths.history_path(root), {"rows": kept, "checks": checks})
+        # Лента действий живёт дольше короткого окна панели (2 ч / 60 записей):
+        # иначе лечение исчезает из суточной сводки после ротации guard.log.
+        incoming_activity = state.get("activity")
+        activity_rows = activity_mod.merge_entries(
+            old_activity,
+            incoming_activity if isinstance(incoming_activity, list) else [],
+            now=moment,
+            window=MAX_AGE_HOURS * 3600.0,
+            limit=MAX_ACTIVITY_ROWS,
+        )
+        activity_rows = _trim_activity(activity_rows, moment)
+        if (
+            kept != old_rows
+            or checks != old_checks
+            or activity_rows != old_activity
+        ):
+            save_json(
+                paths.history_path(root),
+                {"rows": kept, "checks": checks, "activity": activity_rows},
+            )
     state["history_summary"] = summary(
         rows=kept,
         checks=checks,
-        activity=state.get("activity"),
+        activity=activity_rows,
         root=root,
         now=moment,
     )
@@ -211,7 +266,7 @@ def rows(
     window = _window(hours)
     cutoff = when - window * 3600.0
     with _LOCK:
-        data, _checks = _read(root)
+        data, _checks, _activity = _read(root)
     return [row for row in data if cutoff <= _as_time(row.get("at"), 0.0) <= when]
 
 
@@ -227,7 +282,7 @@ def report(
     window = _window(hours)
     cutoff = when - window * 3600.0
     with _LOCK:
-        transitions, checks = _read(root)
+        transitions, checks, _activity = _read(root)
     args = {
         "rows": transitions,
         "checks": checks,
@@ -261,18 +316,20 @@ def _activity_for_window(
     rows: list[dict] = []
     if isinstance(activity, (list, tuple)):
         rows.extend(item for item in activity if isinstance(item, dict))
-    try:
-        from . import activity as activity_mod
-    except Exception:  # импорт не должен ронять историю
-        return rows
+    # Сохранённая в history.json лента переживает ротацию guard.log и короткое
+    # окно панели: суточный счётчик не зависит от того, что осталось в файле.
+    rows.extend(_read(root)[2])
     window = max(1.0, float(hours) * 3600.0)
     try:
         journal = activity_mod.ActivityJournal(
-            root, window=window, limit=activity_mod.HISTORY_LIMIT
+            root, window=window, limit=MAX_ACTIVITY_ROWS
         )
         rows.extend(journal.read_sources())
+    except Exception:  # журнал не должен ронять историю
+        pass
+    try:
         return activity_mod.merge_entries(
-            [], rows, now=now, window=window, limit=activity_mod.HISTORY_LIMIT
+            [], rows, now=now, window=window, limit=MAX_ACTIVITY_ROWS
         )
     except Exception:
         return rows
@@ -281,7 +338,6 @@ def _activity_for_window(
 def _activity_heals(activity: Any, cutoff: float) -> int:
     if not isinstance(activity, list):
         return 0
-    from .activity import NO_ACTION_MARKERS
 
     count = 0
     for entry in activity or []:
@@ -292,7 +348,7 @@ def _activity_heals(activity: Any, cutoff: float) -> int:
             continue
         kind = _str(entry.get("kind")).lower()
         text = _str(entry.get("text")).lower()
-        if any(marker in text for marker in NO_ACTION_MARKERS):
+        if any(marker in text for marker in activity_mod.NO_ACTION_MARKERS):
             # Старая запись могла быть классифицирована как heal до исправления:
             # прямой текст guard важнее сохранённого kind.
             continue
@@ -326,7 +382,7 @@ def summary(
     cutoff = when - window * 3600.0
     if rows is None:
         with _LOCK:
-            source, checks = _read(root)
+            source, checks, _activity = _read(root)
     else:
         source = list(rows)
 

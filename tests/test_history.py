@@ -341,3 +341,21 @@ def test_daily_summary_reads_past_four_hundred_newer_lines(sandbox):
     report = history.report(hours=24, now=moment)
 
     assert report["history_summary"]["heals"] == 1
+
+
+def test_daily_summary_keeps_heal_after_guard_log_rotation(sandbox):
+    moment = time.time()
+    old = moment - 3 * 3600
+    snapshot = _snapshot()
+    snapshot["activity"] = [
+        {"ts": int(old), "kind": "heal", "text": "перезапустил sing-box"}
+    ]
+    history.append(snapshot, now=moment)
+
+    # guard.log уже не содержит событие, а короткая лента панели его выбросила.
+    report = history.report(activity=[], hours=24, now=moment)
+    assert report["history_summary"]["heals"] == 1
+
+    # Двое суток спустя запись честно выпадает из хранения.
+    later = history.report(activity=[], hours=24, now=moment + 49 * 3600)
+    assert later["history_summary"]["heals"] == 0
