@@ -657,6 +657,25 @@ else
   warn "Caps: sudo setcap cap_net_admin,cap_net_raw+ep $SYS_BIN/sing-box"
 fi
 
+# Root-копия ядра и пользовательская не всегда совпадают: install мог
+# скопировать старый файл (не докачался релиз, остался бинарь от прежней
+# установки), либо root-часть вообще не выполнялась, а $SYS_BIN/xray остался
+# от прошлой установки. bin/omavpn запускает именно $SYS_BIN/xray, поэтому
+# «ядро обновлено» по пользовательской копии было бы враньём. Сверка стоит
+# ВНЕ if [ "$HOOK_OK" = 1 ]: внутри ветки сразу после копирования файлы
+# заведомо идентичны и warn недостижим. Нет xray (или он не запускается) —
+# пропускаем молча; код возврата установки не меняется.
+if [ -x "$SYS_BIN/xray" ] && [ -x "$BIN_DIR/xray" ]; then
+  SYS_XRAY_VER="$(timeout 5 "$SYS_BIN/xray" version 2>/dev/null | head -n 1 || true)"
+  USR_XRAY_VER="$(timeout 5 "$BIN_DIR/xray" version 2>/dev/null | head -n 1 || true)"
+  if [ -n "$SYS_XRAY_VER" ] && [ -n "$USR_XRAY_VER" ] &&
+     [ "$SYS_XRAY_VER" != "$USR_XRAY_VER" ]; then
+    warn "ядро в $SYS_BIN/xray отличается от $BIN_DIR/xray — проверь установку"
+    warn "  root: $SYS_XRAY_VER"
+    warn "  user: $USR_XRAY_VER"
+  fi
+fi
+
 # --- Плагин панели -----------------------------------------------------------
 if ! install_panel_plugin; then
   warn "Плагин панели не готов: $PANEL_FAIL"

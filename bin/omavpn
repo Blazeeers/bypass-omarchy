@@ -316,6 +316,7 @@ BUILTIN_DIRECT_DOMAINS = [
     "youtu.be",
     "ytimg.com",
     "googlevideo.com",
+    "ggpht.com",
     "youtube-nocookie.com",
     "youtubekids.com",
     "youtubegaming.com",
@@ -600,7 +601,7 @@ def proxy_domains(overrides: dict | None = None) -> list:
     """Домены, которые обязаны идти через VPN (правило ПЕРЕД direct)."""
     over = route_overrides() if overrides is None else overrides
     forced_direct = {dom for dom, ent in over.items() if ent["path"] == "direct"}
-    result = [dom for dom in ALWAYS_PROXY_DOMAINS if dom not in forced_direct]
+    result = list(ALWAYS_PROXY_DOMAINS)
     # Discord через VPN: без этого direct-правило (DEFAULT_DIRECT_DOMAINS или
     # direct_domains.txt) уводит gateway.discord.gg и cdn.discordapp.com мимо
     # туннеля — при живом API клиент висит на «подключение» (07.12.2026).
@@ -688,40 +689,23 @@ def zapret_active() -> bool:
     return mode not in ZAPRET_NO_BYPASS
 
 
-def direct_domains() -> list:
-    """Список direct-правила: ALWAYS_DIRECT + встроенные + файл/умолчания + оверрайды.
-
-    Приоритет (он же порядок правил в build_singbox):
-    override → ALWAYS_PROXY_DOMAINS → direct_domains.txt → final=proxy.
-    Поэтому домены, которым положено идти в туннель, отсюда вычищаются — даже
-    если их записал zapret-autotune (этот файл он перезаписывает сам).
-
-    BUILTIN_DIRECT_DOMAINS (видео YouTube) идут ПЕРЕД файлом и только когда
-    zapret реально работает: автотюн не должен уводить видеотрафик в туннель,
-    но в режиме `vpn` (zapret выключен) прямой путь для видео недоступен, и
-    домены обязаны уйти в туннель. Снять их оттуда может и оверрайд
-    `route set <домен> proxy` — правило proxy стоит первым.
-    """
-    over = route_overrides()
-    proxied = set(proxy_domains(over))
-    result: list[str] = []
-
-    def add(dom: str) -> None:
-        dom = norm_domain(dom)
-        if dom and not dom.startswith("#") and dom not in proxied and dom not in result:
-            result.append(dom)
-
-    for dom in ALWAYS_DIRECT_DOMAINS:
-        add(dom)
-    if zapret_active():
-        for dom in BUILTIN_DIRECT_DOMAINS:
-            add(dom)
-    # Файл читается общим разборщиком: комментарии, пустые строки и мусор.
-    for dom in _direct_file_domains()[0]:
-        add(dom)
-    for dom, ent in over.items():
-        if ent["path"] == "direct":
-            add(dom)
+def direct_domains(rules: tuple | None = None, *, tail_only: bool = False) -> list:
+    """Суффиксы direct, не перекрытые более ранним правилом proxy."""
+    rules = _domain_rules() if rules is None else rules
+    if not rules:
+        return []
+    result = []
+    start = len(rules) - 1 if tail_only else 0
+    for index in range(start, len(rules)):
+        path, group = rules[index]
+        if path != "direct":
+            continue
+        for dom, *_ in group:
+            # Только правила, стоящие выше этой группы в порядке sing-box:
+            # более поздняя proxy-группа не перекрывает домен здесь.
+            prior = _domain_route(dom, rules[:index])
+            if dom not in result and (prior[0] == "direct" or prior[1] == "final"):
+                result.append(dom)
     return result
 
 
@@ -739,13 +723,15 @@ YOUTUBE_REASON_BACK = "аудит: обход снова пропускает Yo
 # группы и не снять при возврате — `route list` показывал бы чужое решение, а
 # аудит маршрутов (bypass-status) уже научен такую причину не трогать.
 YOUTUBE_LEGACY_REASON = "аудит: guard — обход не тянет"
+YOUTUBE_AUDIT_PROXY_REASON = "аудит: direct не отвечает"
 
 
 def _youtube_own_reason(reason) -> bool:
     """Оверрайд поставлен правилом YouTube→VPN (включая legacy-причину)."""
     text = str(reason or "")
     return (text.startswith(YOUTUBE_REASON_PREFIX)
-            or text.startswith(YOUTUBE_LEGACY_REASON))
+            or text.startswith(YOUTUBE_LEGACY_REASON)
+            or text == YOUTUBE_AUDIT_PROXY_REASON)
 
 # Проба обхода: точки, которые вместе дают «настоящий контент», а не просто
 # код ответа — тот же набор доказательств, что у svc_youtube_ok в omavpn-guard.
@@ -774,11 +760,54 @@ YT_MEDIA_PAGE = "https://www.youtube.com/watch?v=aqz-KE-bpKQ"
 # HLS-манифест (m3u8) — плейлист, а не байты. Нужен настоящий videoplayback.
 YT_MEDIA_FORMAT = "worstvideo[protocol^=https]/worstaudio[protocol^=https]/worst"
 YT_MEDIA_CACHEFILE = STATE / "youtube_media.json"
+YT_NETWORK_FILE = STATE / "youtube_network.json"
 YT_MEDIA_TTL = 1800.0            # 30 минут: сама ссылка живёт часами, а yt-dlp — 3-5 с
 YT_MEDIA_EXTRACT_TIMEOUT = 12.0  # дольше не ждём: guard спрашивает пробу раз в 10 мин
 YT_MEDIA_CURL_TIMEOUT = 10.0
 YT_MEDIA_SAMPLE = 262144         # просим первые 256 КБ
 YT_MEDIA_MIN_BYTES = 153600      # 150 КБ: меньше — не поток, а обрыв или заглушка
+
+
+def _youtube_domain(dom: str) -> bool:
+    return any(dom == root or dom.endswith("." + root) for root in BUILTIN_DIRECT_DOMAINS)
+
+
+def _youtube_wan() -> tuple[str, str]:
+    """Физический IPv4 WAN и идентификатор сети для существующей пробы curl -4."""
+    for route in _run_out(["ip", "-4", "-o", "route", "show", "default"], 2).splitlines():
+        match = re.search(r"\bdev ([\w.-]+)", route)
+        if not match or "linkdown" in route.split():
+            continue
+        iface = match[1]
+        if not (Path("/sys/class/net") / iface / "device").exists():
+            continue
+        addr = _wan_ipv4(iface)
+        if not addr:
+            continue
+        gateway = re.search(r"\bvia (\S+)", route)
+        if not gateway:
+            continue
+        gw = gateway[1]
+        neighbor = _run_out(["ip", "-4", "neigh", "show", gw, "dev", iface], 2)
+        mac = re.search(r"\blladdr ([0-9a-f:]+)", neighbor, re.I)
+        # SSID/адрес шлюза могут совпадать у разных сетей; без MAC не доверяем.
+        if not mac:
+            return iface, ""
+        try:
+            boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        except OSError:
+            return iface, ""
+        ssid = _run_out(["iwgetid", "-r", iface], 2)
+        key = "|".join((boot, iface, addr, gw, mac[1].lower(), ssid))
+        return iface, hashlib.sha256(key.encode()).hexdigest()
+    return "", ""
+
+
+def youtube_confirmed() -> bool:
+    saved = load_json(YT_NETWORK_FILE, {})
+    if not isinstance(saved, dict) or not saved.get("network"):
+        return False
+    return zapret_active() and _youtube_wan()[1] == saved["network"]
 
 
 def youtube_group_domains() -> list:
@@ -816,7 +845,7 @@ def _probe_http(url: str, timeout: float = YOUTUBE_PROBE_TIMEOUT, iface: str = "
     VPN, а не обход (проверено: local_ip при этом равен адресу физического
     интерфейса).
     """
-    cmd = ["curl", "-4", "-s", "-L", "--max-time", str(timeout),
+    cmd = ["curl", "-4", "-s", "-L", "--noproxy", "*", "--max-time", str(timeout),
            "-w", "\n%{http_code}\t%{content_type}\t%{size_download}\t%{local_ip}"]
     if iface:
         cmd += ["--interface", iface]
@@ -856,30 +885,17 @@ def youtube_group_state(over: dict | None = None) -> dict:
     `over` — уже прочитанные оверрайды (см. route_entries): не читаем файл
     второй раз внутри лока.
 
-    Фактический путь считается с поправкой на `zapret_active()`: встроенные
-    видео-домены попадают в direct-правило только при живом обходе
-    (`direct_domains()`), поэтому в режиме `vpn`/`off` они и без оверрайда идут
-    в туннель. Без этой поправки `youtube proxy` на такой сети ставил бы
-    оверрайды «на всякий случай», возвращал changed=true, лишний раз
-    перезапускал туннель и жег кулдаун в guard.
+    Путь берётся из тех же правил, по которым собирается sing-box.
     """
     over = route_overrides() if over is None else over
     rows = {row["domain"]: row for row in route_entries(over)}
     group = youtube_group_domains()
-    ours = {dom for dom, ent in over.items()
-            if ent["path"] == "proxy" and _youtube_own_reason(ent["reason"])}
+    ours = {dom for dom, ent in over.items() if _youtube_domain(dom)
+            and ent["path"] == "proxy" and _youtube_own_reason(ent["reason"])}
     zapret_on = zapret_active()
-    proxied = []
-    for dom in group:
-        row = rows.get(dom) or {}
-        path = row.get("path")
-        if (path == "direct" and not zapret_on and row.get("source") != "override"
-                and dom in BUILTIN_DIRECT_DOMAINS):
-            path = "proxy"        # BUILTIN не подмешан: домен идёт по final=proxy
-        if path == "proxy":
-            proxied.append(dom)
+    proxied = [dom for dom in group if rows[dom]["path"] == "proxy"]
     return {"group": group, "proxied": proxied,
-            "ours": sorted(ours & set(group)), "zapret_active": zapret_on}
+            "ours": sorted(ours), "zapret_active": zapret_on}
 
 
 def _yt_media_state() -> dict:
@@ -935,7 +951,7 @@ def _yt_media_download(url: str, iface: str,
     TUN запрос иначе ушёл бы в туннель (и мерил бы VPN), `local_ip` подтверждает,
     что проба действительно шла с физического интерфейса.
     """
-    cmd = ["curl", "-4", "-sL", "-o", "/dev/null", "--max-time", str(timeout),
+    cmd = ["curl", "-4", "-sL", "--noproxy", "*", "-o", "/dev/null", "--max-time", str(timeout),
            "-r", f"0-{YT_MEDIA_SAMPLE - 1}",
            "-w", "%{http_code}\t%{size_download}\t%{local_ip}"]
     if iface:
@@ -1046,8 +1062,8 @@ def youtube_direct_ok(timeout: float = YOUTUBE_PROBE_TIMEOUT) -> dict:
                 "strategy_ok": strategy_ok, "probe_iface": "", "wan_ip": "",
                 "probe_mode": "", "checks": {}, **group_fields}
 
-    iface = _wan_iface() if cur_path != "direct" else ""
-    if cur_path != "direct" and not iface:
+    iface, network = _youtube_wan()
+    if not iface:
         # youtube.com уже в туннеле, а физический интерфейс не нашёлся: проба
         # ушла бы в туннель, и VPN был бы выдан за обход. Честнее «не проверено»,
         # чем ложное «обход работает» (по нему guard снял бы нужные оверрайды).
@@ -1063,15 +1079,16 @@ def youtube_direct_ok(timeout: float = YOUTUBE_PROBE_TIMEOUT) -> dict:
     page = _probe_http(YOUTUBE_PAGE_URL, timeout, iface, keep_body=True)
     icon = _probe_http(YOUTUBE_ICON_URL, timeout, iface)
     media = _yt_media_probe(iface)
-    if media["skip"]:
+    media_skipped = bool(media["skip"])
+    if media_skipped:
         # Аварийный путь: медиа-пробу сделать нечем. Код ответа redirector'а —
         # слабое доказательство, но «вечный bad» на машине без yt-dlp хуже:
-        # guard держал бы YouTube в туннеле без надежды на возврат. Причина
-        # отката уходит в checks/reason, чтобы ложное «обход работает» можно
-        # было объяснить по `youtube check --json`.
+        # guard держал бы YouTube в туннеле без надежды на возврат. CDN тогда не
+        # судится вовсе (ни код, ни local_ip), а причина уходит в checks/reason,
+        # чтобы решение можно было объяснить по `youtube check --json`.
         cdn = _probe_http(YOUTUBE_CDN_URL, timeout, iface)
-        cdn_ok = cdn["code"] in (200, 204)
-        cdn_note = f"redirector HTTP {cdn['code']} (страховка: {media['why']})"
+        cdn_ok = False  # redirector без медиа не доказывает рабочий путь
+        cdn_note = f"CDN не проверялся: redirector HTTP {cdn['code']} ({media['why']})"
     else:
         cdn = media
         cdn_ok = media["ok"]
@@ -1085,38 +1102,38 @@ def youtube_direct_ok(timeout: float = YOUTUBE_PROBE_TIMEOUT) -> dict:
     icon_ok = (icon["code"] == 200 and str(icon["ctype"]).startswith("image/")
                and icon["size"] > 500)
 
-    # Проба считалась прямой, если TUN не мешал (текущий путь direct: трафик идёт
-    # по правилам sing-box в direct-outbound, где zapret и применяется) или curl
-    # подтвердил исход с адреса физического интерфейса.
-    if iface:
-        probed = bool(wan_ip) and any(chk["local_ip"] == wan_ip for chk in (page, icon, cdn))
-    else:
-        probed = True
+    # При пропущенной медиа-пробе судим только по странице и фавикону: требовать
+    # CDN, когда проверить его нечем, — значит навсегда оставить YouTube в proxy.
+    same_network = bool(network) and _youtube_wan() == (iface, network)
+    probed_checks = (page, icon) if media_skipped else (page, icon, cdn)
+    probed = (same_network and bool(wan_ip)
+              and any(chk["local_ip"] == wan_ip for chk in probed_checks))
+    direct_ok = (probed and page_ok and icon_ok
+                 and (media_skipped
+                      or (cdn_ok and all(chk["local_ip"] == wan_ip
+                                         for chk in (page, icon, cdn)))))
 
     if not page_ok:
         reason = ("страница YouTube не открылась" if page["code"] == 0 else
                   f"страница без признаков контента (HTTP {page['code']})")
     elif not icon_ok:
         reason = "превью/фавикон не отдаются"
-    elif not cdn_ok:
-        if media["skip"]:
-            reason = f"CDN googlevideo не отвечает ({media['why']})"
-        else:
-            reason = (f"медиа googlevideo не качается (HTTP {media['code']}, "
-                      f"{media['size'] // 1024} КБ из {YT_MEDIA_MIN_BYTES // 1024})")
+    elif not cdn_ok and not media_skipped:
+        reason = (f"медиа googlevideo не качается (HTTP {media['code']}, "
+                  f"{media['size'] // 1024} КБ из {YT_MEDIA_MIN_BYTES // 1024})")
+    elif direct_ok and media_skipped:
+        reason = f"CDN googlevideo не проверялся ({media['why']})"
     else:
         reason = ""
-    if not probed and not reason:
+    if not direct_ok and not reason:
         reason = "прямой путь не подтверждён (проба могла уйти в туннель)"
 
-    return {"ok": True, "direct_ok": bool(page_ok and icon_ok and cdn_ok),
-            "probed": probed, "reason": reason,
+    return {"ok": True, "direct_ok": bool(direct_ok), "network": network if direct_ok else "",
+            "probed": probed, "reason": reason, "media_skipped": media_skipped,
             "path_now": cur_path, "path_source": route.get("source", ""),
             "service": service, "strategy": strategy or "",
             "strategy_ok": strategy_ok, "probe_iface": iface, "wan_ip": wan_ip,
-            # interface — проба принудительно мимо TUN; rules — по правилам
-            # sing-box (путь YouTube был direct, туннель не при чём)
-            "probe_mode": "interface" if iface else "rules",
+            "probe_mode": "interface",
             **group_fields,
             "checks": {
                 "page": f"HTTP {page['code']}"
@@ -1129,7 +1146,8 @@ def youtube_direct_ok(timeout: float = YOUTUBE_PROBE_TIMEOUT) -> dict:
             }}
 
 
-def youtube_set(path: str, reason: str = "", restart: bool = True) -> dict:
+def youtube_set(path: str, reason: str = "", restart: bool = True,
+                confirmed_network: str = "") -> dict:
     """Переводит всю группу YouTube в туннель или возвращает её на обход.
 
     Группа, а не один домен: страница и видео разведены по разным правилам
@@ -1161,6 +1179,8 @@ def youtube_set(path: str, reason: str = "", restart: bool = True) -> dict:
         over = route_overrides()
         state = youtube_group_state(over)
         now = int(time.time())
+        confirmed_before = youtube_confirmed()
+        confirmation_changed = False
         if path == "proxy":
             for dom in state["group"]:
                 ent = over.get(dom)
@@ -1174,7 +1194,14 @@ def youtube_set(path: str, reason: str = "", restart: bool = True) -> dict:
                     continue
                 over[dom] = {"path": "proxy", "reason": reason, "ts": now}
                 changed.append(dom)
+            if YT_NETWORK_FILE.exists():
+                YT_NETWORK_FILE.unlink()
+                confirmation_changed = confirmed_before
         else:
+            if (not confirmed_network or confirmed_network != _youtube_wan()[1]
+                    or not zapret_active()):
+                return {"ok": False, "path": path, "changed": False, "count": 0,
+                        "restarted": False, "note": "нет двух прямых проб guard на текущей сети"}
             # Отчёт симметричен `proxy`: чужие оверрайды в группе мы не снимаем
             # и обязаны это показать, иначе «вернул всё» звучало бы как факт.
             for dom in state["group"]:
@@ -1185,13 +1212,16 @@ def youtube_set(path: str, reason: str = "", restart: bool = True) -> dict:
                 if dom in over:
                     over.pop(dom, None)
                     changed.append(dom)
+            save_json(YT_NETWORK_FILE, {"network": confirmed_network})
+            confirmation_changed = not confirmed_before
         restarted, note = False, "изменений нет"
         if changed:
             save_route_overrides(over)
+        if changed or confirmation_changed:
             note = "без перезапуска (--no-restart)"
             if restart:
                 restarted, note = _restart_after_route_change()
-    return {"ok": True, "path": path, "changed": bool(changed), "domains": changed,
+    return {"ok": True, "path": path, "changed": bool(changed or confirmation_changed), "domains": changed,
             "count": len(changed), "skipped_manual": skipped,
             "skipped_manual_count": len(skipped), "reason": reason,
             "restarted": restarted, "note": note}
@@ -1308,49 +1338,78 @@ def _rule_hit(dom: str, rule: list):
     return None
 
 
-def route_entries(over: dict | None = None) -> list:
-    """Полная картина маршрутов для `omavpn route list`.
+def _dedupe_group(group: list) -> list:
+    """Уникальные домены группы в исходном порядке, первая запись — главная.
 
-    Путь каждого домена считается **проходом по правилам в их порядке** —
-    ровно как это сделает sing-box:
-    proxy-правило (override proxy + ALWAYS_PROXY_DOMAINS) → direct-правило
-    (ALWAYS_DIRECT + direct_domains.txt + оверрайды direct) → final=proxy.
-    Поэтому таблица не может разойтись с конфигом: поддомен `youtubei.
-    googleapis.com` показывается как proxy, даже если родитель лежит в
-    direct_domains.txt.
-
-    `over` — уже прочитанные оверрайды: `youtube_set` держит лок и правит их
-    в памяти, и повторное чтение файла внутри лока давало две «правды» об одном
-    и том же (вторая могла быть уже чужой записью).
+    `ALWAYS_DIRECT_DOMAINS` подмешиваются в direct-группу всегда, а без
+    `direct_domains.txt` `_direct_file_domains()` возвращает те же умолчания.
+    Без дедупликации в sing-box уходило правило с повторяющимися
+    `domain_suffix`, а `direct_domains()` отдаёт уникальный список — конфиг и
+    `route list` расходились. Причина/источник первой записи сохраняются:
+    именно она объясняет, почему домен здесь.
     """
+    seen = set()
+    result = []
+    for entry in group:
+        if entry[0] in seen:
+            continue
+        seen.add(entry[0])
+        result.append(entry)
+    return result
+
+
+def _domain_rules(over: dict | None = None, confirmed: bool | None = None) -> tuple:
+    """Один порядок доменных правил для генератора и `route list`."""
     over = route_overrides() if over is None else over
-    now = int(time.time())
+    confirmed = youtube_confirmed() if confirmed is None else confirmed
     file_domains, file_exists = _direct_file_domains()
     forced_direct = {dom for dom, ent in over.items() if ent["path"] == "direct"}
-    proxy_over = [(dom, ent) for dom, ent in over.items() if ent["path"] == "proxy"]
-    direct_over = [(dom, ent) for dom, ent in over.items() if ent["path"] == "direct"]
-
-    # Каждая группа — одно правило build_singbox: (домен, источник, причина, ts).
-    proxy_rule: list = [(dom, "always", "", 0)
-                        for dom in ALWAYS_PROXY_DOMAINS if dom not in forced_direct]
-    # Discord через VPN — решение настройки, а не файла/умолчания. Домены с
-    # оверрайдом не дублируем: их источник честнее показать как `override`.
+    api_rule = [(dom, "always", "", 0) for dom in ALWAYS_PROXY_DOMAINS]
+    proxy_rule: list = []
+    manual_yt_proxy: list = []
+    manual_yt: list = []
+    yt_proxy: list = []
+    direct_rule: list = []
     if discord_via_vpn():
         proxy_rule += [(dom, "setting", "discord_via=vpn", 0)
                        for dom in DISCORD_DOMAINS
                        if dom not in forced_direct and dom not in over]
-    proxy_rule += [(dom, "override", ent["reason"], ent["ts"]) for dom, ent in proxy_over]
-    # Оверрайды direct — первыми в группе: путь от этого не меняется, но источник
-    # должен быть честным (`override`, а не `default-direct`/`file`), иначе
-    # `route list` прячет решение человека за встроенным списком.
-    direct_rule: list = [(dom, "override", ent["reason"], ent["ts"])
-                         for dom, ent in direct_over]
+    for dom, ent in over.items():
+        entry = (dom, "override", ent["reason"], ent["ts"])
+        if _youtube_domain(dom):
+            auto = ent["reason"].startswith("аудит")
+            if ent["path"] == "proxy":
+                (yt_proxy if auto else manual_yt_proxy).append(entry)
+            elif not auto:
+                manual_yt.append(entry)
+        else:
+            (proxy_rule if ent["path"] == "proxy" else direct_rule).append(entry)
     direct_rule += [(dom, "always", "", 0) for dom in ALWAYS_DIRECT_DOMAINS]
-    # Видео YouTube: встроенный список, приоритетнее direct_domains.txt.
-    direct_rule += [(dom, "default-direct", "", 0) for dom in BUILTIN_DIRECT_DOMAINS]
+    yt_rule = [(dom, "default-direct" if confirmed else "guard", "", 0)
+               for dom in BUILTIN_DIRECT_DOMAINS]
+    if confirmed:
+        direct_rule += yt_rule
+    else:
+        yt_proxy += yt_rule
     direct_rule += [(dom, "file" if file_exists else "default", "", 0)
                     for dom in file_domains]
-    rules = (("proxy", proxy_rule), ("direct", direct_rule))
+    return tuple((path, _dedupe_group(group)) for path, group in (
+        ("proxy", api_rule), ("proxy", manual_yt_proxy), ("direct", manual_yt),
+        ("proxy", yt_proxy), ("proxy", proxy_rule), ("direct", direct_rule)))
+
+
+def _domain_route(dom: str, rules: tuple) -> tuple:
+    for path, group in rules:
+        hit = _rule_hit(dom, group)
+        if hit:
+            return path, hit[1], hit[2], int(hit[3] or 0)
+    return "proxy", "final", "", 0
+
+
+def route_entries(over: dict | None = None, rules: tuple | None = None) -> list:
+    """Полная картина маршрутов для `omavpn route list`."""
+    rules = _domain_rules(over) if rules is None else rules
+    now = int(time.time())
 
     known: list = []
     for _, rule in rules:
@@ -1360,12 +1419,7 @@ def route_entries(over: dict | None = None) -> list:
 
     rows = []
     for dom in known:
-        path, source, reason, ts = "proxy", "final", "", 0
-        for group_path, rule in rules:
-            hit = _rule_hit(dom, rule)
-            if hit:
-                path, source, reason, ts = group_path, hit[1], hit[2], int(hit[3] or 0)
-                break
+        path, source, reason, ts = _domain_route(dom, rules)
         rows.append({"domain": dom, "path": path, "source": source, "reason": reason,
                      "ts": ts, "age": max(0, now - ts) if ts else None})
     return sorted(rows, key=lambda row: (row["path"] != "proxy", row["domain"]))
@@ -3198,8 +3252,14 @@ def build_singbox(profile_index: int, strict: bool, stack: str | None = None,
     # Домены, которым положено в туннель (ALWAYS_PROXY_DOMAINS + оверрайды) —
     # отдельным правилом ПЕРЕД direct: direct_domains.txt перезаписывает
     # zapret-autotune, доверять ему как источнику истины нельзя.
+    domain_rules = _domain_rules()
     forced = proxy_domains()
-    forced_rule = [{"domain_suffix": forced, "outbound": "proxy"}] if forced else []
+    def domain_rule(path, group):
+        return {"domain_suffix": [row[0] for row in group], "outbound": path}
+
+    youtube_rules = [domain_rule(path, group) for path, group in domain_rules[:-2] if group]
+    proxy_path, proxy_group = domain_rules[-2]
+    forced_rule = [domain_rule(proxy_path, proxy_group)] if proxy_group else []
     # Сети Valve (встроенные и из direct_cidrs.txt) читаем один раз: иначе файл
     # читается дважды и предупреждение о битой строке дублируется.
     valve_cidrs = direct_cidrs()
@@ -3319,6 +3379,7 @@ def build_singbox(profile_index: int, strict: bool, stack: str | None = None,
                             + ([f"{bootstrap_ip}/32"] if bootstrap_ip else []),
                  "outbound": "direct"},
                 {"ip_is_private": True, "outbound": "direct"},
+                *youtube_rules,
                 # Процессы из direct_processes.txt: Steam Remote Play должен
                 # видеть домашний внешний адрес и соединяться с пиром напрямую.
                 # Ставим до forced_rule, чтобы оверрайд домена не затянул
@@ -3337,7 +3398,7 @@ def build_singbox(profile_index: int, strict: bool, stack: str | None = None,
                 # обратно.
                 *([{"ip_cidr": valve_cidrs, "outbound": "direct"}]
                   if valve_cidrs else []),
-                {"domain_suffix": direct_domains(), "outbound": "direct"},
+                {"domain_suffix": direct_domains(domain_rules, tail_only=True), "outbound": "direct"},
                 {"process_name": TELEGRAM_PROCESSES, "outbound": tg_out["outbound"]},
                 *bypass,
                 # Процесс Xray (в т.ч. временный из `probe`) ходит к серверам
@@ -5334,6 +5395,7 @@ def main(argv: list) -> int:
     yt_proxy = _add_json(ytsub.add_parser("proxy", help="увести группу доменов YouTube в VPN"))
     yt_direct = _add_json(ytsub.add_parser("direct",
                                            help="вернуть группу YouTube на обход (снять свои оверрайды)"))
+    yt_direct.add_argument("--confirmed-network", default="", help=argparse.SUPPRESS)
     for ytp in (yt_proxy, yt_direct):
         ytp.add_argument("--reason", default="", help="почему так (сохраняется в оверрайде)")
         ytp.add_argument("--no-restart", action="store_true",
@@ -5504,10 +5566,15 @@ def main(argv: list) -> int:
             return 0 if res["ok"] else 1
         elif args.cmd == "route":
             if args.route_cmd == "list":
-                rows = route_entries()
                 over = route_overrides()
+                confirmed = youtube_confirmed()
+                rules = _domain_rules(over, confirmed)
+                rows = route_entries(rules=rules)
                 emit({"ok": True, "file": str(ROUTE_OVERRIDES_FILE),
                       "overrides": [{"domain": dom, **ent} for dom, ent in over.items()],
+                      "youtube_confirmed": confirmed,
+                      "domain_rules": [(path, [row[0] for row in group])
+                                       for path, group in rules if group],
                       # списки «всегда» нужны аудиту маршрутов: он не имеет права
                       # уводить их на противоположный путь (см. docs/route-audit.md)
                       "always_direct": list(ALWAYS_DIRECT_DOMAINS),
@@ -5539,7 +5606,8 @@ def main(argv: list) -> int:
                 # Ненулевой код — чтобы таймер/guard видели сбой без разбора JSON.
                 return 0 if res["direct_ok"] else 1
             elif args.youtube_cmd in ("proxy", "direct"):
-                res = youtube_set(args.youtube_cmd, args.reason, not args.no_restart)
+                res = youtube_set(args.youtube_cmd, args.reason, not args.no_restart,
+                                  getattr(args, "confirmed_network", ""))
                 note = " · перезапущено" if res["restarted"] else \
                     " · " + (res["note"] or "")
                 if not res["changed"]:

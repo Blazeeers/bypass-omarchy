@@ -507,8 +507,13 @@ def test_profile_domains_land_in_their_rules(cli, monkeypatch):
     cfg = _build_config(cli, monkeypatch)
     rules = cfg["route"]["rules"]
 
+    # ALWAYS_PROXY_DOMAINS живут отдельным proxy-правилом (порядок групп задаёт
+    # `_domain_rules`), поэтому forced здесь — правило с оверрайдами профиля,
+    # без «всегда proxy». Порядок относительно direct проверяется по нему.
+    forced_domains = [dom for dom in cli.proxy_domains()
+                      if dom not in cli.ALWAYS_PROXY_DOMAINS]
     forced_index = _rule_index(rules, outbound="proxy",
-                               domain_suffix=cli.proxy_domains())
+                               domain_suffix=forced_domains)
     direct_index = _rule_index(rules, outbound="direct",
                                domain_suffix=cli.direct_domains())
     assert forced_index >= 0 and direct_index >= 0

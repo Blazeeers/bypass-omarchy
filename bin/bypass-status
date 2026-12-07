@@ -35,6 +35,9 @@ def _home() -> str:
 
 
 HOME = _home()
+# Root-owned бинарники install.sh и bin/omavpn учитывают env одинаково:
+# при переезде из /usr/local/libexec/omavpn обе копии должны видеть новый путь.
+SYSTEM_BIN = os.environ.get("OMAVPN_SYSTEM_BIN", "").strip() or "/usr/local/libexec/omavpn"
 AUTOTUNE_DIR = "/var/lib/zapret-autotune"
 APP_CANDIDATES = ("omavpn", "wowvpn")
 PROXY_PROTOCOLS = {"vless", "vmess", "trojan", "shadowsocks", "hysteria2", "wireguard"}
@@ -164,13 +167,8 @@ BYPASS_DEPENDENT_DOMAINS = (
     "t.me",
 )
 
-# Домены, которым VPN заведомо хуже: видео YouTube качается напрямую в 10–25 МБ/с
-# и без zapret (проверено 22–23.10.2026: без обхода youtube.com 200, ytimg 204,
-# redirector.googlevideo 204), а через туннель googlevideo не отдаёт вовсе.
-# Поэтому аудит их в proxy не переводит никогда — только сообщает, что проба
-# не прошла. Обратное направление (proxy → direct) для них всегда разрешено:
-# залипший в туннеле видеодомен обязан вернуться на прямой путь.
-NEVER_PROXY_DOMAINS = (
+# Маршруты группы YouTube переключает только guard после прямых проб.
+YOUTUBE_GUARD_DOMAINS = (
     "youtube.com",
     "youtu.be",
     "ytimg.com",
@@ -1190,6 +1188,92 @@ def _proxy_port(app: str) -> int:
     return _inbound_port(app, "http") or _inbound_port(app, "socks") or 10809
 
 
+def _version_line(path: str) -> str:
+    """Первая строка вывода ``version`` у бинарника; пусто — нет файла/не отвечает.
+
+    Таймаут короткий: health зовётся каждые 5 минут и при открытии панели, а
+    зависшее ядро не должно задерживать весь свод. В сеть команда не ходит.
+    """
+    if not (os.path.isfile(path) and os.access(path, os.X_OK)):
+        return ""
+    for line in run([path, "version"], timeout=5).splitlines():
+        if line.strip():
+            return line.strip()
+    return ""
+
+
+def _program_version() -> str:
+    """Версия установленного пакета (``~/.local/lib/omavpn_core/__init__.py``)."""
+    text = _read_text(os.path.join(HOME, ".local", "lib", "omavpn_core", "__init__.py"))
+    match = re.search(r'__version__\s*=\s*["\']([^"\']+)["\']', text)
+    return match.group(1) if match else ""
+
+
+def _plugin_version() -> str:
+    """Версия из manifest.json плагина панели; пусто — плагин не установлен."""
+    path = os.path.join(HOME, ".config", "omarchy", "plugins",
+                        "io.github.blazeeers.omavpn", "manifest.json")
+    data = _read_json(path)
+    if isinstance(data, dict):
+        return str(data.get("version") or "").strip()
+    return ""
+
+
+def versions_item() -> dict:
+    """Сверка копий, которые обновляются врозь: CLI, ядро, программа и плагин.
+
+    root-копия обновляется install.sh под sudo, пользовательская — апдейтером;
+    ядро в SYSTEM_BIN — приоритетный путь bin/omavpn, а share/bin/xray — тень.
+
+    Рассинхрон здесь не ломает обход, поэтому state не бывает ни ``bad``, ни
+    ``warn``. Оба состояния участвуют в вердикте: ``health_items()`` даёт
+    ``verdict="warn"`` → :func:`health_level` → ``degraded``, а супервизор
+    лечит на ``down``/``degraded``. Штатный дрейф (root-копия отстала после
+    обновления апдейтером) запускал бы оздоровление зря, поэтому расхождение
+    нейтрально — ``idle``, а что именно разошлось, видно в ``detail``.
+    """
+    diffs: list[str] = []
+    checked: list[str] = []
+
+    local_cli = os.path.join(HOME, ".local", "bin", "omavpn")
+    system_cli = os.path.join(SYSTEM_BIN, "omavpn")
+    if os.path.isfile(local_cli) and os.path.isfile(system_cli):
+        checked.append("CLI")
+        try:
+            same = _sha256_file(local_cli) == _sha256_file(system_cli)
+        except OSError:
+            same = True          # не прочитать — не повод красить строку
+        if not same:
+            diffs.append("CLI: root-копия ≠ ~/.local/bin/omavpn")
+
+    user_xray = os.path.join(HOME, ".local", "share", "omavpn", "bin", "xray")
+    system_xray = os.path.join(SYSTEM_BIN, "xray")
+    user_xray_ver = _version_line(user_xray)
+    system_xray_ver = _version_line(system_xray)
+    if user_xray_ver and system_xray_ver:
+        checked.append("ядро")
+        if user_xray_ver != system_xray_ver:
+            diffs.append("ядро: root «" + system_xray_ver + "» ≠ local «"
+                         + user_xray_ver + "»")
+
+    program_ver = _program_version()
+    plugin_ver = _plugin_version()
+    if program_ver and plugin_ver:
+        checked.append("программа")
+        if program_ver != plugin_ver:
+            diffs.append("программа: установлено " + program_ver
+                         + ", в плагине " + plugin_ver)
+
+    if diffs:
+        return {"id": "versions", "name": "Версии", "state": "idle",
+                "detail": "; ".join(diffs)}
+    if not checked:
+        return {"id": "versions", "name": "Версии", "state": "idle",
+                "detail": "сверять нечего: нет root-копии, ядра или плагина"}
+    return {"id": "versions", "name": "Версии", "state": "ok",
+            "detail": ", ".join(checked) + ": совпадают"}
+
+
 def health_items(app: str, cli: str) -> tuple[list, dict]:
     """Все проверки «как есть сейчас» (VPN + zapret + сервисы)."""
     items: list[dict] = []
@@ -1372,6 +1456,9 @@ def health_items(app: str, cli: str) -> tuple[list, dict]:
                   "state": ("bad" if not tgws_on else
                             "ok" if tgws_working is True else "idle"),
                   "detail": detail})
+
+    # --- Версии: root-копии, ядро, программа против плагина ----------------
+    items.append(versions_item())
     return items, data
 
 
@@ -1618,11 +1705,10 @@ def _cli_route_rules(cli: str) -> tuple[list, list, list]:
         if not isinstance(row, dict) or not row.get("domain"):
             continue
         (proxy if row.get("path") == "proxy" else direct).append(str(row["domain"]))
-    rules = []
-    if proxy:
-        rules.append(("proxy", proxy))       # правило proxy стоит перед direct
-    if direct:
-        rules.append(("direct", direct))
+    rules = data.get("domain_rules")
+    if not isinstance(rules, list) or not rules:
+        rules = [(path, domains) for path, domains in (("proxy", proxy), ("direct", direct))
+                 if domains]
     always_direct = [str(d) for d in (data.get("always_direct") or []) if d]
     always_proxy = [str(d) for d in (data.get("always_proxy") or []) if d]
     if not always_direct and not always_proxy:
@@ -2134,62 +2220,7 @@ def run_route_audit() -> dict:
         socks = _vpn_socks(app)
         overrides = read_route_overrides(app)
         state = read_route_state(app)
-        # Понятные строки для журнала: что аудит сознательно не тронул и почему.
-        # JSON аудита — это и есть лог (`--route-audit` печатает его в journal).
-        # Копим домены, а текст собираем один раз: иначе фазы 0 и 0b писали по
-        # строке на один и тот же оверрайд.
-        guard_kept: list[str] = []
-
-        # --- фаза 0: залипшие видео-домены возвращаем на прямой путь ----------
-        # Видео YouTube через туннель не работает вовсе, значит оверрайд
-        # "proxy" для него — всегда ошибка (например, оставшаяся от версии,
-        # которая считала видео зависимым от обхода). Снимаем сразу, не
-        # дожидаясь суточной перепроверки, и перечитываем правила после одного
-        # рестарта — иначе пробы пойдут по устаревшему конфигу.
-        #
-        # Исключение — оверрайды правила «обход не пропускает YouTube»: их
-        # решение принимает guard, а не аудит (`_own_override`). Иначе правило
-        # работало бы через раз: guard уводит группу в туннель, аудит тут же
-        # возвращает её на мёртвый direct.
-        stuck = []
-        for dom, ent in overrides.items():
-            if not (in_list(dom, NEVER_PROXY_DOMAINS)
-                    and str((ent or {}).get("path") or "") == "proxy"):
-                continue
-            if _guard_override((ent or {}).get("reason")):
-                guard_kept.append(dom)
-                continue
-            if not _own_override(overrides, dom):
-                continue
-            stuck.append(dom)
-        if stuck and cli and socks:
-            # Без живого туннеля перезапускать нельзя: `omavpn restart` — это
-            # off+on, он поднял бы VPN, который человек выключил.
-            freed = []
-            saved: dict = {}
-            for dom in stuck:
-                res = cli_json_slow(cli, "route", "unset", dom, "--no-restart")
-                if res.get("ok"):
-                    saved[dom] = overrides.get(dom) or {}
-                    overrides.pop(dom, None)
-                    freed.append(dom)
-            if freed:
-                restarted, why_restart = _restart_vpn(cli)
-                if restarted:
-                    time.sleep(ROUTE_SETTLE)
-                    ctx = route_context(app, cli)
-                    rules = ctx["rules"]
-                    for dom in freed:
-                        result["actions"].append({
-                            "domain": dom, "from": "proxy", "to": "direct",
-                            "reason": "видео ходит только напрямую", "ok": True})
-                else:
-                    # конфиг не применился — возвращаем как было (и причину, и ts)
-                    for dom in freed:
-                        prev = saved.get(dom) or {"path": "proxy",
-                                                 "reason": ROUTE_AUDIT_REASON}
-                        _route_restore(cli, dom, prev)
-                        overrides[dom] = prev
+        guard_kept = [dom for dom in overrides if in_list(dom, YOUTUBE_GUARD_DOMAINS)]
         # --- фаза 0b: обход снова работает — возвращаем сервисы напрямую --
         # Оверрайд "proxy" аудит ставит, когда прямой путь не отвечал. Когда
         # zapret снова подобрал рабочую стратегию, держать сервис в туннеле
@@ -2211,7 +2242,7 @@ def run_route_audit() -> dict:
                     continue
                 if not _own_override(overrides, dom):
                     continue          # ручной оверрайд — не трогаем никогда
-                if dom in NEVER_PROXY_DOMAINS:
+                if in_list(dom, YOUTUBE_GUARD_DOMAINS) or in_list(dom, ctx["always_proxy"]):
                     continue
                 probe = probe_by_dom.get(dom)
                 if not probe:
@@ -2277,16 +2308,14 @@ def run_route_audit() -> dict:
                 continue
             job = {"probe": probe, "item": item, "from": path,
                    "previous": overrides.get(dom) or {}}
-            if not _own_override(overrides, dom):
+            if in_list(dom, YOUTUBE_GUARD_DOMAINS):
+                item["detail"] = detail + "; смену маршрута YouTube решает guard"
+            elif not _own_override(overrides, dom):
                 item["detail"] = detail + "; ручной оверрайд — не трогаю"
             elif path == "direct":
                 if in_list(dom, ctx["always_direct"]):
                     item["detail"] = (detail
                                       + "; помечен «только напрямую» — не переключаю")
-                elif in_list(dom, NEVER_PROXY_DOMAINS):
-                    # видео YouTube: через туннель оно не работает вовсе
-                    item["detail"] = (detail + "; видео ходит только напрямую — "
-                                      "в VPN не переключаю")
                 elif not socks:
                     item["detail"] = (detail + "; путь VPN проверить нечем "
                                       "(VPN выключен или в xray.json нет SOCKS)")
@@ -2446,7 +2475,7 @@ def run_route_audit() -> dict:
                                                       + back_why + " — откат не применён")
 
         ok = all(p["after"] for p in probes if not p.get("advisory"))
-        # действия фазы 0 (снятые залипшие видео-оверрайды) не теряем:
+        # действия фазы 0b не теряем:
         # result пересоздаётся ниже, а они уже лежат в старом result["actions"]
         pre_actions = [a for a in (result.get("actions") or []) if a.get("ok")]
         all_actions = pre_actions + actions
@@ -2526,6 +2555,8 @@ def run_route_recheck(force: bool = False) -> dict:
         candidates = []
         for dom, ent in overrides.items():
             if str(ent.get("path") or "") != "proxy":
+                continue
+            if in_list(dom, YOUTUBE_GUARD_DOMAINS) or in_list(dom, ALWAYS_PROXY_FALLBACK):
                 continue
             # `_own_override`, а не префикс: он же защищает решения guard'а по
             # YouTube, у которых причина тоже начинается с «аудит».

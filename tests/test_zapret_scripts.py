@@ -176,15 +176,20 @@ def test_merge_keeps_tls_default_for_http_strategy(tmp_path: Path):
 
 # --- zapret2-strategy: ключ сети -------------------------------------------
 
-def _fake_tools(tmp_path: Path, dev: str, ssid: str, mac: str) -> Path:
+def _fake_tools(tmp_path: Path, dev: str, ssid: str, mac: str, *,
+                family: int = 4, physical: bool = True, default: bool = True) -> dict:
     bindir = tmp_path / "bin"
     bindir.mkdir()
+    gateway, address = ("192.0.2.1", "192.0.2.2/24") if family == 4 else (
+        "fe80::1", "2001:db8::2/64")
+    route = f"default via {gateway} dev {dev} proto static" if default else ""
     (bindir / "ip").write_text(
         "#!/bin/sh\n"
         'case "$*" in\n'
-        f'  "-o route show default") echo "default via 192.168.1.1 dev {dev} proto dhcp";;\n'
-        f'  "neigh show 192.168.1.1") echo "192.168.1.1 dev {dev} lladdr {mac} REACHABLE";;\n'
-        "  *) exit 0 ;;\n"
+        f'  "-{family} -o route show default") echo "{route}";;\n'
+        f'  "-{family} -o addr show dev {dev} scope global up") echo "2: {dev} {address} scope global";;\n'
+        f'  "-{family} neigh show {gateway} dev {dev}") echo "{gateway} dev {dev} lladdr {mac} REACHABLE";;\n'
+        "  *) exit 1 ;;\n"
         "esac\n",
         encoding="utf-8",
     )
@@ -194,12 +199,22 @@ def _fake_tools(tmp_path: Path, dev: str, ssid: str, mac: str) -> Path:
     (bindir / "nmcli").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     for name in ("ip", "iwgetid", "nmcli"):
         (bindir / name).chmod(0o755)
-    return bindir
+    bash_env = tmp_path / "bash-env"
+    bash_env.write_text(
+        'function [ {\n'
+        '  if [[ "$1" == -e && "$2" == /sys/class/net/*/device ]]; then\n'
+        f'    [[ "$2" == "/sys/class/net/{dev if physical else ""}/device" ]]\n'
+        '  else\n'
+        '    builtin [ "$@"\n'
+        '  fi\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    return {"PATH": f"{bindir}:{os.environ['PATH']}", "BASH_ENV": str(bash_env)}
 
 
 def test_netkey_is_stable_and_uses_ssid(tmp_path: Path):
-    bindir = _fake_tools(tmp_path, "wlp2s0", "HomeNet", "aa:bb:cc:dd:ee:ff")
-    env = {"PATH": f"{bindir}:{os.environ['PATH']}"}
+    env = _fake_tools(tmp_path, "wlp2s0", "HomeNet", "aa:bb:cc:dd:ee:ff")
     first = _run("netkey", env=env)
     second = _run("netkey", env=env)
     assert first.returncode == 0, first.stderr
@@ -207,8 +222,201 @@ def test_netkey_is_stable_and_uses_ssid(tmp_path: Path):
 
 
 def test_netkey_falls_back_to_iface_and_mac(tmp_path: Path):
-    bindir = _fake_tools(tmp_path, "eth0", "", "11:22:33:44:55:66")
-    env = {"PATH": f"{bindir}:{os.environ['PATH']}"}
+    env = _fake_tools(tmp_path, "eth0", "", "11:22:33:44:55:66")
     done = _run("netkey", env=env)
     assert done.returncode == 0, done.stderr
     assert done.stdout.strip() == "net-eth0-11_22_33_44_55_66"
+
+
+@pytest.mark.parametrize("dev,physical,default", [("eth0", True, False), ("tun0", False, True)])
+def test_netkey_requires_physical_default(tmp_path, dev, physical, default):
+    env = _fake_tools(tmp_path, dev, "", "", physical=physical, default=default)
+    done = _run("netkey", env=env)
+    assert done.returncode != 0 and not done.stdout, "no physical default must mean no cache key"
+
+
+def test_netkey_accepts_ipv6_only_default(tmp_path):
+    env = _fake_tools(tmp_path, "eth0", "", "11:22:33:44:55:66", family=6)
+    done = _run("netkey", env=env)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == "net-eth0-11_22_33_44_55_66"
+
+
+def _stub(bindir, name, script):
+    executable = bindir / name
+    executable.write_text("#!/bin/sh\n" + script + "\n")
+    executable.chmod(0o755)
+
+
+@pytest.mark.parametrize("wan_disappears,starts", [(False, 2), (True, 1)])
+def test_failed_candidate_restores_config_and_restarts_only_on_valid_wan(
+        tmp_path, wan_disappears, starts):
+    env = _fake_tools(tmp_path, "eth0", "", "11:22:33:44:55:66")
+    bindir = tmp_path / "bin"
+    cfg = tmp_path / "config"
+    original = (
+        '# Managed by omavpn zapret2\nIFACE_WAN="eth0"\nIFACE_WAN6="eth0"\n'
+        'DISABLE_IPV4=0\nDISABLE_IPV6=1\nINIT_APPLY_FW=1\nNFQWS2_ENABLE=1\n'
+        + DEFAULT_OPT
+    )
+    cfg.write_text(original)
+    if wan_disappears:
+        ip = bindir / "ip"
+        ip.write_text(ip.read_text().replace("#!/bin/sh\n", '#!/bin/sh\n[ ! -f "$WAN_LOST" ] || exit 1\n'))
+    _stub(bindir, "id", "echo 0")
+    _stub(bindir, "sleep", "exit 0")
+    _stub(bindir, "pgrep", "exit 0")
+    _stub(bindir, "nft", "echo 'queue to 300'")
+    _stub(bindir, "systemctl", """
+case "$1" in
+  is-active) test -f "$ACTIVE" ;;
+  stop) echo stop >> "$CALLS"; rm -f -- "$ACTIVE" ;;
+  start) echo start >> "$CALLS"; touch "$ACTIVE" ;;
+  *) exit 99 ;;
+esac
+""")
+    _stub(bindir, "curl", 'touch "$WAN_LOST"; echo 503')
+    _stub(bindir, "yt-dlp", "exit 1")
+    _stub(tmp_path, "blockcheck2.sh", """
+echo '* COVERAGE'
+echo '2/2 : --filter-tcp=443 --filter-l7=tls --payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:tcp_md5'
+""")
+    active = tmp_path / "active"
+    active.touch()
+    calls = tmp_path / "calls"
+    env.update(ZAPRET_FORCE_VERSION="2", ZAPRET_DIR_OVERRIDE=str(tmp_path),
+               LOG=str(tmp_path / "log"), LOCK=str(tmp_path / "lock"),
+               STATE_DIR=str(tmp_path / "state"), ACTIVE=str(active),
+               CALLS=str(calls), WAN_LOST=str(tmp_path / "wan-lost"), WAN_IFACE="")
+    done = _run("rescan", env=env)
+    assert done.returncode == 3, done.stdout + done.stderr
+    assert cfg.read_text() == original, "failed candidate must not remain in config"
+    assert calls.read_text().splitlines().count("start") == starts
+    assert active.exists() is not wan_disappears
+
+
+def test_setup_does_not_restart_unadopted_config(tmp_path):
+    env = _fake_tools(tmp_path, "eth0", "", "")
+    bindir = tmp_path / "bin"
+    _stub(bindir, "id", "echo 0")
+    _stub(bindir, "getent", 'printf "tester:x:1:1::%s:/bin/sh\\n" "$HOME"')
+    calls = tmp_path / "calls"
+    _stub(bindir, "systemctl", f'touch "{calls}"; exit 97')
+    cfg = tmp_path / "config"
+    cfg.write_text(DEFAULT_OPT)
+    env.update(ZAPRET_FORCE_VERSION="2", ZAPRET_DIR_OVERRIDE=str(tmp_path))
+    # Prevent any future ordering regression from opening the real lock file.
+    script = STRATEGY.with_name("zapret-setup.sh")
+    setup = tmp_path / script.name
+    setup.write_text(script.read_text().replace(
+        '/run/zapret2-strategy.lock', str(tmp_path / "lock")))
+    for name in ("zapret-env.sh", "zapret2-wan.sh"):
+        (tmp_path / name).write_bytes(script.with_name(name).read_bytes())
+    done = subprocess.run([BASH, str(setup)], env={**os.environ, **env},
+                          capture_output=True, text=True, timeout=10)
+    assert done.returncode == 1 and "--adopt-zapret2" in done.stderr
+    assert not calls.exists(), "unadopted config must not trigger service operations"
+    assert cfg.read_text() == DEFAULT_OPT
+
+
+# --- check-wan: восстановление после обновления пакета ---------------------
+
+MANAGED_MARKER = "# Managed by omavpn zapret2\n"
+
+
+def _check_wan_env(tmp_path: Path, *, marker: bool) -> tuple[dict, Path, Path]:
+    """Фейковые ip/iwgetid/nmcli, конфиг zapret2 без метки и marker-файл."""
+    env = _fake_tools(tmp_path, "eth0", "", "11:22:33:44:55:66")
+    cfg = _write(tmp_path, "config", DEFAULT_OPT)
+    state = tmp_path / "state"
+    state.mkdir()
+    if marker:
+        (state / "zapret2.managed").write_text(f"config={cfg}\n", encoding="utf-8")
+    env.update(ZAPRET_FORCE_VERSION="2", ZAPRET_DIR_OVERRIDE=str(tmp_path),
+               ZAPRET2_STATE_DIR=str(state))
+    return env, cfg, state
+
+
+def test_check_wan_restores_binding_after_package_update(tmp_path: Path):
+    """pacman -Syu перезаписал config без метки, marker-файл в /etc остался:
+    служба не отказывает, а возвращает привязку WAN и метку."""
+    env, cfg, _ = _check_wan_env(tmp_path, marker=True)
+    done = _run("check-wan", env=env)
+    assert done.returncode == 0, done.stderr
+    text = cfg.read_text()
+    assert 'IFACE_WAN="eth0"' in text
+    assert 'IFACE_WAN6="eth0"' in text
+    assert "DISABLE_IPV4=0" in text
+    assert "DISABLE_IPV6=1" in text
+    assert "INIT_APPLY_FW=1" in text
+    assert "NFQWS2_ENABLE=1" in text
+    assert MANAGED_MARKER.strip() in text.splitlines()
+
+
+def test_check_wan_records_marker_for_legacy_managed_config(tmp_path: Path):
+    """zapret2 принят старым кодом: метка только в config, /etc/omavpn пуст.
+    check-wan обязан не отказать и дозаписать marker-файл."""
+    env = _fake_tools(tmp_path, "eth0", "", "11:22:33:44:55:66")
+    cfg = _write(tmp_path, "config", MANAGED_MARKER + DEFAULT_OPT)
+    state = tmp_path / "state"
+    state.mkdir()
+    env.update(ZAPRET_FORCE_VERSION="2", ZAPRET_DIR_OVERRIDE=str(tmp_path),
+               ZAPRET2_STATE_DIR=str(state))
+    done = _run("check-wan", env=env)
+    assert done.returncode == 0, done.stderr
+    marker = state / "zapret2.managed"
+    assert marker.is_file(), "marker-файл должен появиться и пережить обновление пакета"
+    assert marker.read_text().splitlines()[0] == f"config={cfg}"
+
+
+def test_check_wan_refuses_without_marker_file(tmp_path: Path):
+    env, cfg, _ = _check_wan_env(tmp_path, marker=False)
+    # Случай именно «чужой конфиг»: метки нет ни в файле, ни в /etc.
+    assert MANAGED_MARKER.strip() not in cfg.read_text().splitlines()
+    done = _run("check-wan", env=env)
+    assert done.returncode != 0
+    assert cfg.read_text() == DEFAULT_OPT, "чужой конфиг не трогаем"
+
+
+# --- zapret-setup: собственный бэкап-каталог не остаётся -------------------
+
+def test_setup_removes_own_backup_dir(tmp_path: Path):
+    env = _fake_tools(tmp_path, "eth0", "", "")
+    bindir = tmp_path / "bin"
+    home = tmp_path / "home"
+    sub = home / ".cache" / "omavpn" / "sub.json"
+    sub.parent.mkdir(parents=True)
+    sub.write_text('{"configs":[{"outbounds":[{"protocol":"vless",'
+                   '"settings":{"vnext":[{"address":"203.0.113.7"}]}}]}]}\n',
+                   encoding="utf-8")
+    (tmp_path / "ipset").mkdir()
+    _stub(bindir, "id", "echo 0")
+    _stub(bindir, "getent", 'printf "tester:x:1:1::%s:/bin/sh\\n" "$HOME"')
+    active = tmp_path / "active"
+    calls = tmp_path / "calls"
+    _stub(bindir, "systemctl", """
+case "$1" in
+  is-active) test -f "$ACTIVE" ;;
+  restart) echo restart >> "$CALLS"; touch "$ACTIVE" ;;
+  *) exit 99 ;;
+esac
+""")
+    cfg = tmp_path / "config"
+    cfg.write_text(MANAGED_MARKER)
+    env.update(ZAPRET_FORCE_VERSION="2", ZAPRET_DIR_OVERRIDE=str(tmp_path),
+               ZAPRET2_STATE_DIR=str(tmp_path / "state"),
+               ZAPRET2_STRATEGY_INSTALL="0", HOME=str(home),
+               ACTIVE=str(active), CALLS=str(calls))
+    script = STRATEGY.with_name("zapret-setup.sh")
+    setup = tmp_path / script.name
+    setup.write_text(script.read_text().replace(
+        '/run/zapret2-strategy.lock', str(tmp_path / "lock")))
+    for name in ("zapret-env.sh", "zapret2-wan.sh"):
+        (tmp_path / name).write_bytes(script.with_name(name).read_bytes())
+    done = subprocess.run([BASH, str(setup)], env={**os.environ, **env},
+                          capture_output=True, text=True, timeout=10)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "Готово" in done.stdout
+    leftovers = list(tmp_path.glob("config.omavpn-backup.*"))
+    assert leftovers == [], f"бэкап-каталог остался: {leftovers}"
+

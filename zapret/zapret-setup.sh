@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Настройка zapret (nfqws + nftables) для обхода Discord/YouTube поверх omavpn.
+# Настройка управляемого zapret2. Первый запуск: передать --adopt-zapret2.
 # Запуск от root:
 #     sudo bash ~/.local/share/omavpn/zapret-setup.sh
 #
@@ -7,68 +7,37 @@
 #   1. определяет WAN-интерфейс (или берёт WAN_IFACE), задаёт IFACE_WAN,
 #      включает nfqws, MODE_FILTER=none;
 #   2. пишет IP серверов omavpn в nozapret-исключение (чтобы не ломать туннель);
-#   3. включает и перезапускает zapret.service.
+#   3. перезапускает zapret2.service.
 set -euo pipefail
 _HERE="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=/dev/null
-[ -f "$_HERE/zapret-env.sh" ] && . "$_HERE/zapret-env.sh"
+. "$_HERE/zapret-env.sh"
+. "$_HERE/zapret2-wan.sh"
 
 if [ "$(id -u)" -ne 0 ]; then
   echo "Запусти через sudo: sudo bash $0"
   exit 1
 fi
 
-USER_NAME="${SUDO_USER:-$USER}"
+case "${1:-}" in
+  ""|--adopt-zapret2) [ "$#" -le 1 ] || exit 2 ;;
+  *) echo "Использование: $0 [--adopt-zapret2]" >&2; exit 2 ;;
+esac
+USER_NAME="${SUDO_USER:-${USER:-root}}"
 USER_HOME="$(getent passwd "$USER_NAME" | cut -d: -f6)"
-CFG="${ZAPRET_CONFIG:-/opt/zapret/config}"
-EXCL="${ZAPRET_EXCLUDE:-/opt/zapret/ipset/zapret-ip-exclude.txt}"
+CFG="$ZAPRET_CONFIG"
+EXCL="$ZAPRET_EXCLUDE"
 
-# WAN определяется сам (раньше здесь было жёстко wlp2s0 — на кабеле и на другой
-# машине zapret вставал не на тот интерфейс и не ловил трафик). VPN-интерфейсы
-# (omavpn0, tailscale0, tun*) пропускаем: WAN — это физический выход в сеть.
-wan_iface() {
-  ip -o route show default 2>/dev/null | awk '{
-    d="";
-    for (i=1;i<=NF;i++) if ($i=="dev") d=$(i+1);
-    if (d!="" && d!="omavpn0" && d!="tailscale0" && d !~ /^tun/) { print d; exit }
-  }'
-}
-WAN="${WAN_IFACE:-$(wan_iface)}"
-[ -n "$WAN" ] || {
-  echo "Не удалось определить WAN-интерфейс (нет маршрута по умолчанию?)."
-  echo "Запусти с явным указанием: sudo WAN_IFACE=wlp2s0 bash $0"
+[ "$ZAPRET_VERSION" = 2 ] && [ -f "$CFG" ] && [ ! -L "$CFG" ] &&
+  [ ! -L "$EXCL" ] || { echo "Нужен обычный конфиг zapret2 и исключения без symlink" >&2; exit 1; }
+if ! zapret2_managed "$CFG" && ! zapret2_adopted "$CFG" \
+   && [ "${1:-}" != --adopt-zapret2 ]; then
+  echo "Сторонний zapret2 не изменён. Для явной передачи управления: $0 --adopt-zapret2" >&2
   exit 1
-}
-
-[ -f "$CFG" ] || { echo "Нет $CFG — zapret не установлен?"; exit 1; }
-
-stamp="$(date +%Y%m%d-%H%M%S)"
-[ -f "$CFG.orig" ] || cp -a "$CFG" "$CFG.orig"
-cp -a "$CFG" "$CFG.bak.$stamp"
-# Бэкапы копились без чистки: каждый запуск setup оставлял ещё один файл
-# навсегда. Держим последние 3 — этого хватает, чтобы откатить текущий и
-# предыдущий прогон (то же правило, что у zapret-strategy.sh).
-{ ls -1dt "$CFG".bak.[0-9]* 2>/dev/null || true; } \
-  | tail -n +4 | while IFS= read -r old; do rm -f -- "$old"; done
-echo "==> Конфиг сохранён: $CFG.bak.$stamp"
-
-echo "==> WAN=$WAN, пользователь=$USER_NAME"
-python3 - "$CFG" "$WAN" <<'PY'
-import os, re, sys
-path, wan = sys.argv[1], sys.argv[2]
-text = open(path).read()
-
-def setopt(text, key, value):
-    if re.search(rf'^#?\s*{key}=', text, re.M):
-        return re.sub(rf'^#?\s*{key}=.*$', f'{key}={value}', text, count=1, flags=re.M)
-    return text.rstrip() + f"\n{key}={value}\n"
-
-text = setopt(text, 'IFACE_WAN', f'"{wan}"')
-text = setopt(text, os.environ.get('ZAPRET_ENABLE_VAR', 'NFQWS_ENABLE'), '1')
-text = setopt(text, 'MODE_FILTER', 'none')
-text = setopt(text, 'INIT_APPLY_FW', '1')
-open(path, 'w').write(text)
-PY
+fi
+exec 9>/run/zapret2-strategy.lock
+flock -n 9 || { echo "Уже выполняется настройка zapret2" >&2; exit 1; }
+zapret2_wan || { echo "Нет физического WAN с маршрутом по умолчанию" >&2; exit 1; }
 
 echo "==> Формирую исключение серверов omavpn"
 # Считаем во временный файл, а не в $EXCL: раньше `> "$EXCL"` уже обнулял
@@ -78,6 +47,45 @@ echo "==> Формирую исключение серверов omavpn"
 # то есть «успех» ломал VPN. Теперь пустой результат — ошибка: боевой файл не
 # трогаем, zapret не перезапускаем.
 EXCL_NEW="$(mktemp)"
+backup=
+was_active=0
+committed=0
+cleanup() {
+  local rc=$? restored=1
+  if [ -n "$backup" ] && [ "$committed" = 0 ]; then
+    echo "Откат zapret2: $backup" >&2
+    systemctl stop "$ZAPRET_SERVICE" || restored=0
+    cp -a "$backup/config" "$CFG" || restored=0
+    if [ -f "$backup/exclude" ]; then
+      cp -a "$backup/exclude" "$EXCL" || restored=0
+    else
+      rm -f -- "$EXCL" || restored=0
+    fi
+    if [ "$restored" = 0 ]; then
+      echo "Не удалось восстановить исходные файлы или остановить сервис" >&2
+      rc=1
+    elif [ "$was_active" = 1 ] && zapret2_wan && zapret2_scope "$CFG" check; then
+      systemctl start "$ZAPRET_SERVICE" || rc=1
+    fi
+  fi
+  rm -f -- "$EXCL_NEW"
+  # Бэкап — наш собственный каталог рядом с CFG (mktemp -d "${CFG}.omavpn-backup.XXXXXXXX").
+  # Удаляем только его и только по этому шаблону: CFG и чужие файлы не трогаем.
+  # Если откат не удался (restored=0), каталог — единственная копия исходников:
+  # оставляем и говорим, где он.
+  case "$backup" in
+    "$CFG".omavpn-backup.*)
+      if [ "$committed" = 1 ] || [ "$restored" = 1 ]; then
+        [ -d "$backup" ] && { rm -rf -- "$backup" || true; }
+      else
+        echo "Откат неполный — бэкап оставлен: $backup" >&2
+      fi ;;
+  esac
+  exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 python3 - "$USER_HOME" > "$EXCL_NEW" <<'PY'
 import ipaddress, json, socket, sys
 home = sys.argv[1]
@@ -111,7 +119,6 @@ print("\n".join(sorted(ips)))
 PY
 EXCL_COUNT=$(grep -c . "$EXCL_NEW" 2>/dev/null || true)
 if [ "${EXCL_COUNT:-0}" -eq 0 ]; then
-  rm -f "$EXCL_NEW"
   cat >&2 <<EOF
 ОШИБКА: не удалось определить ни одного адреса серверов omavpn — исключать из
          zapret нечего. Это не «0 адресов исключено», а поломка: без исключений
@@ -124,25 +131,33 @@ if [ "${EXCL_COUNT:-0}" -eq 0 ]; then
       /etc/resolv.conf, затем повтори
     * в подписке нет outbound'ов vless/vmess/trojan/shadowsocks/hysteria2/wireguard
 
-  Что сделано: $CFG обновлён (бэкап $CFG.bak.$stamp), $EXCL НЕ изменён,
-  zapret.service НЕ перезапущен.
+  Конфиг и исключения не изменены, zapret2 не перезапущен.
 EOF
   exit 1
 fi
-install -m 0644 "$EXCL_NEW" "$EXCL"
-rm -f "$EXCL_NEW"
+zapret2_wan || { echo "Физический WAN пропал до настройки" >&2; exit 1; }
+saved="$(mktemp -d "${CFG}.omavpn-backup.XXXXXXXX")"
+cp -a "$CFG" "$saved/config"
+if [ -f "$EXCL" ]; then cp -a "$EXCL" "$saved/exclude"; fi
+if systemctl is-active --quiet "$ZAPRET_SERVICE"; then was_active=1; fi
+backup="$saved"
+zapret2_scope "$CFG" setup
+if [ -f "$backup/exclude" ]; then
+  awk '!seen[$0]++' "$backup/exclude" "$EXCL_NEW" > "$EXCL"
+else
+  install -m 0644 "$EXCL_NEW" "$EXCL"
+fi
 echo "    $EXCL_COUNT адресов исключено"
 
-echo "==> Перезапуск zapret.service"
-systemctl daemon-reload
-systemctl enable "$ZAPRET_SERVICE" >/dev/null 2>&1 || true
-systemctl restart "$ZAPRET_SERVICE"
-sleep 3
-
-echo "==> Статус: $(systemctl is-active "$ZAPRET_SERVICE")"
-pgrep -a "$NFQWS_BIN" || echo "$NFQWS_BIN НЕ запущен"
-echo "==> nozapret (исключения):"
-nft list set inet zapret nozapret 2>/dev/null | sed -n '1,12p' || ipset list nozapret 2>/dev/null | head -12 || true
+echo "==> Перезапуск zapret2: IPv4=${WAN4:-нет}, IPv6=${WAN6:-нет}"
+if ! zapret2_wan || ! zapret2_scope "$CFG" check ||
+   ! systemctl restart "$ZAPRET_SERVICE" || ! systemctl is-active --quiet "$ZAPRET_SERVICE" ||
+   ! zapret2_wan || ! zapret2_scope "$CFG" check; then
+  echo "Не удалось запустить zapret2 на подтверждённом WAN" >&2
+  exit 1
+fi
+committed=1
+flock -u 9
 
 # Автоподбор стратегии — только для zapret2: у него есть blockcheck2 и маркеры
 # <HOSTLIST>. Отключается через ZAPRET2_STRATEGY_INSTALL=0 (например, когда

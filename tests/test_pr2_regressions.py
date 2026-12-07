@@ -33,7 +33,7 @@ def vpn(sandbox, monkeypatch):
         "telegram_outbound": lambda: {"outbound": "direct"},
         "refilter_rules": lambda: ([], []),
         "proxy_domains": lambda: [],
-        "direct_domains": lambda: [],
+        "direct_domains": lambda *a, **k: [],
         "bootstrap_doh_ip": lambda: "",
         "save_singbox_config": lambda cfg: "",
         "wait_default_route": lambda: True,
@@ -331,3 +331,80 @@ def test_uninstall_can_run_again_without_cli_or_units(mock_uninstall):
     assert second.returncode == 0, second.stderr
     assert not any(call[0] == "omavpn" for call in calls)
     assert any(call[0] == "ps" for call in calls)
+
+
+# --- youtube check: пропущенная медиа-проба --------------------------------
+
+WAN_IP = "192.0.2.2"
+PAGE_BODY = "<html><body>youtube ytimg</body></html>"
+
+
+def _youtube_probe(monkeypatch):
+    """bin/omavpn без сети: проба идёт «через WAN», медиа подменяется в тесте."""
+    mod = _load("omavpn_youtube_skip", "bin/omavpn")
+    monkeypatch.setattr(mod, "zapret_service_active", lambda: True)
+    monkeypatch.setattr(mod, "_strategy_mode", lambda: None)
+    monkeypatch.setattr(mod, "youtube_path_now",
+                        lambda: {"path": "proxy", "source": "final"})
+    monkeypatch.setattr(mod, "youtube_group_state", lambda over=None: {
+        "group": ["youtube.com"], "proxied": ["youtube.com"],
+        "ours": [], "zapret_active": True})
+    monkeypatch.setattr(mod, "_youtube_wan", lambda: ("eth0", "net-1"))
+    monkeypatch.setattr(mod, "_wan_ipv4", lambda iface: WAN_IP)
+    return mod
+
+
+def _http_stub(mod, *, page, icon, cdn):
+    replies = {mod.YOUTUBE_PAGE_URL: page, mod.YOUTUBE_ICON_URL: icon,
+               mod.YOUTUBE_CDN_URL: cdn}
+    return lambda url, *a, **k: dict(replies[url])
+
+
+def _page_ok(**over):
+    data = {"code": 200, "ctype": "text/html", "size": 40_000,
+            "local_ip": WAN_IP, "body": PAGE_BODY}
+    data.update(over)
+    return data
+
+
+def _skip_media():
+    return {"ok": False, "skip": True, "code": 0, "size": 0, "local_ip": "",
+            "why": "yt-dlp не установлен"}
+
+
+def test_youtube_check_media_skip_trusts_page_and_icon(monkeypatch):
+    mod = _youtube_probe(monkeypatch)
+    monkeypatch.setattr(mod, "_yt_media_probe", lambda iface: _skip_media())
+    monkeypatch.setattr(mod, "_probe_http", _http_stub(
+        mod, page=_page_ok(),
+        icon={"code": 200, "ctype": "image/png", "size": 2048,
+              "local_ip": WAN_IP, "body": ""},
+        cdn={"code": 204, "ctype": "", "size": 0, "local_ip": WAN_IP, "body": ""}))
+    res = mod.youtube_direct_ok()
+    assert res["probed"] is True
+    assert res["media_skipped"] is True
+    assert res["direct_ok"] is True, res["reason"]
+    assert "не проверялся" in res["checks"]["cdn"]
+    assert "CDN" in res["reason"], "пропуск медиа-пробы должен быть виден в reason"
+
+
+@pytest.mark.parametrize("dead,reason_part", [
+    ("page", "страница"),
+    ("icon", "фавикон"),
+])
+def test_youtube_check_media_skip_still_needs_live_page_and_icon(
+        monkeypatch, dead, reason_part):
+    mod = _youtube_probe(monkeypatch)
+    monkeypatch.setattr(mod, "_yt_media_probe", lambda iface: _skip_media())
+    page = _page_ok(code=0, size=0, local_ip="", body="") if dead == "page" else _page_ok()
+    icon = ({"code": 0, "ctype": "", "size": 0, "local_ip": "", "body": ""}
+            if dead == "icon" else
+            {"code": 200, "ctype": "image/png", "size": 2048,
+             "local_ip": WAN_IP, "body": ""})
+    monkeypatch.setattr(mod, "_probe_http", _http_stub(
+        mod, page=page, icon=icon,
+        cdn={"code": 204, "ctype": "", "size": 0, "local_ip": WAN_IP, "body": ""}))
+    res = mod.youtube_direct_ok()
+    assert res["direct_ok"] is False
+    assert res["media_skipped"] is True
+    assert reason_part in res["reason"]

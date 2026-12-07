@@ -436,8 +436,9 @@ json_actions() { # $1 JSON -> действия одной строкой
 }
 
 # Путь домена по правилам omavpn: `route list` проходит их в том же порядке, что
-# и sing-box (override/always-proxy → direct-правило → final=proxy), поэтому
-# ответ совпадает с конфигом. Правка direct_domains.txt тут ничего не решает:
+# и sing-box (override/always-proxy → direct-правило → final=proxy), но
+# показывает политику для новой сборки, не обязательно уже запущенной.
+# Правка direct_domains.txt тут ничего не решает:
 # видео YouTube подмешивается встроенным BUILTIN_DIRECT_DOMAINS, стоит в
 # direct-правиле ПЕРЕД файлом, и раньше guard «переводил YouTube на VPN»
 # правкой файла, которая ни на что не влияла.
@@ -699,8 +700,15 @@ vpn_up() {
 }
 
 vpn_restart() {
-    timeout 90 "$OMAVPN" restart >/dev/null 2>&1
+    local rc=0
+    timeout 90 "$OMAVPN" restart >/dev/null 2>&1 || rc=$?
     vpn_traffic_reset
+    # Сверка политики не должна маскировать отказ рестарта здоровьем старого
+    # туннеля или запускать второй рестарт через vpn_up.
+    if [ "${1:-}" = strict ]; then
+        [ "$rc" = 0 ] && wait_vpn
+        return
+    fi
     wait_vpn || vpn_up
 }
 
@@ -979,7 +987,8 @@ yt_group_to_vpn() {
 # аудита), ручной `route set youtube.com proxy` остаётся человеку.
 yt_group_to_direct() {
     local out rc changed
-    out=$(timeout 60 "$OMAVPN" --json youtube direct --reason "$YT_REASON_BACK" --no-restart 2>/dev/null)
+    out=$(timeout 60 "$OMAVPN" --json youtube direct --reason "$YT_REASON_BACK" \
+        --confirmed-network "$1" --no-restart 2>/dev/null)
     rc=$?
     if [ "$rc" -ne 0 ]; then
         log "youtube direct: ошибка (код $rc)"
@@ -994,18 +1003,48 @@ yt_group_to_direct() {
     esac
 }
 
-yt_our_overrides() { # сколько доменов группы уведено в VPN нашим оверрайдом
-    local out n
-    out=$(timeout "$ROUTE_T" "$OMAVPN" --json route list 2>/dev/null) || { echo 0; return 0; }
+yt_return_needed() { # нет подтверждения текущей сети или остались наши proxy
+    local out
+    out=$(timeout "$ROUTE_T" "$OMAVPN" --json route list 2>/dev/null) || return 1
     # Legacy-причина — тоже наша: иначе стоящий с прежней версии guard'а
     # `youtube.com proxy` не снимался бы возвратом и не считался своим.
-    n=$(printf '%s' "$out" | jq -r --arg p "$YT_REASON" --arg l "$YT_REASON_LEGACY" \
-        '[.overrides[]? | select(.path == "proxy" and (((.reason // "") | startswith($p)) or ((.reason // "") | startswith($l))))] | length' \
-        2>/dev/null)
-    case "$n" in
-        ''|*[!0-9]*) echo 0 ;;
-        *)           echo "$n" ;;
-    esac
+    printf '%s' "$out" | jq -e --arg p "$YT_REASON" --arg l "$YT_REASON_LEGACY" \
+        '.youtube_confirmed == false or any(.overrides[]?;
+         .path == "proxy" and (((.reason // "") | startswith($p)) or ((.reason // "") | startswith($l))))' \
+        >/dev/null 2>&1
+}
+
+yt_stale_direct() { # домены, для которых живой TUN ещё применяет старый direct
+    local desired
+    [ -r "$SINGBOX_CFG" ] || return 1
+    desired=$(timeout "$ROUTE_T" "$OMAVPN" --json route list 2>/dev/null) || return 1
+    jq -er --argjson desired "$desired" --arg group "$YT_DOMAINS" '
+      def domains: if type == "string" then [.] elif type == "array" then . else [] end;
+      def suffix($dom; $roots):
+        any($roots[]; . as $root | $dom == $root or ($dom | endswith("." + $root)));
+      # Сопоставляем безусловные доменные правила сгенерированного конфига
+      # в порядке sing-box. Process/IP/rule-set не определяют путь по домену.
+      def applied($dom; $rules):
+        first($rules[] | select(.outbound == "proxy" or .outbound == "direct")
+          | select((keys - ["action", "outbound", "domain", "domain_suffix"]) == [])
+          | select(((.domain | domains) | index($dom)) != null
+                   or suffix($dom; (.domain_suffix | domains)))
+          | .outbound);
+      def wanted($dom):
+        if ($desired.domain_rules | type) == "array" then
+          first($desired.domain_rules[] | select(suffix($dom; .[1])) | .[0])
+          // "proxy"
+        else
+          first($desired.routes[]? | select(.domain == $dom) | .path)
+        end;
+      select($desired.youtube_confirmed == false and (.route.rules | type) == "array")
+      | .route.rules as $rules | ($group | split("\n")) as $roots
+      | ($roots + [$rules[] | select(.outbound == "direct")
+                   | ((.domain | domains) + (.domain_suffix | domains))[]])
+      | unique | map(. as $dom | select(suffix($dom; $roots))
+                     | select(wanted($dom) == "proxy" and applied($dom; $rules) == "direct"))
+      | select(length > 0) | join(", ")
+    ' "$SINGBOX_CFG" 2>/dev/null
 }
 
 # Возвраты YouTube считаются отдельно от смен пути VPN: раньше они тратили
@@ -1044,10 +1083,9 @@ note_yt_return() {
 # cmd_check до лечения: возврат нужен и когда всё в порядке (иначе YouTube
 # навсегда остался бы в туннеле после одной плохой сети).
 yt_maybe_return() {
-    local have state rc
+    local network rc
 
-    have=$(yt_our_overrides)
-    [ "${have:-0}" -gt 0 ] 2>/dev/null || return 0
+    yt_return_needed || return 0
 
     # Свои предохранители: кулдаун возврата и не больше трёх возвратов в час.
     # Общий лимит смен пути (can_switch/switches_last_hour) не расходуем — он
@@ -1063,27 +1101,32 @@ yt_maybe_return() {
 
     # Две успешные пробы подряд с паузой: одиночная врёт (сеть дёргается, автотюн
     # как раз перебрал стратегию), и откат по одной пробе дал бы новые качели.
-    state=$(yt_direct_state)
-    case "$state" in
+    yt_probe_reset
+    yt_probe_run || return 0
+    network=$(json_field "$YT_PROBE_JSON" network)
+    case "$YT_PROBE_STATE" in
         ok) : ;;
         bad) log "возврат YouTube: обход пока не пропускает — остаётся VPN"
              return 0 ;;
-        *)   log "возврат YouTube: прямой путь не проверен ($state) — остаётся VPN"
+        *)   log "возврат YouTube: прямой путь не проверен ($YT_PROBE_STATE) — остаётся VPN"
              return 0 ;;
     esac
+    [ -n "$network" ] || return 0
     sleep "$YT_CONFIRM_GAP"
-    state=$(yt_direct_state)
-    if [ "$state" != "ok" ]; then
-        log "возврат YouTube: повторная проба не прошла ($state) — остаётся VPN"
+    yt_probe_reset
+    if ! yt_probe_run || [ "$YT_PROBE_STATE" != "ok" ] ||
+       [ "$(json_field "$YT_PROBE_JSON" network)" != "$network" ]; then
+        log "возврат YouTube: повторная проба не прошла на той же сети — остаётся VPN"
         return 0
     fi
 
-    yt_group_to_direct
+    yt_group_to_direct "$network"
     rc=$?
     case "$rc" in
         0) note_yt_return
            if vpn_alive; then vpn_restart; fi
-           log "YouTube возвращён на обход: снято оверрайдов группы $have" ;;
+           yt_probe_reset
+           log "Прямой путь YouTube подтверждён двумя пробами на текущей сети" ;;
         1) log "возврат YouTube: omavpn не снял оверрайды" ;;
         *) log "возврат YouTube: своих оверрайдов не нашлось — снимать нечего" ;;
     esac
@@ -1621,7 +1664,7 @@ cmd_status() {
 }
 
 cmd_check() {
-    local want broken caps
+    local want broken caps stale_direct stale_after
 
     reset_on_net_change
     want=$(intent_update)
@@ -1664,6 +1707,26 @@ cmd_check() {
     fi
 
     if [ "$want" = "on" ] && [ "$VPN_BLOCKED" = 0 ]; then
+        if tun_needed && (vpn_alive || tun_up) && stale_direct=$(yt_stale_direct); then
+            log "YouTube: в sing-box ещё действует direct для $stale_direct — применяю proxy"
+            if vpn_restart strict; then
+                # Перезапуск мог не применить правило (sing-box поднялся с тем же
+                # конфигом, omavpn упал после записи и т.п.). Сверяем живой конфиг
+                # ещё раз: mark_ok вслепую оставил бы видео на мёртвом direct, а
+                # следующий тик считал бы всё здоровым.
+                if stale_after=$(yt_stale_direct); then
+                    log "YouTube: после перезапуска direct всё ещё действует для $stale_after"
+                    mark_fail
+                    return 1
+                fi
+                mark_ok
+                # Не запускать второе переключение по пробам в этом же тике.
+                return 0
+            fi
+            log "YouTube: не удалось применить proxy"
+            mark_fail
+            return 1
+        fi
         if ! vpn_consistent; then
             log "VPN числится живым, но xray мёртв — перезапускаю"
             vpn_restart

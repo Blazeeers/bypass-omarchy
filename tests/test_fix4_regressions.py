@@ -13,11 +13,13 @@ import re
 import subprocess
 import sys
 import time
+import zipfile
 from pathlib import Path
 
 import pytest
 
 from omavpn_core import updater as core
+from test_fix_tun_health import _load
 
 SHARE_REL = Path(".local") / "share" / "omavpn"
 
@@ -194,3 +196,195 @@ def test_tgws_direct_installer_and_verify_do_not_claim_success(tmp_path):
     target.write_bytes(b"#!/bin/sh\necho stub\n")
     os.chmod(target, 0o755)
     assert core._default_verify("tgws", str(root)) is False
+
+
+# --- выживание при обновлении xray: сверка версий ---------------------------
+
+CLI_NAMES = ("omavpn", "omavpn-net-rebuild", "bypass-status",
+             "omavpn-updater", "omavpn-guard")
+
+
+def _xray_zip(archive: Path, payload: bytes) -> Path:
+    with zipfile.ZipFile(archive, "w") as handle:
+        handle.writestr("xray", payload)
+    return archive
+
+
+def _script(path: Path, line: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("#!/bin/sh\necho '" + line + "'\n", encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+def test_xray_root_copy_makes_installer_manual(tmp_path, monkeypatch):
+    """Root-копия ядра: запись в share/bin её не обновит — честный manual."""
+    system = tmp_path / "sys"
+    system.mkdir()
+    (system / "xray").write_bytes(b"#!/bin/sh\n")
+    monkeypatch.setenv("OMAVPN_SYSTEM_BIN", str(system))
+
+    result = core._default_installer("xray-core", tmp_path / "missing.zip", tmp_path)
+    assert result["ok"] is False and result["manual"] is True, result
+    assert str(system / "xray") in result["error"]
+    assert core._default_verify("xray-core", tmp_path) is False
+
+
+def test_xray_without_root_copy_still_installs_shadow(tmp_path, monkeypatch):
+    """Без SYSTEM_BIN/bin/xray прежнее поведение: распаковка в share/bin и verify."""
+    monkeypatch.setenv("OMAVPN_SYSTEM_BIN", str(tmp_path / "no-sys"))
+    payload = b"#!/bin/sh\necho 'Xray 26.3.27'\n"
+    archive = _xray_zip(tmp_path / "xray.zip", payload)
+
+    result = core._default_installer("xray-core", archive, tmp_path)
+    assert result["ok"] is True and not result.get("manual"), result
+    target = tmp_path / SHARE_REL / "bin" / "xray"
+    assert target.read_bytes() == payload
+    assert core._default_verify("xray-core", tmp_path) is True
+
+
+def test_xray_root_copy_refused_before_download(tmp_path, monkeypatch):
+    """Root-копия ядра: manual-отказ до скачивания, бэкапа и записи в share."""
+    system = tmp_path / "sys"
+    system.mkdir()
+    (system / "xray").write_bytes(b"#!/bin/sh\n")
+    monkeypatch.setenv("OMAVPN_SYSTEM_BIN", str(system))
+
+    calls: list[str] = []
+
+    def forbidden(label):
+        def callback(*args, **kwargs):
+            calls.append(label)
+            raise AssertionError(f"вызван {label}: отказ должен быть до него")
+        return callback
+
+    root = tmp_path / "root"
+    result = core.update_component(
+        "xray-core", root=root, url="https://example.invalid/xray.zip",
+        sha256="0" * 64, downloader=forbidden("download"),
+        backup=forbidden("backup"), installer=forbidden("install"),
+        verify=forbidden("verify"),
+    )
+    assert result["ok"] is False and result["manual"] is True, result
+    assert calls == [], calls
+    assert str(system / "xray") in result["errors"]["xray-core"]
+    assert not _xray(root).exists(), "писать в share/bin при отказе нельзя"
+
+
+def test_program_targets_cover_all_cli_copies(tmp_path):
+    """Бэкап «program» обязан включать все пять CLI — иначе останется смесь."""
+    home = tmp_path / "home"
+    targets = {path.relative_to(home).as_posix()
+               for path in core._component_targets("program", home)}
+    for name in CLI_NAMES:
+        assert ".local/bin/" + name in targets
+
+
+class _Bundle:
+    def __init__(self, root: Path):
+        self.root = str(root)
+        self.keep = False
+
+    def ensure(self) -> str:
+        return ""
+
+
+def _updater(monkeypatch, sandbox):
+    """bin/omavpn-updater с подменённой сетью; файлы — в песочнице (OMAVPN_ROOT)."""
+    mod = _load("omavpn_updater_versions", "bin/omavpn-updater")
+    monkeypatch.setattr(mod, "network_updates",
+                        lambda force=False: (0.0, {"xray": {"update": True}}, False))
+    bundle = sandbox / "bundle"
+    (bundle / "bin").mkdir(parents=True)
+    (sandbox / ".local" / "bin").mkdir(parents=True, exist_ok=True)
+    return mod, bundle
+
+
+def test_update_core_refuses_cli_drift_without_tty(sandbox, monkeypatch):
+    """Расхождение sha и нет TTY: install.sh не запускаем, возвращаем ошибку."""
+    mod, bundle = _updater(monkeypatch, sandbox)
+    (bundle / "bin" / "omavpn").write_bytes(b"NEW-CLI")
+    (sandbox / ".local" / "bin" / "omavpn").write_bytes(b"LOCAL-CLI")
+    monkeypatch.setattr(mod, "_interactive", lambda: False)
+    monkeypatch.setattr(mod.subprocess, "Popen",
+                        lambda *a, **k: pytest.fail("install.sh не должен запускаться"))
+
+    result = mod.update_core(_Bundle(bundle))
+    assert result["ok"] is False, result
+    assert "не запущено" in result["error"]
+    assert "bin/omavpn" in result["error"]
+
+
+def test_update_core_launches_installer_when_cli_matches(sandbox, monkeypatch):
+    """Тот же CLI: установщик разрешён и запускается в терминале."""
+    mod, bundle = _updater(monkeypatch, sandbox)
+    (bundle / "bin" / "omavpn").write_bytes(b"SAME-CLI")
+    (sandbox / ".local" / "bin" / "omavpn").write_bytes(b"SAME-CLI")
+    launched: list[list[str]] = []
+
+    class _Popen:
+        def __init__(self, argv, **kwargs):
+            launched.append(list(argv))
+
+    monkeypatch.setattr(mod.subprocess, "Popen", _Popen)
+    monkeypatch.setattr(mod, "_terminal", lambda: ["foot"])
+
+    result = mod.update_core(_Bundle(bundle))
+    assert result["ok"] is True and result["deferred"] is True, result
+    assert launched and launched[0][0] == "foot"
+
+
+def test_health_versions_idle_on_any_mismatch(sandbox, monkeypatch):
+    """Разные CLI, ядро и версия программы против плагина — одна строка idle.
+
+    Не warn: ``degraded`` в вердикте запускал бы оздоровление на штатном
+    рассинхроне версий (root-копия отстала после обновления апдейтером).
+    """
+    system = sandbox / "sysbin"
+    system.mkdir()
+    monkeypatch.setenv("OMAVPN_SYSTEM_BIN", str(system))
+    status = _load("bypass_status_versions_warn", "bin/bypass-status")
+
+    (sandbox / ".local" / "bin").mkdir(parents=True)
+    (sandbox / ".local" / "bin" / "omavpn").write_text("local-cli", encoding="utf-8")
+    (system / "omavpn").write_text("root-cli", encoding="utf-8")
+    _script(sandbox / ".local/share/omavpn/bin/xray", "Xray 1.0.0")
+    _script(system / "xray", "Xray 2.0.0")
+    init = sandbox / ".local/lib/omavpn_core/__init__.py"
+    init.parent.mkdir(parents=True)
+    init.write_text('__version__ = "4.0.1"\n', encoding="utf-8")
+    manifest = (sandbox / ".config/omarchy/plugins/io.github.blazeeers.omavpn"
+                / "manifest.json")
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text(json.dumps({"version": "4.0.0"}), encoding="utf-8")
+
+    item = status.versions_item()
+    assert item["id"] == "versions" and item["name"] == "Версии"
+    assert item["state"] == "idle", item
+    for part in ("CLI", "ядро", "программа"):
+        assert part in item["detail"]
+
+
+def test_health_versions_ok_when_copies_match(sandbox, monkeypatch):
+    system = sandbox / "sysbin"
+    system.mkdir()
+    monkeypatch.setenv("OMAVPN_SYSTEM_BIN", str(system))
+    status = _load("bypass_status_versions_ok", "bin/bypass-status")
+
+    (sandbox / ".local" / "bin").mkdir(parents=True)
+    (sandbox / ".local" / "bin" / "omavpn").write_text("same", encoding="utf-8")
+    (system / "omavpn").write_text("same", encoding="utf-8")
+    _script(sandbox / ".local/share/omavpn/bin/xray", "Xray 1.0.0")
+    _script(system / "xray", "Xray 1.0.0")
+
+    item = status.versions_item()
+    assert item["state"] == "ok", item
+
+
+def test_health_versions_idle_without_data(sandbox, monkeypatch):
+    """Нет root-копии, ядра и плагина — сверять нечего, но и не bad."""
+    monkeypatch.setenv("OMAVPN_SYSTEM_BIN", str(sandbox / "absent"))
+    status = _load("bypass_status_versions_idle", "bin/bypass-status")
+    item = status.versions_item()
+    assert item["state"] == "idle", item
+    assert "сверять нечего" in item["detail"]

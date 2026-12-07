@@ -691,6 +691,28 @@ def _share_dir(root: str | os.PathLike[str] | None) -> Path:
     return paths.root(root) / ".local" / "share" / "omavpn"
 
 
+#: Root-owned копии ядра: тот же жёсткий путь, что в ``install.sh`` —
+#: ``/usr/local/libexec/omavpn``. Переменную окружения ``OMAVPN_SYSTEM_BIN``
+#: читают только ``bin/omavpn``, ``bin/bypass-status`` и этот модуль: так тесты
+#: и песочница подменяют каталог, не трогая установку. ``install.sh`` env не
+#: читает — при расхождении переменной с дефолтом root-копия окажется не там,
+#: где её ищет агент.
+_SYSTEM_BIN_DEFAULT = "/usr/local/libexec/omavpn"
+
+
+def _system_bin() -> Path:
+    return Path(os.environ.get("OMAVPN_SYSTEM_BIN", "").strip() or _SYSTEM_BIN_DEFAULT)
+
+
+def _xray_manual_reason(system_xray: Path) -> str:
+    """Почему обновление xray-core из агента невозможно: ядро root-owned."""
+    return (
+        f"ядро root-owned ({system_xray}): обнови вручную "
+        "`sudo ./install.sh` из свежего репозитория — запись "
+        "пользовательской копии на работу не повлияет"
+    )
+
+
 def _work_dir(root: str | os.PathLike[str] | None) -> Path:
     return paths.ensure_dir(paths.cache_dir(root) / "updates")
 
@@ -867,6 +889,14 @@ def _default_installer(
         # контракта — manual-отказ, а не вторая реализация обновления.
         raise UpdateError(TGWS_MANUAL_REASON)
     if name == "xray-core":
+        system_xray = _system_bin() / "xray"
+        if system_xray.is_file():
+            # bin/omavpn запускает root-owned SYSTEM_BIN/xray, если он есть
+            # (bin/omavpn:_preferred_bin). Запись в share/bin обновила бы
+            # только теневую копию: панель сказала бы «обновлено», а работало
+            # бы прежнее ядро. Честный manual-отказ, как у tgws.
+            return {"ok": False, "manual": True,
+                    "error": _xray_manual_reason(system_xray)}
         staging = Path(tempfile.mkdtemp(prefix="omavpn-xray-", dir=str(_work_dir(root))))
         try:
             with zipfile.ZipFile(artifact) as archive:
@@ -956,6 +986,10 @@ def _default_verify(
     """Проверка запуска после установки: бинарь отвечает, пакет импортируется."""
     share = _share_dir(root)
     if name == "xray-core":
+        if (_system_bin() / "xray").is_file():
+            # Рабочее ядро root-owned. Теневая копия в share/bin запускается
+            # только при его отсутствии — успех по ней был бы ложным.
+            return False
         binary = share / "bin" / "xray"
         return _binary_answers(binary, ["version"])
     if name == "tgws":
@@ -1017,10 +1051,22 @@ def _component_targets(
         # install.sh сам транзакционен для runtime; здесь — только те же
         # файлы, которые он меняет в рамках своей транзакции. Юнит/плагин не
         # трогаем: пользовательский юнит и QML живут отдельной жизнью.
+        # CLI важны наравне с runtime: при сбое root-шага install.sh уже
+        # перезаписал их из архива, и без бэкапа на диске осталась бы смесь
+        # «новый CLI + старый пакет» вместо прежней установки.
+        # Root-копия $SYS_BIN/omavpn сюда НЕ входит: она root-owned, апдейтер
+        # её не меняет и откатить не может. bin/omavpn предпочитает именно её,
+        # поэтому после отката человек обязан запустить sudo ./install.sh —
+        # об этом говорит и текст сообщения об откате.
         return [
             home / ".local" / "lib" / "omavpn_core",
+            home / ".local" / "bin" / "omavpn",
+            home / ".local" / "bin" / "omavpn-net-rebuild",
             home / ".local" / "bin" / "omavpn-agent",
             home / ".local" / "bin" / "omavpnctl",
+            home / ".local" / "bin" / "bypass-status",
+            home / ".local" / "bin" / "omavpn-updater",
+            home / ".local" / "bin" / "omavpn-guard",
         ]
     raise UpdateError(f"нет набора целей для компонента {name!r}")
 
@@ -1329,6 +1375,14 @@ def _update_component_locked(
         # До url/кэша/скачивания/бэкапа/записи: ложный успех недопустим.
         return _failure(name, TGWS_MANUAL_REASON, manual=True)
 
+    if name == "xray-core":
+        # Та же причина, что у tgws, и тоже ДО скачивания: при root-копии
+        # ядра запись в share/bin ничего не изменит, а артефакт и бэкап были
+        # бы напрасной работой с ложным «обновлено» в панели.
+        system_xray = _system_bin() / "xray"
+        if system_xray.is_file():
+            return _failure(name, _xray_manual_reason(system_xray), manual=True)
+
     if name == "program" and installer is None:
         script = _project_root() / "install.sh"
         if not script.is_file():
@@ -1446,6 +1500,15 @@ def _rollback(
             # Не скрываем, что именно осталось: путь к backup помогает
             # восстановиться вручную, если авто-откат не удался.
             reason += f"; откат не удался (backup: {backup_path})"
+        if name == "program":
+            # Пользовательские CLI и пакет возвращены (или попытка была), но
+            # root-копию $SYS_BIN/omavpn апдейтер не трогает и не откатывает,
+            # а bin/omavpn запускает именно её — без переустановки осталась бы
+            # молчаливая смесь версий.
+            reason += (
+                f"; root-копия в {_system_bin()} не откатывается — "
+                "после отката запусти sudo ./install.sh"
+            )
     return _failure(name, reason, rolled_back=rolled)
 
 

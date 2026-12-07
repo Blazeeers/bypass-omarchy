@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Managed by omavpn zapret2
 # zapret2-strategy — автоматический подбор рабочей desync-стратегии zapret2
 # (nfqws2) под текущую сеть и её применение в /opt/zapret2/config.
 #
@@ -30,14 +31,20 @@
 set -uo pipefail
 _HERE="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=/dev/null
-[ -f "$_HERE/zapret-env.sh" ] && . "$_HERE/zapret-env.sh"
+if [ "${0##*/}" = zapret2-strategy ]; then
+  . "$_HERE/zapret2-strategy-env.sh" || exit 1
+  . "$_HERE/zapret2-strategy-wan.sh" || exit 1
+else
+  . "$_HERE/zapret-env.sh" || exit 1
+  . "$_HERE/zapret2-wan.sh" || exit 1
+fi
 
 CFG="${ZAPRET_CONFIG:-/opt/zapret2/config}"
 SERVICE="${ZAPRET_SERVICE:-zapret2.service}"
 OPT_VAR="${ZAPRET_OPT_VAR:-NFQWS2_OPT}"
 ENABLE_VAR="${ZAPRET_ENABLE_VAR:-NFQWS2_ENABLE}"
 NFQWS="${NFQWS_BIN:-nfqws2}"
-BLOCKCHECK="${ZAPRET_BLOCKCHECK:-/opt/zapret2/blockcheck2.sh}"
+BLOCKCHECK="$ZAPRET_DIR/blockcheck2.sh"
 
 STATE_DIR="${STATE_DIR:-/var/lib/omavpn/zapret2-strategy}"
 LOG="${LOG:-/var/log/zapret2-strategy.log}"
@@ -45,7 +52,6 @@ LOCK="${LOCK:-/run/zapret2-strategy.lock}"
 
 # Подбор: домены — то, что реально нужно открывать мимо туннеля.
 BC_DOMAINS="${BC_DOMAINS:-youtube.com googlevideo.com}"
-BC_IPVS="${BC_IPVS:-4}"
 BC_LEVEL="${BC_LEVEL:-veryquick}"
 BC_REPEATS="${BC_REPEATS:-1}"
 BC_PARALLEL="${BC_PARALLEL:-0}"
@@ -80,35 +86,37 @@ need_root() {
 # --- сеть -------------------------------------------------------------------
 # WAN — физический выход. VPN/туннели и мосты пропускаем: иначе подберём
 # стратегию под трафик, который в туннель и так не попадает.
-wan_iface() {
-  ip -o route show default 2>/dev/null | awk '{
-    d="";
-    for (i=1;i<=NF;i++) if ($i=="dev") d=$(i+1);
-    if (d!="" && d!="omavpn0" && d!="tailscale0" && d !~ /^tun/ && d !~ /^(docker|br-|virbr|veth|wg|ppp)/) {
-      print d; exit
-    }
-  }'
-}
-
 # Стабильный ключ сети: SSID Wi-Fi, иначе iface+MAC шлюза (адрес шлюза может
 # смениться после перезагрузки роутера, MAC — нет).
 netkey() {
   local iface ssid key gw mac
-  iface="$(wan_iface)"
-  [ -n "$iface" ] || iface="unknown"
+  iface="$WAN"
   ssid=""
   case "$iface" in
     wl*|wlan*|wlp*) ssid="$(iwgetid -r "$iface" 2>/dev/null || true)" ;;
   esac
   [ -n "$ssid" ] || ssid="$(nmcli -t -f GENERAL.CONNECTION device show "$iface" 2>/dev/null | cut -d: -f2-)"
-  if [ -n "$ssid" ] && [ "$iface" != "unknown" ]; then
+  if [ -n "$ssid" ]; then
     key="wifi-${ssid}"
   else
-    gw="$(ip -o route show default 2>/dev/null | awk '/default/{print $3; exit}')"
-    mac="$(ip neigh show "$gw" 2>/dev/null | awk '/lladdr/{print $5; exit}')"
-    key="net-${iface}-${mac:-$gw}"
+    gw="$WAN_GATEWAY"
+    mac=""
+    if [ -n "$gw" ]; then
+      mac="$(ip "-$WAN_FAMILY" neigh show "$gw" dev "$iface" 2>/dev/null | awk '/lladdr/{print $5; exit}')"
+    fi
+    key="net-${iface}-${mac:-${gw:-onlink}}"
   fi
   printf '%s' "$key" | tr -c 'A-Za-z0-9._-' '_'
+}
+
+network_identity() {
+  local key
+  key="$(netkey)" || return 1
+  printf '%s\n%s\n%s\n' "$key" "$WAN_ROUTE4" "$WAN_ROUTE6"
+}
+
+network_unchanged() {
+  [ "$(zapret2_wan && network_identity)" = "$NETWORK" ]
 }
 
 # --- конфиг zapret2 ---------------------------------------------------------
@@ -304,7 +312,7 @@ PY
 # --- проверки результата ----------------------------------------------------
 http_code() {
   local code
-  code="$(curl -4 --interface "$WAN" -s -o /dev/null -w '%{http_code}' \
+  code="$(curl "-$WAN_FAMILY" --noproxy '*' --interface "$WAN" -s -o /dev/null -w '%{http_code}' \
     --max-time 15 "$1" 2>/dev/null || true)"
   printf '%s' "$code"
 }
@@ -320,12 +328,12 @@ verify_direct() {
 
   url=""
   if command -v yt-dlp >/dev/null 2>&1; then
-    url="$(timeout 60 yt-dlp --no-cache-dir -q --no-warnings \
+    url="$(timeout 60 yt-dlp "-$WAN_FAMILY" --proxy '' --no-cache-dir -q --no-warnings \
       -f 'worstvideo[protocol^=https]/worstaudio[protocol^=https]/worst' \
       -g "$YT_TEST_URL" 2>/dev/null | head -n1)"
   fi
   [ -n "$url" ] || { log "проверка: yt-dlp не дал ссылку на видео"; return 1; }
-  bytes="$(curl -4 --interface "$WAN" -s -o /dev/null -w '%{size_download}' \
+  bytes="$(curl "-$WAN_FAMILY" --noproxy '*' --interface "$WAN" -s -o /dev/null -w '%{size_download}' \
     -r "0-$YT_RANGE_END" --max-time 40 "$url" 2>/dev/null || echo 0)"
   log "проверка: видео ${bytes:-0} байт (нужно ≥ $YT_MIN_BYTES)"
   [ "${bytes:-0}" -ge "$YT_MIN_BYTES" ] 2>/dev/null
@@ -342,23 +350,11 @@ service_ok() {
 }
 
 start_service() {
-  systemctl start "$SERVICE" >/dev/null 2>&1 || true
+  network_unchanged && zapret2_scope "$CFG" check || return 1
+  systemctl start "$SERVICE" || return 1
   sleep 2
-  service_ok && { log "сервис $SERVICE активен, $NFQWS up, queue 300 на месте"; return 0; }
+  network_unchanged && service_ok && { log "сервис $SERVICE активен, $NFQWS up, queue 300 на месте"; return 0; }
   return 1
-}
-
-# --- уборка после blockcheck ------------------------------------------------
-# Перебор создаёт свою nft-таблицу и свои процессы nfqws2 со случайным qnum.
-# При таймауте/сигнале он может не убрать за собой, а чужая таблица потом
-# конфликтует с боевой. Сервис на этот момент остановлен — значит, любые
-# оставшиеся nfqws2 принадлежат перебору.
-cleanup_blockcheck() {
-  local t
-  for t in $(nft list tables 2>/dev/null | awk '/table inet blockcheck2-/{print $3}'); do
-    nft delete table inet "$t" 2>/dev/null || true
-  done
-  pkill -x "$NFQWS" 2>/dev/null || true
 }
 
 # --- кэш --------------------------------------------------------------------
@@ -388,8 +384,8 @@ cache_age() {
 }
 
 backup_config() {
-  local dir="$STATE_DIR/backup-$(date +%Y%m%d-%H%M%S)"
-  mkdir -p "$dir" || return 1
+  local dir
+  dir="$(mktemp -d "$STATE_DIR/backup-XXXXXXXX")" || return 1
   cp -a "$CFG" "$dir/config" || return 1
   { ls -1dt "$STATE_DIR"/backup-* 2>/dev/null || true; } \
     | tail -n +4 | while IFS= read -r old; do rm -rf -- "$old"; done
@@ -401,20 +397,49 @@ restore_config() { # $1 backup dir
   cp -a "$1/config" "$CFG"
 }
 
+# Транзакция: при ошибке/сигнале останавливаем кандидата до восстановления
+# конфига. Исходный сервис возвращается только на всё ещё валидном WAN.
+rollback() {
+  local rc=$? started=0
+  if [ -n "${PENDING_BACKUP:-}" ]; then
+    systemctl stop "$SERVICE" || exit 1
+    restore_config "$PENDING_BACKUP" || exit 1
+    if [ "$PENDING_ACTIVE" = 1 ] && zapret2_wan && zapret2_scope "$CFG" check; then
+      NETWORK="$(network_identity)" && start_service && started=1
+      if [ "$started" = 0 ]; then
+        systemctl stop "$SERVICE" || true
+        rc=1
+      fi
+    fi
+  elif ! (zapret2_wan && zapret2_scope "$CFG" check) &&
+       systemctl is-active --quiet "$SERVICE"; then
+    systemctl stop "$SERVICE" || rc=1
+  fi
+  exit "$rc"
+}
+
+begin_change() {
+  PENDING_ACTIVE=0
+  if systemctl is-active --quiet "$SERVICE"; then PENDING_ACTIVE=1; fi
+  PENDING_BACKUP="$(backup_config)"
+}
+
 # --- сам подбор -------------------------------------------------------------
 scan_and_apply() { # $1 netkey
-  local key="$1" backup bc_log best merged rc
-  backup="$(backup_config)" || { log "не удалось сохранить бэкап $CFG"; return 1; }
-  log "бэкап конфига: $backup"
+  local key="$1" bc_log best merged rc
+  network_unchanged && begin_change || return 1
+  log "бэкап конфига: $PENDING_BACKUP"
 
-  systemctl stop "$SERVICE" >/dev/null 2>&1 || true
+  systemctl stop "$SERVICE" || return 1
+  network_unchanged && zapret2_scope "$CFG" check || return 1
   log "перебор: BATCH=1 TEST=standard DOMAINS=\"$BC_DOMAINS\" SCANLEVEL=$BC_LEVEL WAN=$WAN"
 
-  bc_log="$(mktemp "${TMPDIR:-/tmp}/zapret2-strategy-bc.XXXXXX")"
-  timeout "$BC_TIMEOUT" env BATCH=1 \
+  bc_log="$(mktemp "$STATE_DIR/.blockcheck.XXXXXXXX")" || return 1
+  timeout -k 15 "$BC_TIMEOUT" env -u http_proxy -u https_proxy -u HTTP_PROXY \
+    -u HTTPS_PROXY -u all_proxy -u ALL_PROXY BATCH=1 \
     TEST=standard \
     DOMAINS="$BC_DOMAINS" \
-    IPVS="$BC_IPVS" \
+    IPVS="$WAN_FAMILY" \
     SCANLEVEL="$BC_LEVEL" \
     REPEATS="$BC_REPEATS" \
     PARALLEL="$BC_PARALLEL" \
@@ -422,17 +447,16 @@ scan_and_apply() { # $1 netkey
     CURL_OPT="--interface $WAN" \
     bash "$BLOCKCHECK" > "$bc_log" 2>&1
   rc=$?
-  cleanup_blockcheck
   log "blockcheck завершён (код $rc), лог: $bc_log"
 
-  best="$(parse_best "$bc_log" || true)"
+  best=""
+  if [ "$rc" = 0 ]; then best="$(parse_best "$bc_log" || true)"; fi
   cp -f "$bc_log" "$STATE_DIR/last-blockcheck.log" 2>/dev/null || true
   rm -f "$bc_log"
+  network_unchanged || return 1
 
   if [ -z "$best" ]; then
     log "рабочая стратегия не найдена"
-    restore_config "$backup" && log "конфиг восстановлен из $backup"
-    start_service || log "ВНИМАНИЕ: не удалось поднять $SERVICE после отката"
     cache_put "$key" "no-strategy" ""
     return 3
   fi
@@ -441,68 +465,77 @@ scan_and_apply() { # $1 netkey
   merged="$(merge_opt "$CFG" "$best" 2>/dev/null)" || merged=""
   if [ -z "$merged" ]; then
     log "не удалось собрать NFQWS2_OPT"
-    restore_config "$backup"
-    start_service || log "ВНИМАНИЕ: не удалось поднять $SERVICE после отката"
     cache_put "$key" "no-strategy" ""
     return 1
   fi
   opt_set "$merged" || {
     log "не удалось записать $OPT_VAR в $CFG"
-    restore_config "$backup"
-    start_service || log "ВНИМАНИЕ: не удалось поднять $SERVICE после отката"
     return 1
   }
 
   if ! start_service; then
     log "сервис не поднялся с новой стратегией — откат"
-    restore_config "$backup"
-    start_service || log "ВНИМАНИЕ: не удалось поднять $SERVICE после отката"
-    cache_put "$key" "no-strategy" ""
+    if network_unchanged; then cache_put "$key" "no-strategy" ""; fi
     return 3
   fi
 
-  if verify_direct; then
-    printf '%s\n' "$merged" > "$STATE_DIR/$key.opt"
-    cache_put "$key" "ok" "$best"
+  if verify_direct && network_unchanged; then
+    printf '%s\n' "$merged" > "$STATE_DIR/$key.opt" || return 1
+    cache_put "$key" "ok" "$best" || return 1
+    PENDING_BACKUP=""
     log "УСПЕХ: стратегия для сети $key применена и проверена"
     return 0
   fi
 
   log "стратегия применилась, но прямые проверки не прошли — откат"
-  restore_config "$backup"
-  start_service || log "ВНИМАНИЕ: не удалось поднять $SERVICE после отката"
-  cache_put "$key" "no-strategy" ""
+  if network_unchanged; then cache_put "$key" "no-strategy" ""; fi
   return 3
 }
 
 run() { # $1 = force|normal
   local force="${1:-normal}" key cache_opt age status
   need_root "run"
+  if zapret2_managed "$CFG"; then
+    # Старый код оставлял признак только в config. Дозаписываем marker-файл:
+    # иначе следующее обновление пакета сотрёт метку и конфиг станет «чужим».
+    zapret2_adopted "$CFG" || zapret2_mark "$CFG" || true
+  elif ! zapret2_adopted "$CFG"; then
+    die "конфиг zapret2 не управляется omavpn: $CFG"
+  fi
   mkdir -p "$STATE_DIR" || die "нет $STATE_DIR"
   exec 9>"$LOCK" || die "не открыть лок $LOCK"
   flock -n 9 || { log "уже выполняется, пропуск"; exit 0; }
 
-  WAN="${WAN_IFACE:-$(wan_iface)}"
-  [ -n "$WAN" ] || die "не определён WAN-интерфейс"
-  [ -x "$BLOCKCHECK" ] || die "нет $BLOCKCHECK (zapret2 не установлен?)"
-  if [ "${ZAPRET_VERSION:-}" != 2 ]; then
-    die "нужен zapret2 (/opt/zapret2): маркеры <HOSTLIST> есть только там"
+  if ! zapret2_wan; then
+    if systemctl is-active --quiet "$SERVICE"; then systemctl stop "$SERVICE" || exit 1; fi
+    log "нет физического WAN — фильтр не запускаю"
+    exit 0
   fi
-
-  key="$(netkey)"
-  case "$key" in
-    ""|*unknown*) log "ключ сети не определён ($key) — пропуск"; exit 0 ;;
-  esac
+  [ -x "$BLOCKCHECK" ] || die "нет $BLOCKCHECK (zapret2 не установлен?)"
+  NETWORK="$(network_identity)" || die "не удалось определить текущую сеть"
+  key="${NETWORK%%$'\n'*}"
+  network_unchanged || die "WAN изменился до настройки"
   log "сеть: $key, WAN: $WAN"
 
-  # Страховка: какой бы путь ни выбрали, сервис не остаётся остановленным.
-  trap 'if ! systemctl is-active --quiet "$SERVICE"; then systemctl start "$SERVICE" >/dev/null 2>&1 || true; fi' EXIT INT TERM
+  PENDING_BACKUP=""
+  trap rollback EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  # Сначала привязка маршрутов, потом любые чтения кэша и пробы.
+  if ! zapret2_scope "$CFG" check || ! systemctl is-active --quiet "$SERVICE"; then
+    begin_change && systemctl stop "$SERVICE" && network_unchanged &&
+      zapret2_scope "$CFG" update && start_service || die "не удалось применить WAN"
+    PENDING_BACKUP=""
+  fi
 
-  status="$(cache_get "$key" status || true)"
+  status=""
+  if [ "$(cache_get "$key" wan || true)" = "$WAN" ]; then
+    status="$(cache_get "$key" status || true)"
+  fi
   if [ "$status" = "ok" ] && [ "$force" != "force" ]; then
     cache_opt="$STATE_DIR/$key.opt"
     if [ -f "$cache_opt" ] && [ "$(opt_get)" = "$(cat "$cache_opt")" ]; then
-      if verify_direct; then
+      if verify_direct && network_unchanged; then
         log "кэш работает — ничего не меняю"
         exit 0
       fi
@@ -513,8 +546,9 @@ run() { # $1 = force|normal
   elif [ "$status" = "no-strategy" ] && [ "$force" != "force" ]; then
     age="$(cache_age "$key")"
     if [ "$age" -lt "$NO_STRATEGY_TTL" ]; then
-      if verify_direct; then
-        cache_put "$key" "ok" ""
+      if verify_direct && network_unchanged; then
+        opt_get > "$STATE_DIR/$key.opt" || exit 1
+        cache_put "$key" "ok" "" || exit 1
         log "обход заработал сам — кэш обновлён"
         exit 0
       fi
@@ -544,8 +578,29 @@ case "${1:-run}" in
     done
     ;;
   netkey)
-    netkey
-    echo
+    zapret2_wan && netkey && echo
+    ;;
+  physical)
+    zapret2_physical "${2:-}"
+    ;;
+  check-wan)
+    # Наш конфиг — либо по метке внутри файла, либо по marker-файлу в /etc (он
+    # переживает обновление пакета, которое метку в config стирает). Ни того,
+    # ни другого — чужой zapret2, отказ.
+    if zapret2_managed "$CFG"; then
+      # Принято старой версией: метка только в config. Дозаписываем marker-файл,
+      # чтобы следующее обновление пакета не сделало конфиг «чужим»; ошибка
+      # записи (нет прав на /etc) — не повод отказывать в старте.
+      zapret2_adopted "$CFG" || zapret2_mark "$CFG" || true
+    elif ! zapret2_adopted "$CFG"; then
+      exit 1
+    fi
+    zapret2_wan || exit 1
+    if ! zapret2_scope "$CFG" check; then
+      zapret2_scope "$CFG" setup || exit 1
+      zapret2_scope "$CFG" check || exit 1
+    fi
+    exit 0
     ;;
   parse)
     [ -n "${2:-}" ] || die "укажи лог blockcheck: $0 parse <log>"

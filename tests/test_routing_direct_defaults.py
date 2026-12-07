@@ -176,7 +176,54 @@ def test_proxy_override_beats_always_direct_domain(cli, monkeypatch):
     assert "steampowered.com" in cli.proxy_domains()
     assert "steampowered.com" not in cli.direct_domains()
     rules = _build_rules(cli, monkeypatch)
-    proxy_index = _rule_index(rules, direct_suffixes=cli.proxy_domains())
-    assert "steampowered.com" in rules[proxy_index]["domain_suffix"]
-    direct_index = _rule_index(rules, direct_suffixes=cli.direct_domains())
-    assert "steampowered.com" not in rules[direct_index]["domain_suffix"]
+    matching = [r["outbound"] for r in rules
+                if "steampowered.com" in r.get("domain_suffix", [])]
+    assert matching == ["proxy"]
+
+
+@pytest.mark.parametrize("confirmed,domain,override,expected", [
+    (False, "youtube.com", None, "proxy"),
+    (True, "googlevideo.com", None, "direct"),
+    (False, "youtube.com", "direct", "direct"),
+    (True, "googlevideo.com", "proxy", "proxy"),
+    (True, "youtubei.googleapis.com", "direct", "proxy"),
+])
+def test_youtube_policy_agrees_in_route_list_and_generated_config(
+        cli, monkeypatch, capsys, confirmed, domain, override, expected):
+    monkeypatch.setattr(cli, "_youtube_wan", lambda: ("eth0", "network-a"))
+    monkeypatch.setattr(cli, "zapret_active", lambda: True)
+    if confirmed:
+        cli.save_json(cli.YT_NETWORK_FILE, {"network": "network-a"})
+    overrides = {domain: {"path": override, "reason": "manual", "ts": 1}} if override else {}
+    cli.save_route_overrides(overrides)
+    assert cli.main(["--json", "route", "list"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    paths = {row["domain"]: row["path"] for row in result["routes"]}
+    assert paths[domain] == expected, "route list reports the wrong effective path"
+    rules = _build_rules(cli, monkeypatch)
+    matched = next((r["outbound"] for r in rules if any(
+        domain == suffix or domain.endswith("." + suffix)
+        for suffix in r.get("domain_suffix", []))), "proxy")
+    assert matched == expected, "new sing-box config takes the wrong path"
+
+
+@pytest.mark.parametrize("fingerprint", ["", "network-before-switch"])
+def test_direct_without_current_confirmation_does_not_restart(cli, monkeypatch, fingerprint):
+    monkeypatch.setattr(cli, "_youtube_wan", lambda: ("eth0", "network-now"))
+    monkeypatch.setattr(cli, "zapret_active", lambda: True)
+    monkeypatch.setattr(cli, "_restart_after_route_change",
+                        lambda: pytest.fail("unconfirmed direct must not restart VPN"))
+    result = cli.youtube_set("direct", confirmed_network=fingerprint)
+    assert result["ok"] is False
+    assert not cli.YT_NETWORK_FILE.exists()
+
+
+def test_new_config_drops_direct_after_network_change(cli, monkeypatch):
+    network = ["network-a"]
+    monkeypatch.setattr(cli, "_youtube_wan", lambda: ("eth0", network[0]))
+    cli.save_json(cli.YT_NETWORK_FILE, {"network": "network-a"})
+    assert any("youtube.com" in r.get("domain_suffix", []) and r.get("outbound") == "direct"
+               for r in _build_rules(cli, monkeypatch))
+    network[0] = "network-b"
+    assert any("youtube.com" in r.get("domain_suffix", []) and r.get("outbound") == "proxy"
+               for r in _build_rules(cli, monkeypatch))

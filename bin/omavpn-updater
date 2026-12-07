@@ -1170,6 +1170,38 @@ def _terminal() -> list[str] | None:
     return None
 
 
+def _interactive() -> bool:
+    """Есть ли человек за терминалом (иначе спрашивать некого)."""
+    try:
+        return bool(sys.stdin.isatty() and sys.stdout.isatty())
+    except (AttributeError, ValueError):
+        return False
+
+
+def _cli_drift(bundle_root: str) -> str:
+    """Расхождение бандла и установленного ``bin/omavpn`` по содержимому.
+
+    ``install.sh`` берёт CLI из ``$HERE/bin``, то есть релизный ``FORCE=1
+    ./install.sh`` перезапишет текущий ``~/.local/bin/omavpn`` версией из
+    архива. Версию сравнивать бессмысленно (``__version__`` менялся без bump),
+    поэтому сверяем SHA256. Пустая строка — расхождения нет либо сравнивать
+    нечего (файла нет с одной стороны).
+    """
+    shipped = os.path.join(bundle_root, "bin", "omavpn")
+    installed = os.path.join(LOCAL_BIN, "omavpn")
+    if not (os.path.isfile(shipped) and os.path.isfile(installed)):
+        return ""
+    try:
+        shipped_sha = _file_sha256(shipped)
+        installed_sha = _file_sha256(installed)
+    except OSError as exc:
+        return f"не удалось сравнить bin/omavpn: {exc}"
+    if shipped_sha == installed_sha:
+        return ""
+    return (f"bin/omavpn в релизе ({shipped_sha[:12]}) не совпадает с "
+            f"установленным ({installed_sha[:12]})")
+
+
 def update_core(bundle: RepoBundle) -> dict:
     """Ядро обновляем только руками: без setcap sing-box теряет cap_net_admin."""
     _, updates, _partial = network_updates(force=False)
@@ -1184,6 +1216,29 @@ def update_core(bundle: RepoBundle) -> dict:
         return {"ok": False, "deferred": False, "error": error}
 
     manual = f"cd {shlex.quote(bundle.root)} && FORCE=1 ./install.sh"
+    drift = _cli_drift(bundle.root)
+    if drift:
+        # Молча запускать установщик нельзя: он перезапишет CLI из архива.
+        # В интерактивном прогоне спрашиваем, в фоновом (виджет, таймер) —
+        # отказываем: подтверждать некому, а локальные правки уже пропали бы.
+        if not _interactive():
+            return {"ok": False, "deferred": False,
+                    "error": (f"обновление ядра не запущено: {drift}. install.sh из "
+                              "релиза перезапишет установленный CLI; обнови вручную "
+                              f"или повтори из терминала: {manual}"),
+                    "messages": [f"сверь изменения: diff {os.path.join(LOCAL_BIN, 'omavpn')} "
+                                 f"{os.path.join(bundle.root, 'bin', 'omavpn')}"]}
+        sys.stderr.write(f"{drift}. install.sh перезапишет установленный CLI. "
+                         "Продолжить? [y/N] ")
+        sys.stderr.flush()
+        try:
+            answer = sys.stdin.readline().strip().lower()
+        except (OSError, ValueError):
+            answer = ""
+        if answer not in ("y", "yes", "д", "да"):
+            return {"ok": False, "deferred": False,
+                    "error": f"обновление ядра отменено: {drift}",
+                    "messages": [f"локальный CLI сохранён; запусти вручную: {manual}"]}
     terminal = _terminal()
     if not terminal:
         return {"ok": False, "deferred": False,
