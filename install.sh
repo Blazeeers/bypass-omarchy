@@ -7,6 +7,20 @@
 # от обычного пользователя.
 set -euo pipefail
 
+# Установщик — пользовательский: всё, что не требует root, пишется в $HOME, а
+# root-часть он сам запрашивает точечно (sudo -n/pkexec). Под sudo HOME=/root,
+# поэтому CLI, lib и панель уехали бы в /root и остались невидимы пользователю,
+# а установка при этом отрапортовала бы успех. OMAVPN_ALLOW_ROOT=1 — обход для
+# тестов и контейнеров, где «пользователя» нет.
+if [ "$(id -u 2>/dev/null)" = 0 ] && [ "${OMAVPN_ALLOW_ROOT:-0}" != 1 ]; then
+  cat >&2 <<'EOF'
+Не запускай установщик через sudo: пользовательская часть уедет в /root, а CLI и панель останутся старыми. Останови агент и запусти от своего пользователя: systemctl --user stop omavpn-agent.service && ./install.sh. Root-пароль установщик спросит сам.
+
+(OMAVPN_ALLOW_ROOT=1 — аварийный обход для тестов и контейнеров.)
+EOF
+  exit 1
+fi
+
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HOME_DIR="${HOME:?}"
 SHARE="$HOME_DIR/.local/share/omavpn"

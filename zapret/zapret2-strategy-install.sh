@@ -37,7 +37,13 @@ for dst in "$BIN" "$BIN-env.sh" "$BIN-wan.sh" \
   "$UNIT_DIR/zapret2-strategy.service" "$UNIT_DIR/zapret2-strategy.timer" \
   "$UNIT_DIR/zapret2.service.d/90-omavpn-wan.conf" \
   "$NM_DIR/90-zapret2-strategy"; do
-  if [ -L "$dst" ] || { [ -e "$dst" ] && ! zapret2_managed "$dst"; }; then
+  # Симлинк не трогаем никогда: за ним может быть чужой файл.
+  if [ -L "$dst" ]; then
+    echo "Не заменяю существующий неуправляемый файл: $dst" >&2
+    exit 1
+  fi
+  # Свой файл прошлой версии (без метки) заменяем: write_file сделает .bak.
+  if [ -e "$dst" ] && ! zapret2_managed "$dst" && ! zapret2_legacy_owned "$dst"; then
     echo "Не заменяю существующий неуправляемый файл: $dst" >&2
     exit 1
   fi

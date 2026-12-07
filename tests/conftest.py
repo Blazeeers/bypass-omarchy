@@ -26,6 +26,9 @@ def sandbox(tmp_path_factory, monkeypatch) -> Path:
     """Изолированный корень omavpn на каждый тест."""
     root = tmp_path_factory.mktemp("omavpn-root")
     monkeypatch.setenv("OMAVPN_ROOT", str(root))
+    # Реальный /usr/local/libexec/omavpn на машине разработчика содержит
+    # root-копии бинарей: тесты не должны видеть их и зависеть от установки.
+    monkeypatch.setenv("OMAVPN_SYSTEM_BIN", str(root / "system-bin"))
     for name in _XDG_VARS:
         monkeypatch.delenv(name, raising=False)
     yield root

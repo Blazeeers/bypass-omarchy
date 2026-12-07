@@ -544,3 +544,87 @@ def test_scripts_use_path_shims_not_real_tools(tmp_path: Path):
     assert _run(world, "--migrate").returncode == 0
     assert _calls(world), "фейковый systemctl обязан получить вызовы"
     assert "setup --adopt-zapret2" in _stub_calls(world)
+
+
+# --- zapret-setup --adopt-zapret2: снимает старый phase=failed -------------
+
+def _setup_world(tmp_path: Path) -> dict:
+    """Песочница zapret-setup.sh: сторонний config, /etc-каталог и заглушки."""
+    src = tmp_path / "src"
+    src.mkdir()
+    for name in ("zapret-env.sh", "zapret2-wan.sh", "zapret2-state.sh"):
+        (src / name).write_bytes((ZDIR / name).read_bytes())
+    setup = src / "zapret-setup.sh"
+    setup.write_text((ZDIR / "zapret-setup.sh").read_text(encoding="utf-8").replace(
+        "/run/zapret2-strategy.lock", str(tmp_path / "lock")), encoding="utf-8")
+
+    bindir = tmp_path / "bin"
+    z2 = tmp_path / "zapret2"
+    state = tmp_path / "etc-omavpn"
+    home = tmp_path / "home"
+    for path in (bindir, z2, state, home):
+        path.mkdir()
+    (z2 / "ipset").mkdir()
+    (z2 / "config").write_text(ZAPRET2_DEFAULT, encoding="utf-8")  # без метки
+    sub = home / ".cache" / "omavpn" / "sub.json"
+    sub.parent.mkdir(parents=True)
+    sub.write_text(json.dumps({"configs": [{"outbounds": [{
+        "protocol": "vless",
+        "settings": {"vnext": [{"address": "203.0.113.7"}]}}]}]}),
+        encoding="utf-8")
+    db = tmp_path / "pacman-db"
+    db.write_text("zapret2-bin 1.20-1\n", encoding="utf-8")
+    wan_ok = tmp_path / "wan-ok"
+    wan_ok.touch()
+    bash_env = tmp_path / "bash-env"
+    bash_env.write_text(BASH_ENV, encoding="utf-8")
+
+    _stub(bindir, "id", "#!/bin/sh\necho 0\n")
+    _stub(bindir, "getent",
+          '#!/bin/sh\nprintf "tester:x:1:1::%s:/bin/sh\\n" "$HOME"\n')
+    _stub(bindir, "ip", IP_STUB)
+    _stub(bindir, "pacman", PACMAN_STUB)
+    _stub(bindir, "systemctl", "#!/bin/sh\nexit 0\n")
+
+    # Прошлая неудачная авто-попытка: панель показывает failed.
+    (state / "zapret2.install-state").write_text(
+        "phase=failed\nreason=auto-attempt\npackage=\nversion=\nts=2026-01-01T00:00:00Z\n"
+        "backup=\nrollback=\n", encoding="utf-8")
+
+    env = {
+        "PATH": f"{bindir}:{os.environ.get('PATH', '')}",
+        "HOME": str(home),
+        "BASH_ENV": str(bash_env),
+        "WAN_OK": str(wan_ok),
+        "PACMAN_DB": str(db),
+        "ZAPRET_FORCE_VERSION": "2",
+        "ZAPRET_DIR_OVERRIDE": str(z2),
+        "ZAPRET2_STATE_DIR": str(state),
+        "ZAPRET2_STRATEGY_INSTALL": "0",
+    }
+    return {"setup": setup, "env": env, "state": state, "cfg": z2 / "config",
+            "home": home}
+
+
+def test_setup_adopt_writes_phase_adopted(tmp_path: Path):
+    """--adopt-zapret2 после успеха пишет adopted: старый failed не остаётся."""
+    world = _setup_world(tmp_path)
+    done = subprocess.run([BASH, str(world["setup"]), "--adopt-zapret2"],
+                          capture_output=True, text=True,
+                          env={**os.environ, **world["env"]}, timeout=30)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "Готово" in done.stdout
+    state_file = world["state"] / "zapret2.install-state"
+    state = dict(line.split("=", 1)
+                 for line in state_file.read_text(encoding="utf-8").splitlines()
+                 if "=" in line)
+    assert state["phase"] == "adopted", state
+    assert state["reason"] == "setup-adopt"
+    assert state["package"] == "zapret2-bin"
+    assert state["version"] == "1.20-1"
+    assert state["backup"] == "" and state["rollback"] == ""
+    # Состояние — в /etc-каталоге (ZAPRET2_STATE_DIR), не в $HOME.
+    assert not (world["home"] / ".cache" / "omavpn" / "zapret2.install-state").exists()
+    # Конфиг принят: метка на месте.
+    assert "# Managed by omavpn zapret2" in world["cfg"].read_text(
+        encoding="utf-8").splitlines()

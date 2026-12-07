@@ -262,8 +262,7 @@ def test_xray_root_copy_refused_before_download(tmp_path, monkeypatch):
     result = core.update_component(
         "xray-core", root=root, url="https://example.invalid/xray.zip",
         sha256="0" * 64, downloader=forbidden("download"),
-        backup=forbidden("backup"), installer=forbidden("install"),
-        verify=forbidden("verify"),
+        backup=forbidden("backup"), verify=forbidden("verify"),
     )
     assert result["ok"] is False and result["manual"] is True, result
     assert calls == [], calls

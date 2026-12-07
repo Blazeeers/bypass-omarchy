@@ -35,6 +35,26 @@ if ! zapret2_managed "$CFG" && ! zapret2_adopted "$CFG" \
   echo "Сторонний zapret2 не изменён. Для явной передачи управления: $0 --adopt-zapret2" >&2
   exit 1
 fi
+
+# Ручное принятие (--adopt-zapret2) должно снимать старый phase=failed от
+# неудачной авто-попытки, иначе панель врёт про состояние. Best-effort: сбой
+# записи не валит настройку. Состояние живёт в /etc/omavpn (ZAPRET2_STATE_DIR),
+# а не в $HOME: setup запускается от root, и HOME там /root.
+write_adopted_state() {
+  local pkg="" ver="" state_sh="$_HERE/zapret2-state.sh"
+  [ -f "$state_sh" ] || return 0
+  # shellcheck source=/dev/null
+  . "$state_sh" 2>/dev/null || return 0
+  if command -v z2_zapret2_package >/dev/null 2>&1; then
+    pkg="$(z2_zapret2_package 2>/dev/null || true)"
+  fi
+  if [ -n "$pkg" ] && command -v z2_pkg_version >/dev/null 2>&1; then
+    ver="$(z2_pkg_version "$pkg" 2>/dev/null || true)"
+  fi
+  command -v z2_state_write >/dev/null 2>&1 || return 0
+  z2_state_write adopted "setup-adopt" "$pkg" "$ver" "" "" >/dev/null 2>&1 || true
+  return 0
+}
 exec 9>/run/zapret2-strategy.lock
 flock -n 9 || { echo "Уже выполняется настройка zapret2" >&2; exit 1; }
 zapret2_wan || { echo "Нет физического WAN с маршрутом по умолчанию" >&2; exit 1; }
@@ -158,6 +178,9 @@ if ! zapret2_wan || ! zapret2_scope "$CFG" check ||
 fi
 committed=1
 flock -u 9
+if [ "${1:-}" = --adopt-zapret2 ]; then
+  write_adopted_state
+fi
 
 # Автоподбор стратегии — только для zapret2: у него есть blockcheck2 и маркеры
 # <HOSTLIST>. Отключается через ZAPRET2_STRATEGY_INSTALL=0 (например, когда

@@ -1510,10 +1510,12 @@ def _update_component_locked(
         # До url/кэша/скачивания/бэкапа/записи: ложный успех недопустим.
         return _failure(name, TGWS_MANUAL_REASON, manual=True)
 
-    if name == "xray-core":
+    if name == "xray-core" and installer is None:
         # Та же причина, что у tgws, и тоже ДО скачивания: при root-копии
         # ядра запись в share/bin ничего не изменит, а артефакт и бэкап были
         # бы напрасной работой с ложным «обновлено» в панели.
+        # Только штатный путь: подменённый установщик (тесты, внешние вызовы)
+        # сам отвечает за запись, иначе не проверить бэкап и откат.
         system_xray = _system_bin() / "xray"
         if system_xray.is_file():
             return _failure(name, _xray_manual_reason(system_xray), manual=True)

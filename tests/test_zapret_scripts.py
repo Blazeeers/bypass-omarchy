@@ -420,3 +420,119 @@ esac
     leftovers = list(tmp_path.glob("config.omavpn-backup.*"))
     assert leftovers == [], f"бэкап-каталог остался: {leftovers}"
 
+
+
+# --- zapret2-strategy-install: апгрейд со старых немаркированных файлов ----
+
+STRATEGY_INSTALL = ZDIR / "zapret2-strategy-install.sh"
+
+
+def _strategy_install_world(tmp_path: Path) -> dict:
+    """Копия установщика с путями в tmp: /usr/local/bin, /etc и NM не трогаем."""
+    src = tmp_path / "src"
+    src.mkdir()
+    for name in ("zapret-env.sh", "zapret2-wan.sh", "zapret2-strategy.sh"):
+        (src / name).write_bytes((ZDIR / name).read_bytes())
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    usrbin = tmp_path / "usr-bin"
+    units = tmp_path / "units"
+    nm = tmp_path / "nm"
+    state = tmp_path / "state"
+    z2 = tmp_path / "zapret2"
+    for path in (usrbin, units, nm, state, z2):
+        path.mkdir()
+    # Конфиг уже наш: установщик стратегии требует управляемый zapret2.
+    (z2 / "config").write_text(MANAGED_MARKER + DEFAULT_OPT, encoding="utf-8")
+    script = src / STRATEGY_INSTALL.name
+    text = STRATEGY_INSTALL.read_text(encoding="utf-8")
+    for old, new in (
+        ("BIN=/usr/local/bin/zapret2-strategy", f"BIN={usrbin}/zapret2-strategy"),
+        ("UNIT_DIR=/etc/systemd/system", f"UNIT_DIR={units}"),
+        ("NM_DIR=/etc/NetworkManager/dispatcher.d", f"NM_DIR={nm}"),
+        ("STATE_DIR=/var/lib/omavpn/zapret2-strategy", f"STATE_DIR={state}"),
+    ):
+        assert old in text, f"в установщике нет строки {old!r}"
+        text = text.replace(old, new)
+    script.write_text(text, encoding="utf-8")
+    _stub(bindir, "id", "echo 0")
+    # is-enabled/is-active отвечают «нет» (иначе скрипт увидит legacy-автотюн),
+    # daemon-reload и enable — «да».
+    _stub(bindir, "systemctl", """
+case "$1" in
+  enable|daemon-reload) exit 0 ;;
+  *) exit 1 ;;
+esac
+""")
+    env = {
+        "PATH": f"{bindir}:{os.environ['PATH']}",
+        "ZAPRET_FORCE_VERSION": "2",
+        "ZAPRET_DIR_OVERRIDE": str(z2),
+        "ZAPRET2_STATE_DIR": str(state),
+    }
+    return {"script": script, "bin": usrbin / "zapret2-strategy",
+            "usrbin": usrbin, "units": units, "nm": nm, "env": env}
+
+
+def _run_strategy_install(world: dict) -> subprocess.CompletedProcess[str]:
+    return subprocess.run([BASH, str(world["script"])], capture_output=True,
+                          text=True, env={**os.environ, **world["env"]},
+                          timeout=30)
+
+
+def _legacy_strategy_text() -> str:
+    """Наш скрипт 4.0.0/4.0.1: тот же код, но без строки маркера."""
+    text = (ZDIR / "zapret2-strategy.sh").read_text(encoding="utf-8")
+    body = [line for line in text.splitlines() if line != MANAGED_MARKER.strip()]
+    return "\n".join(body) + "\n"
+
+
+def test_strategy_install_replaces_legacy_unmarked_files(tmp_path: Path):
+    world = _strategy_install_world(tmp_path)
+    legacy = _legacy_strategy_text()
+    world["bin"].write_text(legacy, encoding="utf-8")
+    world["bin"].chmod(0o755)
+    (world["units"] / "zapret2-strategy.service").write_text(
+        "[Unit]\nDescription=Pick a working zapret2 desync strategy for the current network\n",
+        encoding="utf-8")
+    (world["units"] / "zapret2-strategy.timer").write_text(
+        "[Unit]\nDescription=Periodic zapret2 strategy auto-pick\n", encoding="utf-8")
+    (world["nm"] / "90-zapret2-strategy").write_text(
+        "#!/bin/sh\n# Подбор стратегии zapret2 при появлении/смене физической сети.\n",
+        encoding="utf-8")
+    done = _run_strategy_install(world)
+    assert done.returncode == 0, done.stdout + done.stderr
+    # $BIN заменён новым скриптом, прежний сохранён рядом с .bak.
+    assert MANAGED_MARKER.strip() in world["bin"].read_text(encoding="utf-8").splitlines()
+    backups = sorted(world["usrbin"].glob("zapret2-strategy.bak.*"))
+    assert backups, "старый скрипт должен остаться как .bak-<ts>"
+    assert MANAGED_MARKER.strip() not in backups[0].read_text(
+        encoding="utf-8").splitlines()
+    for path in (world["units"] / "zapret2-strategy.service",
+                 world["units"] / "zapret2-strategy.timer",
+                 world["nm"] / "90-zapret2-strategy"):
+        assert MANAGED_MARKER.strip() in path.read_text(encoding="utf-8").splitlines()
+        assert list(path.parent.glob(path.name + ".bak.*")), f"нет бэкапа: {path}"
+
+
+def test_strategy_install_refuses_foreign_file(tmp_path: Path):
+    world = _strategy_install_world(tmp_path)
+    foreign = "#!/bin/sh\necho это не наш скрипт\n"
+    world["bin"].write_text(foreign, encoding="utf-8")
+    world["bin"].chmod(0o755)
+    done = _run_strategy_install(world)
+    assert done.returncode != 0
+    assert "Не заменяю существующий неуправляемый файл" in done.stderr
+    assert world["bin"].read_text(encoding="utf-8") == foreign
+    assert not list(world["usrbin"].glob("zapret2-strategy.bak.*"))
+
+
+def test_strategy_install_refuses_symlink_even_if_legacy(tmp_path: Path):
+    world = _strategy_install_world(tmp_path)
+    real = tmp_path / "elsewhere"
+    real.write_text(_legacy_strategy_text(), encoding="utf-8")
+    world["bin"].symlink_to(real)
+    done = _run_strategy_install(world)
+    assert done.returncode != 0
+    assert "Не заменяю существующий неуправляемый файл" in done.stderr
+    assert real.read_text(encoding="utf-8") == _legacy_strategy_text()

@@ -33,6 +33,30 @@ zapret2_managed() {
     grep -Fxq "$ZAPRET2_MANAGED" "$1"
 }
 
+# Наши прошлые версии (4.0.0/4.0.1) ставили скрипт, юниты и NM-хук без метки.
+# Узнаём их по характерным строкам содержимого: апгрейд должен заменять свой
+# файл с бэкапом, а не упираться в «неуправляемый». Чужой файл не подходит ни
+# под одну подпись и по-прежнему блокирует установку.
+zapret2_legacy_owned() { # $1 — путь
+  local p="${1:-}"
+  [ -n "$p" ] && [ -f "$p" ] && [ ! -L "$p" ] && [ -r "$p" ] || return 1
+  case "$p" in
+    */zapret2-strategy)
+      grep -Fq 'zapret2-strategy — автоматический подбор' "$p" 2>/dev/null ||
+        grep -Fq 'Pick a working zapret2 desync strategy' "$p" 2>/dev/null ;;
+    */zapret2-strategy.service)
+      grep -Fq 'Description=Pick a working zapret2 desync strategy' "$p" 2>/dev/null ;;
+    */zapret2-strategy.timer)
+      grep -Fq 'Description=Periodic zapret2 strategy auto-pick' "$p" 2>/dev/null ;;
+    */90-zapret2-strategy)
+      # Подпись 4.0.2 (physical) и подпись версии от 6 декабря (хук по $2).
+      grep -Fq '/usr/local/bin/zapret2-strategy physical' "$p" 2>/dev/null ||
+        grep -Fq 'Подбор стратегии zapret2 при появлении/смене физической сети' \
+          "$p" 2>/dev/null ;;
+    *) return 1 ;;
+  esac
+}
+
 # Управляемый конфиг, даже если метку в нём стёрло обновление пакета: тогда
 # доказательством служит marker-файл, указывающий ровно на этот конфиг.
 zapret2_adopted() { # $1 — путь к конфигу
