@@ -22,6 +22,7 @@
 #   zapret2-strategy.sh rescan        — принудительно переподобрать
 #   zapret2-strategy.sh show          — кэш сетей
 #   zapret2-strategy.sh netkey        — ключ текущей сети (без root)
+#   zapret2-strategy.sh status        — сводка текущей сети (без root)
 #   zapret2-strategy.sh parse <log>   — лучшая стратегия из лога blockcheck
 #   zapret2-strategy.sh segment <args…>  — сегмент NFQWS2_OPT с <HOSTLIST>
 #   zapret2-strategy.sh merge <cfg> <args…> — новый NFQWS2_OPT (тело)
@@ -365,13 +366,46 @@ cache_get() { # $1 key, $2 field
 }
 
 cache_put() { # $1 key, $2 status, $3 strategy
-  local f="$STATE_DIR/$1.conf"
+  local f="$STATE_DIR/$1.conf" updated
+  updated="$(date +%s)"
   {
     echo "status=$2"
-    echo "updated=$(date +%s)"
+    echo "updated=$updated"
     echo "wan=$WAN"
     echo "strategy=$3"
-  } > "$f"
+  } > "$f" || return 1
+  cache_status_put "$1" "$2" "$updated" || true
+}
+
+# В соседнем каталоге — только итог и время. Закрытый кэш с параметрами
+# стратегии не открываем; имена известных сетей нельзя получить листингом.
+cache_status_put() { # $1 key, $2 status, $3 updated
+  local dir="$STATE_DIR-status" tmp
+  [[ "$1" =~ ^(wifi|net)-[A-Za-z0-9._-]+$ && "$WAN" =~ ^[A-Za-z0-9._-]{1,15}$ &&
+     "$2" =~ ^(ok|no-strategy)$ && "$3" =~ ^[0-9]+$ ]] || return 1
+  [ -d "$dir" ] || mkdir -m 0711 -- "$dir" || return 1
+  [ ! -L "$dir" ] && [ -O "$dir" ] && [ "$(stat -c %a -- "$dir")" = 711 ] || return 1
+  tmp="$(mktemp "$dir/.status.XXXXXXXX")" || return 1
+  if ! printf '%s %s\n' "$2" "$3" >"$tmp" ||
+     ! chmod 0644 "$tmp" || ! mv -fT -- "$tmp" "$dir/$1.$WAN.status"; then
+    rm -f -- "$tmp"
+    return 1
+  fi
+}
+
+public_status() {
+  local key result='' updated='' extra
+  zapret2_wan || return 1
+  key="$(netkey)" || return 1
+  [[ "$key" =~ ^(wifi|net)-[A-Za-z0-9._-]+$ && "$WAN" =~ ^[A-Za-z0-9._-]{1,15}$ ]] || return 1
+  local f="$STATE_DIR-status/$key.$WAN.status"
+  if [ -f "$f" ] && [ -r "$f" ] &&
+     IFS=' ' read -r result updated extra <"$f" &&
+     [[ "$result" =~ ^(ok|no-strategy)$ && "$updated" =~ ^[0-9]+$ && -z "$extra" ]]; then
+    printf '%s %s %s %s\n' "$WAN" "$key" "$result" "$updated"
+  else
+    printf '%s %s\n' "$WAN" "$key"
+  fi
 }
 
 cache_age() {
@@ -539,6 +573,8 @@ run() { # $1 = force|normal
     cache_opt="$STATE_DIR/$key.opt"
     if [ -f "$cache_opt" ] && [ "$(opt_get)" = "$(cat "$cache_opt")" ]; then
       if verify_direct && network_unchanged; then
+        # Подтверждение обновляет только публичную метку, не кэш подбора.
+        cache_status_put "$key" "$status" "$(date +%s)" || true
         log "кэш работает — ничего не меняю"
         exit 0
       fi
@@ -555,6 +591,7 @@ run() { # $1 = force|normal
         log "обход заработал сам — кэш обновлён"
         exit 0
       fi
+      cache_status_put "$key" "$status" "$(cache_get "$key" updated)" || true
       log "в кэше «нет стратегии» ($(( (NO_STRATEGY_TTL - age) / 60 )) мин до переподбора) — пропуск"
       exit 0
     fi
@@ -582,6 +619,9 @@ case "${1:-run}" in
     ;;
   netkey)
     zapret2_wan && netkey && echo
+    ;;
+  status)
+    public_status
     ;;
   physical)
     zapret2_physical "${2:-}"

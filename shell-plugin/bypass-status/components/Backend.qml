@@ -56,8 +56,8 @@ QtObject {
   }
 
   // --- публичное состояние ---------------------------------------------
-  // Есть живой канал данных: сокет или фолбэк-watch.
-  readonly property bool connected: root._rpcUp || root.fallbackActive
+  // RPC сам по себе не означает, что панель получает свежие события.
+  readonly property bool connected: root.watchSocket.connected || root.fallbackActive
   property var snapshot: ({})
   property string lastError: ""
   property var pending: ({})
@@ -118,7 +118,7 @@ QtObject {
   // --- служебное --------------------------------------------------------
   property bool _rpcUp: false
   property int _nextId: 0
-  property int _lastFallbackAt: 0
+  property double _lastFallbackAt: 0
 
   function _env(name) {
     var value = Quickshell.env(name)
@@ -140,11 +140,8 @@ QtObject {
     parser: SplitParser {
       onRead: function(line) { root._onWatchLine(line) }
     }
-    onConnectionStateChanged: {
-      if (!root.watchSocket.connected) return
-      root.watchSocket.write('{"jsonrpc":"2.0","id":"watch","method":"events.watch"}\n')
-      root.watchSocket.flush()
-    }
+    onConnectionStateChanged: root._onWatchState()
+    onError: root._startReconnect()
   }
 
   property Timer reconnectTimer: Timer {
@@ -170,13 +167,15 @@ QtObject {
     }
     onExited: {
       if (root.fallbackActive) root.fallbackActive = false
-      root._startReconnect()
+      root._clearDisconnectedState()
+      root._updateReconnect()
     }
   }
 
   Component.onCompleted: {
-    root.rpcSocket.connected = true
     root._startReconnect()
+    root.rpcSocket.connected = true
+    root.watchSocket.connected = true
   }
 
   // --- публичные методы -------------------------------------------------
@@ -289,8 +288,10 @@ QtObject {
   }
 
   function _applyState(value, rev) {
+    var nextRev = (rev !== undefined && rev !== null) ? Number(rev) : Number(value.rev || 0)
+    if (nextRev < root.rev) return
     root.snapshot = value
-    root.rev = (rev !== undefined && rev !== null) ? Number(rev) : Number(value.rev || 0)
+    root.rev = nextRev
     root.lastError = ""
   }
 
@@ -298,21 +299,36 @@ QtObject {
   function _onRpcState() {
     root._rpcUp = root.rpcSocket.connected
     if (root._rpcUp) {
-      root.reconnectTimer.stop()
       root._stopFallback()
       root.requestStatus()
-      if (!root.watchSocket.connected) root.watchSocket.connected = true
+      root._updateReconnect()
       return
     }
     root._failAllPending("соединение с агентом потеряно")
-    // Не оставляем старый снимок рядом с «агент недоступен»: иначе панель
-    // одновременно показывает «VPN включён» и «сокета нет». Новый статус
-    // придёт после reconnect/fallback.
+    root._clearDisconnectedState()
+    root._maybeStartFallback()
+    root._updateReconnect()
+  }
+
+  function _onWatchState() {
+    if (root.watchSocket.connected) {
+      root._stopFallback()
+      root.watchSocket.write('{"jsonrpc":"2.0","id":"watch","method":"events.watch"}\n')
+      root.watchSocket.flush()
+      // Добираем снимок после разрыва. Если RPC ещё нет, первый state
+      // придёт по watch, а RPC запросит снимок при своём подключении.
+      if (root._rpcUp) root.requestStatus()
+    } else {
+      root._clearDisconnectedState()
+      root._maybeStartFallback()
+    }
+    root._updateReconnect()
+  }
+
+  function _clearDisconnectedState() {
+    if (root._rpcUp || root.watchSocket.connected || root.fallbackActive) return
     root.snapshot = ({})
     root.rev = 0
-    if (root.watchSocket.connected) root.watchSocket.connected = false
-    root._maybeStartFallback()
-    root._startReconnect()
   }
 
   function _onSocketError(error) {
@@ -326,25 +342,28 @@ QtObject {
     if (!root.reconnectTimer.running) root.reconnectTimer.start()
   }
 
+  function _updateReconnect() {
+    if (root._rpcUp && root.watchSocket.connected) root.reconnectTimer.stop()
+    else root._startReconnect()
+  }
+
   function _reconnect() {
     if (!root._rpcUp) {
       // Target state уже true после неудачи — без toggle повторного connect нет
       // (см. docs Quickshell.Io/Socket).
       root.rpcSocket.connected = false
       root.rpcSocket.connected = true
-      return
     }
     if (!root.watchSocket.connected) {
       root.watchSocket.connected = false
       root.watchSocket.connected = true
-      return
     }
-    root.reconnectTimer.stop()
+    root._updateReconnect()
   }
 
   // --- фолбэк через omavpnctl watch -------------------------------------
   function _maybeStartFallback() {
-    if (root.fallbackActive) return
+    if (root._rpcUp || root.watchSocket.connected || root.fallbackActive) return
     if (root.ctlPath === "") return
     var now = Date.now()
     if (root._lastFallbackAt > 0 && now - root._lastFallbackAt < root.fallbackCooldownMs) return

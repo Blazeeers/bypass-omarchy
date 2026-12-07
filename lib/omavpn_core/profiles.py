@@ -414,6 +414,18 @@ def _save(settings: dict[str, Any], root: str | os.PathLike[str] | None) -> None
     config.save_settings(settings, root)
 
 
+def _adopt(settings: dict[str, Any], fresh: dict[str, Any]) -> None:
+    """Обновить снимок вызывающего данными, которые реально легли на диск.
+
+    ``apply``/``remove``/``delete`` перечитывают настройки под локом, чтобы не
+    затереть чужую правку. Без этой синхронизации переданный ``settings``
+    остаётся старым, и следующий вызов в том же процессе (например,
+    ``update`` после ``remove``) видит профиль всё ещё включённым.
+    """
+    settings.clear()
+    settings.update(fresh)
+
+
 def _now() -> int:
     return int(time.time())
 
@@ -728,14 +740,16 @@ def update(
                     }
                 removed.append(dom)
         profile["domains"] = clean_domains
+        # Флаг — производная от доменов: без них профиль процессный, с ними —
+        # доменный. Иначе после добавления домена `process_only` оставался бы
+        # true и apply отказывал бы «unsupported_process_rules».
+        profile["process_only"] = not bool(profile["domains"])
     if name is not None:
         profile["name"] = _check_name(name)
     if kind is not None:
         profile["kind"] = _check_kind(kind)
     if path is not None:
         profile["path"] = _check_path(path)
-    if "domains" in profile and not profile.get("domains"):
-        profile["process_only"] = True
     if name is not None or kind is not None or path is not None or domains is not None:
         profile["builtin"] = False
     _save(settings, root)
@@ -768,12 +782,31 @@ def delete(
                 "removed": result.get("removed", []),
             }
         removed = list(result.get("removed") or [])
-    settings["profiles"] = [
-        item
-        for item in (settings.get("profiles") or [])
-        if not (isinstance(item, dict) and item.get("id") == profile["id"])
-    ]
-    _save(settings, root)
+    # `settings` — снимок, прочитанный до снятия маршрутов: за это время CLI или
+    # панель могли законно поменять настройки, и запись всего снимка затёрла бы
+    # их правку. Перечитываем с диска под локом и убираем только свой профиль;
+    # удалённый параллельно не воскрешаем.
+    with config.settings_lock(root):
+        fresh = config.load_settings(root)
+        if not fresh.ok:
+            payload: dict[str, Any] = {
+                "ok": False,
+                "error": fresh.error or "settings_unreadable",
+                "id": profile["id"],
+            }
+            if removed:
+                payload["routes_removed"] = removed
+                payload["hint"] = "маршруты сняты, но профиль не удалён: настройки не прочитаны"
+            return payload
+        if find(fresh.data, profile["id"]) is None:
+            return {"ok": False, "error": "not_found", "id": profile["id"]}
+        fresh.data["profiles"] = [
+            item
+            for item in (fresh.data.get("profiles") or [])
+            if not (isinstance(item, dict) and item.get("id") == profile["id"])
+        ]
+        _save(fresh.data, root)
+        _adopt(settings, fresh.data)
     return {"ok": True, "id": profile["id"], "deleted": True, "routes_removed": removed}
 
 
@@ -958,7 +991,32 @@ def apply(
         return result
 
     profile["enabled"] = bool(applied or skipped)
-    _save(settings, root)
+    # `settings` — снимок, прочитанный вызывающим до постановки маршрутов. За
+    # это время CLI или панель могли законно поменять настройки, и запись всего
+    # снимка затёрла бы их правку. Перечитываем с диска под локом и меняем
+    # только `enabled` своего профиля; удалённый параллельно не воскрешаем.
+    with config.settings_lock(root):
+        fresh = config.load_settings(root)
+        if not fresh.ok:
+            return {
+                "ok": False,
+                "error": fresh.error or "settings_unreadable",
+                "id": profile["id"],
+            }
+        stored = find(fresh.data, profile["id"])
+        if stored is None:
+            return {"ok": False, "error": "not_found", "id": profile["id"]}
+        stored["enabled"] = bool(applied or skipped)
+        try:
+            _save(fresh.data, root)
+        except (config.SettingsError, OSError) as exc:
+            # Маршруты уже стоят: молчать нельзя — иначе вызывающий решит, что
+            # профиль не включён, хотя правила на месте, и не увидит причину.
+            result["ok"] = False
+            result["error"] = "settings_save_failed"
+            result["hint"] = f"маршруты поставлены, но настройки не сохранены: {exc}"
+            return result
+        _adopt(settings, fresh.data)
     return result
 
 
@@ -1027,8 +1085,24 @@ def remove(
         result["error"] = failed[0]["error"] or "route_unset_failed"
         return result
 
-    profile["enabled"] = False
-    _save(settings, root)
+    # Снимок `settings` мог устареть, пока снимали маршруты. Перечитываем диск
+    # под локом и гасим только свой профиль: чужие правки не теряются,
+    # удалённый параллельно профиль не воскрешаем.
+    with config.settings_lock(root):
+        fresh = config.load_settings(root)
+        if not fresh.ok:
+            result["ok"] = False
+            result["error"] = fresh.error or "settings_unreadable"
+            result["hint"] = "маршруты сняты, но настройки не прочитаны — профиль остался включённым"
+            return result
+        stored = find(fresh.data, profile["id"])
+        if stored is None:
+            result["ok"] = False
+            result["error"] = "not_found"
+            return result
+        stored["enabled"] = False
+        _save(fresh.data, root)
+        _adopt(settings, fresh.data)
     return result
 
 

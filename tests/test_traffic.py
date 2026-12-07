@@ -95,9 +95,6 @@ def test_day_counter_starts_from_first_sample_and_survives_restart(tmp_path):
     assert second["day_rx"] == 2_000 and second["day_tx"] == 500
     assert second["session_rx"] == 2_000 and second["session_tx"] == 500
 
-    stored = json.loads(day_file.read_text(encoding="utf-8"))
-    assert stored == {"date": "2026-12-06", "base_rx": 10_000, "base_tx": 5_000}
-
     # Перезапуск агента: база дня читается с диска, сеанс начинается заново.
     restarted = TrafficSampler("omavpn0", day_file=day_file, day_of=day_of)
     point = restarted.sample((12_000, 5_500), now=200.0)
@@ -190,13 +187,51 @@ def test_missing_interface_does_not_inflate_totals(tmp_path):
     assert gone["rx_total"] == 0
     assert gone["day_rx"] == 0 and gone["session_rx"] == 0
 
-    # Счётчики вернулись: для сеанса это новая база (простой — не трафик),
-    # а расход дня честно считает прирост от базы, без скачка до всех 10 500.
+    # После отсутствия неизвестно, тот ли это интерфейс: новая база
+    # и для сеанса, и для суток. Простой — не измеренный трафик.
     back = sampler.sample((10_500, 1_050), now=3.0)
-    assert back["day_rx"] == 500
+    assert back["day_rx"] == 0
     assert back["session_rx"] == 0
 
     grown = sampler.sample((11_000, 1_100), now=4.0)
     assert grown["session_rx"] == 500
     assert grown["session_tx"] == 50
-    assert grown["day_rx"] == 1_000
+    assert grown["day_rx"] == 500
+
+
+def test_day_accumulates_across_tun_recreation(tmp_path):
+    sampler = TrafficSampler(
+        day_file=tmp_path / "daily.json", day_of=lambda _: "2026-12-06",
+        reader=lambda _: None,
+    )
+    sampler.sample((1000, 100), now=1)
+    sampler.sample((3500, 600), now=2)
+    missing = sampler.sample(now=3)
+    for observed in (missing, sampler.snapshot()):
+        assert (observed["rx_total"], observed["tx_total"]) == (0, 0)
+        assert (observed["day_rx"], observed["day_tx"]) == (2500, 500)
+    sampler.sample((20, 10), now=4)
+    grown = sampler.sample((120, 35), now=5)
+    assert (grown["day_rx"], grown["day_tx"]) == (2600, 525)
+
+
+def test_day_retains_completed_segments_after_restart(tmp_path):
+    path = tmp_path / "daily.json"
+    day = lambda _: "2026-12-06"
+    sampler = TrafficSampler(day_file=path, day_of=day)
+    for instant, counters in enumerate([(1000, 100), (3500, 600), (20, 10), (120, 35)], 1):
+        sampler.sample(counters, now=instant)
+    restarted = TrafficSampler(day_file=path, day_of=day)
+    grown = restarted.sample((220, 55), now=5)
+    assert (grown["day_rx"], grown["day_tx"]) == (2700, 545)
+
+
+def test_new_day_discards_completed_segments(tmp_path):
+    sampler = TrafficSampler(
+        day_file=tmp_path / "daily.json",
+        day_of=lambda instant: "2026-12-06" if instant < 4 else "2026-12-07",
+    )
+    for instant, counters in enumerate([(1000, 100), (3500, 600), (20, 10), (120, 35)], 1):
+        point = sampler.sample(counters, now=instant)
+    assert (point["day_rx"], point["day_tx"]) == (0, 0)
+    assert (point["session_rx"], point["session_tx"]) == (2600, 525)

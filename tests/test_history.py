@@ -108,8 +108,8 @@ def test_append_keeps_at_most_max_rows(sandbox):
     rows = history.rows(history.MAX_AGE_HOURS, now=NOW + history.MAX_ROWS + 5)
     assert len(rows) == history.MAX_ROWS
     stored = json.loads(paths.history_path().read_text(encoding="utf-8"))
-    assert len(stored) == history.MAX_ROWS
-    assert stored[-1]["node"] == f"{history.MAX_ROWS + 4}:node-{history.MAX_ROWS + 4}"
+    assert len(stored["rows"]) == history.MAX_ROWS
+    assert rows[-1]["node"] == f"{history.MAX_ROWS + 4}:node-{history.MAX_ROWS + 4}"
 
 
 def test_summary_counts_failures_switches_and_heals():
@@ -155,7 +155,7 @@ def test_history_survives_agent_restart(sandbox):
         (2, "down", (2, "nl")),
     ]
     for offset, level, node in rows_src:
-        history.append(_snapshot(level=level, node=node), now=NOW + offset)
+        history.append(_snapshot(level=level, node=node, checked=NOW + offset), now=NOW + offset)
 
     # «Рестарт»: читаем заново с диска, без общего кэша в памяти.
     stored = history.rows(24, now=NOW + 10)
@@ -183,3 +183,62 @@ def test_append_ignores_garbage_state(sandbox):
     assert history.append(None, now=NOW) is False  # type: ignore[arg-type]
     assert history.append([], now=NOW) is False  # type: ignore[arg-type]
     assert history.rows(now=NOW) == []
+
+
+def test_151_healthy_reports_keep_daily_uptime_without_transition_rows(sandbox):
+    for index in range(151):
+        instant = NOW - (150 - index) * 600
+        snapshot = _snapshot(checked=instant)
+        history.append(snapshot, now=instant)
+
+    daily = history.summary(now=NOW)
+    assert history.rows(now=NOW) == [], "steady health must not invent transitions"
+    assert daily["checks"] == 145  # both endpoints of the 24-hour window
+    assert daily["uptime"] == 100
+    assert snapshot["history_summary"] == daily
+
+
+def test_only_distinct_fresh_checks_contribute_to_uptime(sandbox):
+    history.append(_snapshot(checked=NOW - 60), now=NOW - 60)
+    history.append(_snapshot(checked=NOW - 60, node=(2, "nl")), now=NOW - 50)
+    stale = _snapshot(checked=NOW - 40)
+    stale["health"]["stale"] = True
+    history.append(stale, now=NOW - 40)
+    history.append(_snapshot(checked=NOW + 1), now=NOW)
+    history.append(_snapshot(checked=NOW, level="down"), now=NOW)
+
+    summary = history.summary(now=NOW)
+    assert (summary["checks"], summary["uptime"]) == (2, 50)
+
+
+def test_daily_window_expires_recorded_checks(sandbox):
+    history.append(_snapshot(), now=NOW)
+    summary = history.summary(now=NOW + 25 * 3600)
+    assert (summary["checks"], summary["uptime"]) == (0, None)
+
+
+def test_legacy_observations_survive_conversion_and_age_out(sandbox):
+    rows = [
+        {"at": NOW - 25 * 3600, "level": "down"},
+        {"at": NOW - 60, "level": "ok"},
+    ]
+    path = paths.history_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(rows))
+    summary = history.summary(now=NOW)
+    assert (summary["checks"], summary["uptime"]) == (1, 100)
+    history.append(_snapshot(level="down"), now=NOW)
+    summary = history.summary(now=NOW)
+    assert (summary["checks"], summary["uptime"]) == (2, 50)
+    summary = history.summary(now=NOW + 24 * 3600)
+    assert (summary["checks"], summary["uptime"]) == (1, 0)
+
+
+def test_real_check_replaces_same_timestamp_legacy_observation(sandbox):
+    path = paths.history_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps([{"at": NOW - 60, "level": "down"}]))
+    for delay in (0, 1):
+        history.append(_snapshot(checked=NOW - 60), now=NOW + delay)
+    summary = history.summary(now=NOW + 1)
+    assert (summary["checks"], summary["uptime"]) == (1, 100)

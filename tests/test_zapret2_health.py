@@ -13,7 +13,9 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -219,3 +221,138 @@ def test_zapret2_git_is_detected_and_checked(tmp_path, monkeypatch):
     assert result["zapret"]["installed"] == "1.0.8.r1-1"
     assert result["zapret"]["latest"] == "1.0.9"
     assert result["zapret"]["update"] is True
+
+
+STATUS_NOW = 1_800_000_000
+
+
+@pytest.mark.parametrize("generation,reply,expected", [
+    (1, "", ("inactive", "eth0", "net-legacy", "legacy")),
+    (2, f"wlan0 wifi-Lab ok {STATUS_NOW}", ("active", "wlan0", "wifi-Lab", "ok")),
+    (2, f"wlan0 wifi-Lab ok {STATUS_NOW - 3600}", ("active", "wlan0", "wifi-Lab", "ok")),
+    (2, f"wlan0 wifi-Lab ok {STATUS_NOW - 3601}", ("active", "wlan0", "wifi-Lab", "")),
+    (2, f"wlan0 wifi-Lab no-strategy {STATUS_NOW - 21600}", ("active", "wlan0", "wifi-Lab", "no-strategy")),
+    (2, f"wlan0 wifi-Lab no-strategy {STATUS_NOW - 21601}", ("active", "wlan0", "wifi-Lab", "")),
+    (2, f"wlan0 wifi-Lab ok {STATUS_NOW + 1}", ("active", "wlan0", "wifi-Lab", "")),
+    (2, f"wlan0 wifi-Lab no-strategy {STATUS_NOW + 1}", ("active", "wlan0", "wifi-Lab", "")),
+    (2, "wlan0 wifi-Lab", ("active", "wlan0", "wifi-Lab", "")),
+    (2, "", ("active", "eth0", "", "")),
+    (2, "wlan0 wifi-Lab PRIVATE_SENTINEL 123", ("active", "wlan0", "wifi-Lab", "")),
+])
+def test_zapret_status_uses_current_generation_only(monkeypatch, generation, reply, expected):
+    mod = _load(STATUS, "bypass_status_strategy_summary")
+    monkeypatch.setattr(mod, "time", SimpleNamespace(time=lambda: STATUS_NOW))
+    monkeypatch.setattr(mod, "zapret2_present", lambda: generation == 2)
+    monkeypatch.setattr(mod, "strategy_lock_held", lambda: False)
+
+    def only_legacy(value):
+        assert generation == 1, "zapret2 must not consult legacy cache or key"
+        return value
+
+    monkeypatch.setattr(mod, "net_key", lambda _: only_legacy("net-legacy"))
+    monkeypatch.setattr(mod, "_read_text", lambda _: only_legacy("legacy"))
+    monkeypatch.setattr(mod, "probe_state", lambda: only_legacy({}))
+
+    def run(command, **_):
+        if command == ["/usr/local/bin/zapret2-strategy", "status"]:
+            assert generation == 2
+            return reply
+        prefix = "zapret2" if generation == 2 else "zapret"
+        assert command[:2] == ["systemctl", "is-active"]
+        allowed = {
+            f"{prefix}.service": "active",
+            ("zapret2-strategy" if generation == 2 else "zapret-autotune") + ".service": "inactive",
+            ("zapret2-strategy" if generation == 2 else "zapret-autotune") + ".timer": expected[0],
+        }
+        return allowed[command[2]]
+
+    monkeypatch.setattr(mod, "run", run)
+    status = mod.zapret_status("eth0")
+    assert tuple(status[key] for key in ("timer", "iface", "network", "mode")) == expected
+    assert "PRIVATE_SENTINEL" not in json.dumps(status)
+
+
+@pytest.mark.parametrize("record,expected", [
+    ("ok 123\n", " ok 123"),
+    ("no-strategy 123\n", " no-strategy 123"),
+    (None, ""),
+    ("ok 123 PRIVATE_SENTINEL\n", ""),
+])
+def test_strategy_status_reads_only_public_record_for_current_key_and_wan(tmp_path, record, expected):
+    script = tmp_path / "zapret2-strategy"
+    shutil.copyfile(REPO / "zapret" / "zapret2-strategy.sh", script)
+    (tmp_path / "zapret2-strategy-env.sh").write_text(f"ZAPRET_DIR={tmp_path}\n")
+    (tmp_path / "zapret2-strategy-wan.sh").write_text(
+        'zapret2_wan() { WAN=wlan0; }\niwgetid() { printf "Lab"; }\n'
+    )
+    private = tmp_path / "cache"
+    private.mkdir()
+    (private / "wifi-Lab.conf").write_text("status=ok\nstrategy=PRIVATE_SENTINEL\n")
+    public = tmp_path / "cache-status"
+    public.mkdir()
+    (public / "wifi-Lab.wlan1.status").write_text("ok 321\n")
+    (public / "wifi-Other.wlan0.status").write_text("ok 456\n")
+    if record is not None:
+        (public / "wifi-Lab.wlan0.status").write_text(record)
+
+    result = subprocess.run(
+        ["bash", str(script), "status"], env={"PATH": os.defpath, "STATE_DIR": str(private)},
+        capture_output=True, text=True, check=True, timeout=5,
+    )
+    assert result.stdout == f"wlan0 wifi-Lab{expected}\n"
+    assert result.stderr == ""
+
+
+def test_successful_cached_recheck_refreshes_only_public_timestamp(tmp_path, sandbox):
+    script = tmp_path / "zapret2-strategy"
+    shutil.copyfile(REPO / "zapret" / "zapret2-strategy.sh", script)
+    (tmp_path / "zapret2-strategy-env.sh").write_text("""
+        ZAPRET_DIR="$TEST_ROOT"
+        id() { [ "$*" = "-u" ] && printf '0\\n'; }
+        date() { printf '%s\\n' "$TEST_NOW"; }
+        systemctl() { [ "$*" = 'is-active --quiet zapret2.service' ] || exit 87; }
+        curl() {
+            case "${@: -1}" in
+                https://www.youtube.com/) echo 200 ;;
+                https://redirector.googlevideo.com/generate_204) echo 204 ;;
+                https://fixture.invalid/video) echo 200000 ;;
+                *) return 1 ;;
+            esac
+        }
+    """)
+    (tmp_path / "zapret2-strategy-wan.sh").write_text("""
+        zapret2_wan() { WAN=wlan0 WAN_FAMILY=4 WAN_ROUTE4=fixture WAN_ROUTE6=; }
+        zapret2_managed() { return 0; }
+        zapret2_adopted() { return 0; }
+        zapret2_scope() { [ "$2" = check ]; }
+        zapret2_hosts_write() { return 0; }
+        iwgetid() { printf Lab; }
+    """)
+    _stub(tmp_path, "yt-dlp", "#!/bin/sh\necho https://fixture.invalid/video\n")
+    _stub(tmp_path, "blockcheck2.sh", '#!/bin/sh\ntouch "$TEST_ROOT/unexpected-scan"\nexit 88\n')
+    config = tmp_path / "config"
+    config.write_text('NFQWS2_OPT="fixture-only"\n')
+    private = tmp_path / "cache"
+    private.mkdir()
+    conf = private / "wifi-Lab.conf"
+    conf.write_text("status=ok\nupdated=123\nwan=wlan0\nstrategy=PRIVATE_SENTINEL\n")
+    opt = private / "wifi-Lab.opt"
+    opt.write_text("fixture-only\n")
+    before = {path: path.read_bytes() for path in (conf, opt, config)}
+    public = tmp_path / "cache-status"
+    public.mkdir(mode=0o711)
+    public.chmod(0o711)
+    record = public / "wifi-Lab.wlan0.status"
+    record.write_text("ok 123\n")
+    result = subprocess.run(
+        ["bash", str(script), "run"],
+        env=dict(PATH=f"{tmp_path}:{Path(sys.executable).parent}:{os.defpath}",
+                 HOME=str(sandbox), TEST_ROOT=str(tmp_path), TEST_NOW=str(STATUS_NOW),
+                 STATE_DIR=str(private), LOCK=str(tmp_path / "lock"),
+                 LOG=str(tmp_path / "log"), ZAPRET_CONFIG=str(config)),
+        capture_output=True, text=True, timeout=5,
+    )
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert not (tmp_path / "unexpected-scan").exists()
+    assert record.read_text() == f"ok {STATUS_NOW}\n"
+    assert {path: path.read_bytes() for path in before} == before

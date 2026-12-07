@@ -13,9 +13,9 @@
 
 Кроме скорости сэмплер считает расход:
 
-* ``day_rx``/``day_tx`` — с начала календарных суток. База хранится в
-  ``<state>/traffic_day.json`` (``{date, base_rx, base_tx}``), чтобы перезапуск
-  агента не обнулял счётчик дня; при смене даты база переустанавливается;
+* ``day_rx``/``day_tx`` — с начала календарных суток. Сумма и последние
+  счётчики хранятся в ``<state>/traffic_day.json``: новый TUN продолжает
+  сумму дня с новой базы, при смене даты сумма обнуляется;
 * ``session_rx``/``session_tx`` — только в памяти, с момента создания сэмплера.
 """
 
@@ -163,10 +163,12 @@ class TrafficSampler:
                 self._last_tx = tx_total
                 self._update_totals(rx_total, tx_total, moment)
             else:
-                # Интерфейса нет: нулевая скорость, но базы расходов не трогаем.
+                # Интерфейса нет: сохраняем расход, но следующий замер — новая база.
                 rx_rate = tx_rate = 0.0
+                self._last_rx = self._last_tx = 0
                 self._last_at = moment
                 self._resync = True
+                self._update_day(None, None, moment)
             self._ewma_rx = self._ewma(self._ewma_rx, rx_rate)
             self._ewma_tx = self._ewma(self._ewma_tx, tx_rate)
             point = [int(moment), int(round(self._ewma_rx)), int(round(self._ewma_tx))]
@@ -222,10 +224,6 @@ class TrafficSampler:
 
     # --- расход за сутки и за сеанс ---------------------------------------
     def _update_totals(self, rx_total: int, tx_total: int, moment: float) -> None:
-        """Пересчитать day/session; при смене базы дня — записать файл."""
-        day = self._day_of(moment)
-        dirty = False
-
         # Сеанс: прирост считается по сегментам между замерами. Уменьшение
         # счётчика (TUN пересоздали) не даёт минуса — сегмент начинается заново,
         # накопленное остаётся.
@@ -240,23 +238,20 @@ class TrafficSampler:
             self._sess_base_rx = rx_total
             self._sess_base_tx = tx_total
 
-        # Сутки: база — суммарные счётчики на начало дня. Неизвестна дата или
-        # она сменилась — начинаем день с текущих значений.
-        if day != self._day_date or self._day_base_rx is None or self._day_base_tx is None:
-            self._day_date = day
-            self._day_base_rx = rx_total
-            self._day_base_tx = tx_total
-            dirty = True
-        else:
-            if rx_total < self._day_base_rx:
-                self._day_base_rx = rx_total
-                dirty = True
-            if tx_total < self._day_base_tx:
-                self._day_base_tx = tx_total
-                dirty = True
+        self._update_day(rx_total, tx_total, moment)
 
-        self._day_rx = max(0, rx_total - (self._day_base_rx or 0))
-        self._day_tx = max(0, tx_total - (self._day_base_tx or 0))
+    def _update_day(self, rx: int | None, tx: int | None, moment: float) -> None:
+        day = self._day_of(moment)
+        dirty = (day, rx, tx) != (self._day_date, self._day_base_rx, self._day_base_tx)
+        if day != self._day_date:
+            self._day_rx = self._day_tx = 0
+        else:
+            if rx is not None and self._day_base_rx is not None:
+                self._day_rx += max(0, rx - self._day_base_rx)
+            if tx is not None and self._day_base_tx is not None:
+                self._day_tx += max(0, tx - self._day_base_tx)
+        self._day_date = day
+        self._day_base_rx, self._day_base_tx = rx, tx
         if dirty:
             self._save_day()
 
@@ -275,11 +270,25 @@ class TrafficSampler:
         base_tx = raw.get("base_tx")
         if not isinstance(date, str) or not date:
             return
-        if not _is_count(base_rx) or not _is_count(base_tx):
+        day_rx = raw.get("day_rx", 0)
+        day_tx = raw.get("day_tx", 0)
+        if not _is_count(day_rx) or not _is_count(day_tx):
+            return
+        # Старый файл: сумма не записывалась, первый замер добавит прирост
+        # от начала дня. Новая пара null означает наблюдавшееся отсутствие TUN.
+        has_base = _is_count(base_rx) and _is_count(base_tx)
+        no_base = (
+            "day_rx" in raw and "day_tx" in raw
+            and "base_rx" in raw and "base_tx" in raw
+            and base_rx is None and base_tx is None
+        )
+        if not (has_base or no_base):
             return
         self._day_date = date
         self._day_base_rx = base_rx
         self._day_base_tx = base_tx
+        self._day_rx = day_rx
+        self._day_tx = day_tx
 
     def _save_day(self) -> None:
         """Атомарно записать базу дня; ошибка записи не роняет сэмплер."""
@@ -287,8 +296,10 @@ class TrafficSampler:
             return
         payload = {
             "date": self._day_date,
-            "base_rx": int(self._day_base_rx or 0),
-            "base_tx": int(self._day_base_tx or 0),
+            "base_rx": self._day_base_rx,
+            "base_tx": self._day_base_tx,
+            "day_rx": self._day_rx,
+            "day_tx": self._day_tx,
         }
         tmp = self._day_file.with_name(self._day_file.name + ".tmp")
         try:

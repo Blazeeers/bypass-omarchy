@@ -36,6 +36,13 @@ DISCORD_PATHS = ("zapret", "vpn")
 VPN_MODES = ("tun", "proxy")
 TUN_STACKS = ("gvisor", "system")
 STACK_ALIASES = {"": "gvisor", "mixed": "gvisor"}
+# Границы MTU TUN: меньше 1280 ломает крупные пакеты и PMTU. Верхняя граница —
+# 8999: ровно 9000 до 2.1.0 рвал ~20 % TLS к YouTube и теперь при записи
+# отвергается явно (старые файлы читаются как 1500). Неверное значение не роняет
+# запуск — TUN поднимается с умолчанием.
+MTU_MIN = 1280
+MTU_MAX = 8999
+MTU_DEFAULT = 1500
 
 # Значения из settings.json до 4.0: читаются один раз и превращаются в
 # `blocked_list_enabled`. В новый файл они не попадают.
@@ -120,17 +127,19 @@ def _norm_mtu(value: Any) -> int | None:
     if value is None or value == "":
         return None
     if isinstance(value, bool):
-        return None
+        return MTU_DEFAULT
     try:
         number = int(value)
     except (TypeError, ValueError):
-        return None
-    # До 2.1.0 TUN поднимался с mtu 9000 и рвал ~20 % TLS к YouTube.
+        return MTU_DEFAULT
+    # До 2.1.0 TUN поднимался с mtu 9000 и рвал ~20 % TLS к YouTube. Такие
+    # старые файлы читаются безопасно (1500), а записать 9000 теперь нельзя —
+    # см. validate_settings.
     if number == 9000:
-        return 1500
-    if 576 <= number <= 9000:
+        return MTU_DEFAULT
+    if MTU_MIN <= number <= MTU_MAX:
         return number
-    return None
+    return MTU_DEFAULT
 
 
 def _norm_dict_list(value: Any) -> list[dict]:
@@ -255,10 +264,19 @@ def validate_settings(settings: dict[str, Any]) -> dict[str, Any]:
             raise SettingsError(f"{key} должно быть true/false")
     if present("mtu"):
         mtu = settings["mtu"]
+        if mtu == 9000 and not isinstance(mtu, bool):
+            # Не молчаливое понижение: записать 9000 нельзя, и человек должен
+            # понять почему, а не гадать, куда делось значение.
+            raise SettingsError(
+                f"mtu={mtu!r} не поддерживается: до 2.1.0 рвал TLS; "
+                f"допустимо {MTU_MIN}..{MTU_MAX}"
+            )
         if mtu is not None and (
-            isinstance(mtu, bool) or not isinstance(mtu, int) or not 576 <= mtu <= 9000
+            isinstance(mtu, bool)
+            or not isinstance(mtu, int)
+            or not MTU_MIN <= mtu <= MTU_MAX
         ):
-            raise SettingsError(f"mtu={mtu!r}: допустимо 576..9000 или null")
+            raise SettingsError(f"mtu={mtu!r}: допустимо {MTU_MIN}..{MTU_MAX} или null")
     if present("update_check_hours"):
         hours = settings["update_check_hours"]
         if isinstance(hours, bool) or not isinstance(hours, int) or hours < 0:

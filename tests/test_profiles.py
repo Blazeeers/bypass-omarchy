@@ -485,6 +485,35 @@ def test_remove_unsets_only_own_overrides(settings, monkeypatch):
     assert unsets[0][0] == "--json"
 
 
+def test_remove_preserves_concurrent_cli_setting(settings, monkeypatch):
+    """Снятие маршрутов не должно затирать настройку, изменённую параллельно.
+
+    Пока `remove` снимает правила, второй процесс (CLI, панель) законно пишет
+    свой ключ. Запись всего старого снимка вернула бы его назад — как было в
+    `apply` до исправления.
+    """
+    created = profiles.create(settings, "Twitch", "stream", "proxy", ["twitch.tv"])["profile"]
+    reason = f"{PROFILE_REASON}{created['id']}"
+    monkeypatch.setattr(vpn, "run_omavpn", FakeRun(route_list(
+        override("twitch.tv", "proxy", reason))))
+
+    def unset(*args, **kwargs):
+        fresh = config.load_settings().data
+        fresh["strict_route"] = True
+        config.save_settings(fresh)
+        return True, ""
+
+    monkeypatch.setattr(profiles, "_route_unset", unset)
+
+    result = profiles.remove(settings, created["id"])
+
+    assert result["ok"] is True
+    disk = config.load_settings().data
+    assert disk["strict_route"] is True
+    assert [item["id"] for item in disk["profiles"]] == [created["id"]]
+    assert disk["profiles"][0]["enabled"] is False
+
+
 def test_remove_does_nothing_when_route_list_unreadable(settings, monkeypatch):
     created = profiles.create(settings, "Twitch", "stream", "proxy", ["twitch.tv"])["profile"]
     fake = FakeRun((1, "", "boom"))
@@ -513,6 +542,36 @@ def test_delete_applied_profile_removes_routes_first(settings, monkeypatch):
     assert [call[2] for call in fake.calls] == ["list", "unset"]
     assert fake.commands("route", "unset")
     assert config.load_settings().data["profiles"] == []
+
+
+def test_delete_preserves_concurrent_cli_setting(settings, monkeypatch):
+    """Удаление профиля не затирает параллельную правку настроек.
+
+    `delete` снимает маршруты, и в это время второй процесс может писать
+    настройки. Профиль должен исчезнуть, а чужая правка — остаться.
+    """
+    created = profiles.create(settings, "Twitch", "stream", "proxy", ["twitch.tv"])["profile"]
+    reason = f"{PROFILE_REASON}{created['id']}"
+    fake = FakeRun(
+        route_list(override("twitch.tv", "proxy", reason)),
+        '{"ok": true, "domain": "twitch.tv", "removed": true}',
+    )
+    monkeypatch.setattr(vpn, "run_omavpn", fake)
+
+    def unset(*args, **kwargs):
+        fresh = config.load_settings().data
+        fresh["strict_route"] = True
+        config.save_settings(fresh)
+        return True, ""
+
+    monkeypatch.setattr(profiles, "_route_unset", unset)
+
+    result = profiles.delete(settings, created["id"])
+
+    assert result["ok"] is True
+    disk = config.load_settings().data
+    assert disk["strict_route"] is True
+    assert [item for item in disk["profiles"] if item.get("id") == created["id"]] == []
 
 
 def test_delete_keeps_profile_when_remove_fails(settings, monkeypatch):

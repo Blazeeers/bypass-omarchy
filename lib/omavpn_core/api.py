@@ -207,6 +207,9 @@ class Api:
         current = state.load_state(self.root)
         settings = config.load_settings(self.root).data
         state.merge_intent(current, settings)
+        current["history_summary"] = history.summary(
+            activity=current.get("activity"), root=self.root,
+        )
         # На границе API секретов быть не должно: ссылки, UUID и ключи
         # маскируются даже в старом state, записанном до Ф7.
         return secrets.redact_obj(current)
@@ -844,20 +847,12 @@ class Api:
         """
         hours = params.get("hours", history.DEFAULT_WINDOW_HOURS)
         current = state.load_state(self.root)
-        kept = history.rows(hours, root=self.root)
-        summary = history.summary(
-            rows=kept,
+        report = history.report(
             activity=current.get("activity"),
             hours=hours,
             root=self.root,
         )
-        stored = current.get("history_summary")
-        return {
-            "ok": True,
-            "rows": kept,
-            "summary": summary,
-            "history_summary": stored if isinstance(stored, dict) else {},
-        }
+        return {"ok": True, **report}
 
     def _diagnose_call(self, method: str, params: dict[str, Any]) -> Any:
         """Список проблем по фактам снапшота; сеть не трогается.
@@ -1450,11 +1445,11 @@ class Api:
         # потерянную правку: второй сохраняет копию, снятую до первого.
         if method.startswith("profile."):
             with self._settings_lock:
-                # apply/remove зовут внешний CLI и держат ctrl.lock: файловый
-                # settings-lock вокруг них дал бы цикл ожидания с bin/omavpn.
-                # Остальные методы — короткое чтение-изменение-запись.
-                if method in ("profile.list", "profile.create",
-                              "profile.update", "profile.delete"):
+                # apply/remove/delete зовут внешний CLI и/или сами перечитывают
+                # настройки под файловым локом: второй flock в том же процессе
+                # не реентрантный и дал бы вечное ожидание. Остальные методы —
+                # короткое чтение-изменение-запись под локом здесь.
+                if method in ("profile.list", "profile.create", "profile.update"):
                     with config.settings_lock(self.root):
                         return self._profile_call(method, params)
                 return self._profile_call(method, params)

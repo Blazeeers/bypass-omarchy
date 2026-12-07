@@ -227,3 +227,122 @@ def test_new_config_drops_direct_after_network_change(cli, monkeypatch):
     network[0] = "network-b"
     assert any("youtube.com" in r.get("domain_suffix", []) and r.get("outbound") == "proxy"
                for r in _build_rules(cli, monkeypatch))
+
+
+# --------------------------------------------------------------------------- #
+# Маршрут по умолчанию (final): его задаёт сценарий routing_mode
+# --------------------------------------------------------------------------- #
+
+#: Домен, которого нет ни в одном правиле: оверрайдов, списков и умолчаний.
+UNKNOWN_DOMAIN = "not-in-any-rule.example"
+
+
+def _write_settings(cli, data: dict) -> None:
+    cli.CONF.mkdir(parents=True, exist_ok=True)
+    cli.SETTINGS.write_text(json.dumps(data), encoding="utf-8")
+
+
+@pytest.mark.parametrize("data,expected", [
+    ({}, "direct"),                          # умолчание «Просто работает»
+    ({"routing_mode": "normal"}, "direct"),
+    ({"routing_mode": "ALL"}, "proxy"),      # регистр не важен
+    ({"routing_mode": "опечатка"}, "direct"),
+])
+def test_route_final_follows_routing_mode(cli, data, expected):
+    """route_final: normal → direct, all → proxy, мусор → normal без падения."""
+    _write_settings(cli, data)
+    assert cli.route_final() == expected
+
+
+def test_unknown_routing_mode_warns_once_per_process(cli, capsys):
+    """Опечатка в routing_mode предупреждает один раз, но читается каждый раз.
+
+    Предупреждение на каждой сборке конфига и каждом `route list` — спам в
+    аудите; при этом значение всё равно перечитывается, чтобы исправление
+    настроек подхватилось без перезапуска процесса.
+    """
+    _write_settings(cli, {"routing_mode": "опечатка"})
+    assert cli.routing_mode() == "normal"
+    assert cli.routing_mode() == "normal"
+
+    err = capsys.readouterr().err
+    assert err.count("неизвестный routing_mode") == 1
+
+    # Значение не закешировано: после правки настроек режим меняется.
+    _write_settings(cli, {"routing_mode": "all"})
+    assert cli.routing_mode() == "all"
+
+
+@pytest.mark.parametrize("mode,expected", [("normal", "direct"), ("all", "proxy")])
+def test_domain_outside_all_rules_takes_final(cli, monkeypatch, mode, expected):
+    """Домен вне правил идёт по final сценария, источник — final, не «дыра»."""
+    _write_settings(cli, {"routing_mode": mode})
+    monkeypatch.setattr(cli, "route_overrides", lambda: {})
+    rules = cli._domain_rules()
+    assert cli._domain_route(UNKNOWN_DOMAIN, rules) == (expected, "final", "", 0)
+
+
+def test_domain_route_honours_explicit_final(cli, monkeypatch):
+    """`route list`/`direct_domains` читают mode один раз и передают final явно."""
+    _write_settings(cli, {"routing_mode": "normal"})
+    monkeypatch.setattr(cli, "route_overrides", lambda: {})
+    rules = cli._domain_rules()
+    assert cli._domain_route(UNKNOWN_DOMAIN, rules, "proxy") == (
+        "proxy", "final", "", 0)
+
+
+@pytest.mark.parametrize("mode", ["normal", "all"])
+def test_route_list_does_not_invent_rows_for_unknown_domain(cli, monkeypatch, mode):
+    """`route list` перечисляет только явные правила.
+
+    Домен вне правил в списке не появляется: аудит маршрутов читает строки как
+    «явные решения» и по ним не должен трогать то, что живёт на final. Сам
+    путь для такого домена определён — см. test_domain_outside_all_rules_takes_final.
+    """
+    _write_settings(cli, {"routing_mode": mode})
+    monkeypatch.setattr(cli, "route_overrides", lambda: {})
+    rows = cli.route_entries()
+    assert rows, "правила по умолчанию не должны быть пустыми"
+    # В режиме all строки direct-доменов законно получают source=routing_mode
+    # (direct-правила не ставятся), но строк для домена вне правил нет.
+    known = {entry[0] for _, rule in cli._domain_rules() for entry in rule}
+    assert UNKNOWN_DOMAIN not in {row["domain"] for row in rows}
+    assert {row["domain"] for row in rows} <= known
+
+
+@pytest.mark.parametrize("mode,expected", [("normal", "direct"), ("all", "proxy")])
+def test_always_direct_domain_in_all_mode_takes_final(cli, monkeypatch, mode, expected):
+    """В режиме all direct-правила в конфиг не попадают — и в `route list` тоже.
+
+    Иначе `route list` показывал бы `direct` для steampowered.com и других
+    доменов, хотя sing-box в этом режиме ставит только final=proxy, и панель
+    с аудитом принимали бы решения по несуществующему пути. Источник в all —
+    `routing_mode`: правило у домена есть, его подавляет режим, и это видно
+    в причине. `final` здесь означал бы домен вообще без правил.
+    """
+    _write_settings(cli, {"routing_mode": mode})
+    monkeypatch.setattr(cli, "route_overrides", lambda: {})
+    rows = {row["domain"]: row for row in cli.route_entries()}
+    row = rows["steampowered.com"]      # встроенный ALWAYS_DIRECT_DOMAINS
+    assert row["path"] == expected
+    if mode == "all":
+        assert row["source"] == "routing_mode"
+        assert "routing_mode=all" in row["reason"]
+    else:
+        assert row["source"] == "always"
+
+
+@pytest.mark.parametrize("mode,empty", [("normal", False), ("all", True)])
+def test_direct_domains_empty_in_all_mode(cli, monkeypatch, mode, empty):
+    """В all прямых доменов нет: direct-правило в конфиг не ставится вовсе.
+
+    Проверка ловит регрессию «список считался одинаково для обоих режимов»:
+    тогда direct_domains() в all возвращал домены, которые на самом деле
+    уходят в туннель (final=proxy).
+    """
+    _write_settings(cli, {"routing_mode": mode})
+    monkeypatch.setattr(cli, "route_overrides", lambda: {})
+    domains = cli.direct_domains()
+    assert bool(domains) is not empty
+    if not empty:
+        assert "steampowered.com" in domains

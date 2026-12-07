@@ -331,3 +331,54 @@ def test_gather_updates_uses_release_commit_for_manifest_and_install(
     assert f"{raw}/manifest.json" in seen
     assert f"{raw}/install.sh" in seen
     assert updates["widget"]["release"] == "v4.0.0-rc.2"
+
+
+# --------------------------------------------------------------------------- #
+# Путь "default" в статусе: это final сценария, а не отдельное правило
+# --------------------------------------------------------------------------- #
+
+def _write_omavpn_settings(home: Path, text: str) -> None:
+    conf = home / ".config" / "omavpn"
+    conf.mkdir(parents=True, exist_ok=True)
+    (conf / "settings.json").write_text(text, encoding="utf-8")
+
+
+@pytest.mark.parametrize("settings_text,expected", [
+    (None, "direct"),                       # файла нет — сценарий по умолчанию
+    ("{не json", "direct"),                 # битый файл не роняет аудит
+    ('{"routing_mode": "normal"}', "direct"),
+    ('{"routing_mode": "all"}', "proxy"),
+])
+def test_default_path_follows_routing_mode(
+        status_script, sandbox, monkeypatch, settings_text, expected):
+    """`default` — не «ничего не выбрано», а final: direct в normal, proxy в all."""
+    monkeypatch.setattr(status_script, "HOME", str(sandbox))
+    if settings_text is not None:
+        _write_omavpn_settings(sandbox, settings_text)
+    assert status_script._effective_path("default") == expected
+    # Явные пути режимом не переписываются.
+    assert status_script._effective_path("proxy") == "proxy"
+    assert status_script._effective_path("direct") == "direct"
+
+
+@pytest.mark.parametrize("settings_text,expected", [
+    (None, 0),
+    ("{не json", 0),
+    ('{"routing_mode": "normal"}', 0),
+    ('{"routing_mode": "all"}', 1080),
+])
+def test_probe_transport_for_default_path_follows_routing_mode(
+        status_script, sandbox, monkeypatch, settings_text, expected):
+    """Проба `default` идёт через SOCKS только когда final = proxy.
+
+    Иначе в режиме «всё через VPN» аудит мерил бы домен напрямую, видел ложный
+    провал и дёргал маршруты перезапусками.
+    """
+    monkeypatch.setattr(status_script, "HOME", str(sandbox))
+    if settings_text is not None:
+        _write_omavpn_settings(sandbox, settings_text)
+    assert status_script._path_socks("default", 1080) == expected
+    # direct — всегда «как есть», proxy — всегда через SOCKS, режим не важен.
+    assert status_script._path_socks("direct", 1080) == 0
+    assert status_script._path_socks("proxy", 1080) == 1080
+    assert status_script._path_socks("default", 0) == 0

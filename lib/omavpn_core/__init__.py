@@ -11,6 +11,6 @@
 
 from __future__ import annotations
 
-__version__ = "4.0.5"
+__version__ = "4.0.6"
 
 __all__: list[str] = []

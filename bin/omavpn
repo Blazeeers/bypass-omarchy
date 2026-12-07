@@ -597,6 +597,44 @@ def discord_via_vpn() -> bool:
     return str(settings().get("discord_via") or "zapret").strip().lower() == "vpn"
 
 
+# Режимы маршрутизации из settings.json. `normal` — обычные правила, обычный
+# трафик идёт напрямую; `all` («Максимум») — весь трафик в туннель.
+ROUTING_MODES = ("normal", "all")
+
+# Предупреждение о неизвестном routing_mode — один раз на процесс: в аудите
+# маршрутов и повторных сборках конфига одна и та же строка была бы спамом.
+_ROUTING_MODE_WARNED = False
+
+
+def routing_mode() -> str:
+    """Режим маршрутизации из настроек: normal|all (мусор → normal без падения).
+
+    Ключ пишут пресеты и виджет; руками его тоже правят. Опечатка не повод
+    ронять сборку конфига — иначе VPN перестал бы включаться целиком. Но и
+    спамить ею на каждой сборке и каждом ``route list`` нельзя: в аудите это
+    шум. Поэтому предупреждение — один раз на процесс, а значение читается
+    из настроек каждый раз.
+    """
+    global _ROUTING_MODE_WARNED
+    text = str(settings().get("routing_mode") or "normal").strip().lower()
+    if text in ROUTING_MODES:
+        return text
+    if not _ROUTING_MODE_WARNED:
+        _ROUTING_MODE_WARNED = True
+        warn(f"неизвестный routing_mode {text!r} — беру normal")
+    return "normal"
+
+
+def youtube_via_vpn() -> bool:
+    """Вести ли YouTube через туннель (настройка youtube_via_vpn).
+
+    Пресет «Максимум» включает её вместе с routing_mode=all, но флаг живёт
+    отдельно: в режиме normal человек мог включить его сам, и тогда подсказка
+    обхода DPI (`youtube_confirmed()`) уже не важна — YouTube уходит в туннель.
+    """
+    return _truthy(settings().get("youtube_via_vpn"))
+
+
 def proxy_domains(overrides: dict | None = None) -> list:
     """Домены, которые обязаны идти через VPN (правило ПЕРЕД direct)."""
     over = route_overrides() if overrides is None else overrides
@@ -694,6 +732,12 @@ def direct_domains(rules: tuple | None = None, *, tail_only: bool = False) -> li
     rules = _domain_rules() if rules is None else rules
     if not rules:
         return []
+    # В сценарии all генератор direct-правило пропускает вовсе: весь трафик
+    # обещан в туннель, и прямых доменов в конфиге нет. Список обязан это
+    # повторять, иначе он вернёт домены, которые на самом деле в туннеле.
+    final = route_final()
+    if final == "proxy":
+        return []
     result = []
     start = len(rules) - 1 if tail_only else 0
     for index in range(start, len(rules)):
@@ -702,9 +746,11 @@ def direct_domains(rules: tuple | None = None, *, tail_only: bool = False) -> li
             continue
         for dom, *_ in group:
             # Только правила, стоящие выше этой группы в порядке sing-box:
-            # более поздняя proxy-группа не перекрывает домен здесь.
-            prior = _domain_route(dom, rules[:index])
-            if dom not in result and (prior[0] == "direct" or prior[1] == "final"):
+            # более поздняя proxy-группа не перекрывает домен здесь. При
+            # final=direct неперекрытый домен и так получает direct (см.
+            # `_domain_route`), поэтому проверки одного пути достаточно.
+            prior = _domain_route(dom, rules[:index], final)
+            if dom not in result and prior[0] == "direct":
                 result.append(dom)
     return result
 
@@ -871,11 +917,15 @@ def _probe_http(url: str, timeout: float = YOUTUBE_PROBE_TIMEOUT, iface: str = "
 
 
 def youtube_path_now() -> dict:
-    """Текущий путь youtube.com и источник решения — без сети (для статуса)."""
+    """Текущий путь youtube.com и источник решения — без сети (для статуса).
+
+    Нет правила для домена — путь по умолчанию сценария (`route_final`), тот же,
+    что подставил бы генератор sing-box.
+    """
     for row in route_entries():
         if row["domain"] == "youtube.com":
             return row
-    return {"domain": "youtube.com", "path": "proxy", "source": "final",
+    return {"domain": "youtube.com", "path": route_final(), "source": "final",
             "reason": "", "ts": 0, "age": None}
 
 
@@ -1358,10 +1408,21 @@ def _dedupe_group(group: list) -> list:
     return result
 
 
-def _domain_rules(over: dict | None = None, confirmed: bool | None = None) -> tuple:
-    """Один порядок доменных правил для генератора и `route list`."""
+def _domain_rules(over: dict | None = None, confirmed: bool | None = None,
+                  via_vpn: bool | None = None) -> tuple:
+    """Один порядок доменных правил для генератора и `route list`.
+
+    ``via_vpn`` — настройка ``youtube_via_vpn``. Пока флаг включён, подсказка
+    ``youtube_confirmed()`` (жив ли обход DPI) не нужна: иначе при живом обходе
+    YouTube-домены остались бы прямыми, то есть мимо выбранного туннеля.
+    Ручные оверрайды доменов YouTube при этом побеждают, как и раньше.
+    """
     over = route_overrides() if over is None else over
-    confirmed = youtube_confirmed() if confirmed is None else confirmed
+    via_vpn = youtube_via_vpn() if via_vpn is None else _truthy(via_vpn)
+    if via_vpn:
+        confirmed = False
+    elif confirmed is None:
+        confirmed = youtube_confirmed()
     file_domains, file_exists = _direct_file_domains()
     forced_direct = {dom for dom, ent in over.items() if ent["path"] == "direct"}
     api_rule = [(dom, "always", "", 0) for dom in ALWAYS_PROXY_DOMAINS]
@@ -1385,7 +1446,9 @@ def _domain_rules(over: dict | None = None, confirmed: bool | None = None) -> tu
         else:
             (proxy_rule if ent["path"] == "proxy" else direct_rule).append(entry)
     direct_rule += [(dom, "always", "", 0) for dom in ALWAYS_DIRECT_DOMAINS]
-    yt_rule = [(dom, "default-direct" if confirmed else "guard", "", 0)
+    yt_rule = [(dom,
+                "setting youtube_via_vpn" if via_vpn
+                else ("default-direct" if confirmed else "guard"), "", 0)
                for dom in BUILTIN_DIRECT_DOMAINS]
     if confirmed:
         direct_rule += yt_rule
@@ -1398,18 +1461,44 @@ def _domain_rules(over: dict | None = None, confirmed: bool | None = None) -> tu
         ("proxy", yt_proxy), ("proxy", proxy_rule), ("direct", direct_rule)))
 
 
-def _domain_route(dom: str, rules: tuple) -> tuple:
+def route_final() -> str:
+    """Маршрут по умолчанию (`route.final`): сценарий all → proxy, иначе direct."""
+    return "proxy" if routing_mode() == "all" else "direct"
+
+
+def _domain_route(dom: str, rules: tuple, final: str | None = None) -> tuple:
+    """Путь домена по правилам; без совпадения — `final` выбранного сценария.
+
+    `final` передаётся, когда вызывающий сам решает путь по умолчанию: так
+    `route list` и `direct_domains()` читают настройки один раз на прогон, а не
+    по разу на каждый домен.
+    """
+    final = route_final() if final is None else final
+    # В режиме all `build_singbox` direct-правил не ставит вовсе (final=proxy:
+    # весь трафик обещан в туннель). Поэтому совпадение с direct здесь не
+    # действует — иначе `route list` показывал бы обход, которого в конфиге нет.
+    skipped_direct = False
     for path, group in rules:
         hit = _rule_hit(dom, group)
-        if hit:
-            return path, hit[1], hit[2], int(hit[3] or 0)
-    return "proxy", "final", "", 0
+        if not hit:
+            continue
+        if path == "direct" and final == "proxy":
+            skipped_direct = True   # правило есть, но в all не применяется
+            continue
+        return path, hit[1], hit[2], int(hit[3] or 0)
+    if skipped_direct:
+        # Источник — сам режим, а не `final`: правило у домена есть, и `route
+        # list` должен показать, что путь задан сценарием, а не «правил нет».
+        # `final` здесь означал бы домен, которого нет ни в одном правиле.
+        return "proxy", "routing_mode", "routing_mode=all: direct-правила не ставятся", 0
+    return final, "final", "", 0
 
 
 def route_entries(over: dict | None = None, rules: tuple | None = None) -> list:
     """Полная картина маршрутов для `omavpn route list`."""
     rules = _domain_rules(over) if rules is None else rules
     now = int(time.time())
+    final = route_final()
 
     known: list = []
     for _, rule in rules:
@@ -1419,7 +1508,7 @@ def route_entries(over: dict | None = None, rules: tuple | None = None) -> list:
 
     rows = []
     for dom in known:
-        path, source, reason, ts = _domain_route(dom, rules)
+        path, source, reason, ts = _domain_route(dom, rules, final)
         rows.append({"domain": dom, "path": path, "source": source, "reason": reason,
                      "ts": ts, "age": max(0, now - ts) if ts else None})
     return sorted(rows, key=lambda row: (row["path"] != "proxy", row["domain"]))
@@ -1595,7 +1684,9 @@ DEFAULT_SETTINGS = {
     "stack": "gvisor",
     # Re:filter включён по умолчанию: список заблокированного в РФ и есть то,
     # ради чего туннель держат. Файлы кэша качает `refilter update` (и установщик).
-    "refilter": True,
+    # Ключ называется как в settings.json v2: легаси-`refilter` API выбрасывает
+    # при любой своей записи, и CLI снова видел бы включённый фильтр.
+    "blocked_list_enabled": True,
 }
 
 
@@ -1694,6 +1785,36 @@ def singbox_stack(value) -> str:
         return text
     warn(f"неизвестный стек TUN {value!r} — беру gvisor")
     return "gvisor"
+
+
+# MTU TUN: 1500 — проверенное в бою значение. Меньше 1280 ломает крупные
+# пакеты и PMTU, больше 9000 не поддерживает ни один интерфейс, а 9000 из
+# версий до 2.1.0 рвал ~20 % TLS к YouTube.
+TUN_MTU_MIN = 1280
+TUN_MTU_MAX = 9000
+TUN_MTU_DEFAULT = 1500
+
+
+def tun_mtu(value=None) -> int:
+    """MTU TUN из настроек: 1280..9000, иначе умолчание 1500.
+
+    settings.json правят руками, поэтому мусор здесь не повод падать: неверный
+    MTU роняет уже поднятый туннель, и это хуже предупреждения в stderr.
+    Значение нормализует и `omavpn_core.config`, но CLI читает файл сам.
+    """
+    if value is None:
+        value = settings().get("mtu")
+    if value in (None, ""):
+        return TUN_MTU_DEFAULT
+    mtu = _num(value, 0)
+    if mtu == 9000:
+        # Наследие версий до 2.1.0: с таким MTU рвалось ~20 % TLS к YouTube.
+        warn(f"mtu=9000 из старых настроек — беру {TUN_MTU_DEFAULT}")
+        return TUN_MTU_DEFAULT
+    if TUN_MTU_MIN <= mtu <= TUN_MTU_MAX:
+        return mtu
+    warn(f"mtu={value!r} вне {TUN_MTU_MIN}..{TUN_MTU_MAX} — беру {TUN_MTU_DEFAULT}")
+    return TUN_MTU_DEFAULT
 
 
 def set_settings(**kw) -> dict:
@@ -2179,7 +2300,19 @@ SRS_KEYS = {"domain": ("domain", "domain_suffix"), "ip": ("ip_cidr",)}
 
 
 def refilter_enabled() -> bool:
-    return _truthy(settings().get("refilter", True))
+    """Re:filter включён? Настройка — `blocked_list_enabled` (v2).
+
+    В settings.json до 4.0 лежал булев `refilter` (и промежуточный
+    `refilter_enabled`). Читаем легаси только если нового ключа в файле нет:
+    умолчание из DEFAULT_SETTINGS иначе маскировало бы явный `false`, и
+    выключенный фильтр включался бы сам после переустановки.
+    """
+    raw = load_json(SETTINGS, {})
+    if isinstance(raw, dict):
+        for key in ("blocked_list_enabled", "refilter_enabled", "refilter"):
+            if key in raw:
+                return _truthy(raw[key])
+    return _truthy(DEFAULT_SETTINGS["blocked_list_enabled"])
 
 
 def _file_bytes(path: Path) -> int:
@@ -2447,7 +2580,7 @@ def refilter_set(enabled: bool, restart: bool = True) -> dict:
     иначе «включил» означало бы «правила не работают до следующего таймера».
     Сбой загрузки настройку не отменяет — о нём говорит `note`.
     """
-    set_settings(refilter=bool(enabled))
+    set_settings(blocked_list_enabled=bool(enabled))
     fetched, fetch_errors = [], []
     if enabled and not all(info["ok"] for info in refilter_files().values()):
         for kind in ("domain", "ip"):
@@ -3231,17 +3364,31 @@ def build_singbox(profile_index: int, strict: bool, stack: str | None = None,
     if stack is None:
         stack = singbox_stack(settings().get("stack"))
     stack = singbox_stack(stack)
+    mtu = tun_mtu()
+    # Сценарий («Просто работает» / «Максимум») задаёт маршрут по умолчанию:
+    # normal — обычный трафик идёт напрямую (final=direct), all — весь трафик в
+    # туннель (final=proxy). В режиме all сервисные и пользовательские
+    # direct-исключения не ставим: они бы молча выводили часть трафика мимо VPN
+    # против явного выбора человека.
+    all_mode = routing_mode() == "all"
     # Telegram: direct, пока прямой путь к DC жив (домашний сценарий с
     # tg-ws-proxy), иначе процессы уходят в туннель — иначе в сети, которая режет
     # Telegram, они висят «подключён» с мёртвыми сокетами мимо VPN.
+    # В «Максимуме» весь трафик в туннель: правило Telegram всё равно ставим в
+    # proxy — иначе живой прямой путь к DC остался бы единственным исключением
+    # из режима. Принудительной пробы не нужно: оба режима решают по одному и
+    # тому же сохранённому замеру, а в «Максимуме» его итог всё равно подменён.
     tg_out = telegram_outbound()
-    if tg_out["outbound"] == "proxy":
+    if all_mode:
+        tg_out = {**tg_out, "outbound": "proxy"}
+    elif tg_out["outbound"] == "proxy":
         warn("Telegram: " + (tg_out["reason"] or "прямой путь к DC не проходит")
              + " — процессы Telegram идут через VPN")
     ips, domains = server_endpoints(profile_index) if endpoints is None else endpoints
     # Re:filter: заблокированное в РФ добиваем в туннель. Наборы — только если
-    # функция включена и файлы уже скачаны (иначе правила просто нет).
-    rf_sets, rf_rules = refilter_rules()
+    # функция включена и файлы уже скачаны (иначе правила просто нет). В
+    # «Максимуме» весь трафик и так в туннеле — набор и правила лишние.
+    rf_sets, rf_rules = ([], []) if all_mode else refilter_rules()
     # Адреса серверов подписки и весь tailnet Tailscale не заводим в туннель.
     exclude = [*ips, *TAILSCALE_CIDRS, *PRIVATE_CIDRS]
     bypass = [{"ip_cidr": TAILSCALE_CIDRS, "outbound": "direct"}]
@@ -3258,6 +3405,10 @@ def build_singbox(profile_index: int, strict: bool, stack: str | None = None,
         return {"domain_suffix": [row[0] for row in group], "outbound": path}
 
     youtube_rules = [domain_rule(path, group) for path, group in domain_rules[:-2] if group]
+    if all_mode:
+        # final=proxy: direct-правило (ручной оверрайд youtube-домена) вывело бы
+        # его из туннеля, а «Максимум» обещает весь трафик через VPN.
+        youtube_rules = [rule for rule in youtube_rules if rule["outbound"] == "proxy"]
     proxy_path, proxy_group = domain_rules[-2]
     forced_rule = [domain_rule(proxy_path, proxy_group)] if proxy_group else []
     # Сети Valve (встроенные и из direct_cidrs.txt) читаем один раз: иначе файл
@@ -3267,7 +3418,10 @@ def build_singbox(profile_index: int, strict: bool, stack: str | None = None,
     # напрямую. Домен с оверрайдом `route set <домен> proxy` выпадает отсюда так
     # же, как из direct-правила: иначе DNS слал бы его в `ru`, а трафик шёл бы
     # через туннель — то есть ровно то, чего человек оверрайдом избегал.
-    ru_domains = [dom for dom in ALWAYS_DIRECT_DOMAINS if dom not in set(forced)]
+    # В «Максимуме» прямых российских доменов нет — резолвер `ru` остаётся только
+    # для bootstrap-имён серверов подписки.
+    ru_domains = ([] if all_mode
+                  else [dom for dom in ALWAYS_DIRECT_DOMAINS if dom not in set(forced)])
     # Эти домены резолвим российским DNS и при внутреннем резолве самого sing-box
     # (socks5h, домен в запросе): иначе `default_domain_resolver` увёл бы их
     # через туннель мимо dns.rules и вернул зарубежный адрес. Действие `resolve`
@@ -3344,7 +3498,7 @@ def build_singbox(profile_index: int, strict: bool, stack: str | None = None,
             "tag": "tun-in",
             "interface_name": TUN_IFACE,
             "address": [TUN_ADDR],
-            "mtu": 1500,
+            "mtu": mtu,
             "stack": stack,
             "auto_route": True,
             # `_truthy` на входе: значение приходит из settings.json, где после
@@ -3364,7 +3518,9 @@ def build_singbox(profile_index: int, strict: bool, stack: str | None = None,
         ],
         "route": {
             "auto_detect_interface": True,
-            "final": "proxy",
+            # Маршрут по умолчанию задаёт сценарий: «Просто работает» —
+            # напрямую, «Максимум» — в туннель.
+            "final": "proxy" if all_mode else "direct",
             "default_domain_resolver": {"server": "remote"},
             **({"rule_set": rf_sets} if rf_sets else {}),
             "rules": [
@@ -3383,9 +3539,10 @@ def build_singbox(profile_index: int, strict: bool, stack: str | None = None,
                 # Процессы из direct_processes.txt: Steam Remote Play должен
                 # видеть домашний внешний адрес и соединяться с пиром напрямую.
                 # Ставим до forced_rule, чтобы оверрайд домена не затянул
-                # служебные домены Steam обратно в туннель.
+                # служебные домены Steam обратно в туннель. В «Максимуме» это
+                # исключение снимается: весь трафик — в VPN.
                 *([{"process_name": direct_processes(), "outbound": "direct"}]
-                  if direct_processes() else []),
+                  if direct_processes() and not all_mode else []),
                 *forced_rule,
                 *ru_resolve,
                 # Подсети Valve (релеи SDR) из direct_cidrs() — после
@@ -3397,8 +3554,9 @@ def build_singbox(profile_index: int, strict: bool, stack: str | None = None,
                 # Re:filter, чтобы список заблокированного не затянул подсети
                 # обратно.
                 *([{"ip_cidr": valve_cidrs, "outbound": "direct"}]
-                  if valve_cidrs else []),
-                {"domain_suffix": direct_domains(domain_rules, tail_only=True), "outbound": "direct"},
+                  if valve_cidrs and not all_mode else []),
+                *([{"domain_suffix": direct_domains(domain_rules, tail_only=True),
+                    "outbound": "direct"}] if not all_mode else []),
                 {"process_name": TELEGRAM_PROCESSES, "outbound": tg_out["outbound"]},
                 *bypass,
                 # Процесс Xray (в т.ч. временный из `probe`) ходит к серверам
@@ -3408,7 +3566,10 @@ def build_singbox(profile_index: int, strict: bool, stack: str | None = None,
                 {"process_name": ["xray"], "outbound": "direct"},
                 # SMTP — напрямую всегда: почтовый сервер по IP из набора ещё не
                 # значит «заблокирован», а через туннель письма обычно не ходят.
-                {"port": [25, 465, 587], "outbound": "direct"},
+                # В «Максимуме» исключения нет: человек выбрал весь трафик через
+                # VPN, и почта идёт туда же.
+                *([{"port": [25, 465, 587], "outbound": "direct"}]
+                  if not all_mode else []),
                 # Re:filter — после всех direct-исключений: уже настроенные
                 # «напрямую» (российские сервисы, YouTube-видео, Discord,
                 # direct_domains.txt, оверрайды, SMTP) остаются прямыми, а

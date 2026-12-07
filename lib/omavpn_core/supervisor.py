@@ -477,7 +477,6 @@ class Supervisor:
         # уже выдал действие, быстрый путь не вмешивается.
         self._maybe_local_recovery(snapshot, settings, moment)
         self._apply_net(snapshot, moment)
-        self._apply_history(snapshot, moment)
         self._apply_diagnose(snapshot, settings)
 
         # --- журнал действий ---------------------------------------------
@@ -488,6 +487,8 @@ class Supervisor:
             if rows is not None and rows != snapshot.get("activity"):
                 snapshot["activity"] = rows
                 activity_changed = True
+
+        self._apply_history(snapshot, time.time() if now is None else moment)
 
         # --- трафик: последняя точка сэмплера ----------------------------
         if self._sampler is not None and self.traffic_enabled:
@@ -1146,11 +1147,6 @@ class Supervisor:
         """Записать строку истории (дедуп по подписи) и обновить сводку."""
         try:
             history.append(snapshot, now=moment, root=self.root)
-            snapshot["history_summary"] = history.summary(
-                activity=snapshot.get("activity"),
-                root=self.root,
-                now=moment,
-            )
         except Exception:
             log.exception("не удалось обновить историю")
 

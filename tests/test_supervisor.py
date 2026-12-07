@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 from omavpn_core import state as state_mod
 from omavpn_core.events import EventBus
 from omavpn_core.supervisor import Supervisor
+from omavpn_core.traffic import TrafficSampler
 
 
 def _sections(vpn_state: str, health: str = "ok") -> dict:
@@ -91,3 +94,22 @@ def test_disabled_flags_do_not_call_collector(sandbox):
     assert "netmap" not in snapshot
     assert snapshot["vpn"]["state"] == "off"
     assert snapshot["rev"] >= 1
+
+
+def test_missing_tun_emits_zero_raw_totals_without_erasing_daily_usage(sandbox):
+    events = []
+    bus = EventBus()
+    bus.subscribe(events.append, types={"traffic"})
+    supervisor = Supervisor(bus=bus, status_enabled=False, health_enabled=False,
+                            traffic_enabled=False)
+    readings = iter([(1000, 100), (3500, 600), None])
+    sampler = TrafficSampler(reader=lambda _: next(readings), day_of=lambda _: "2026-12-06")
+    supervisor._sampler = sampler
+    waits = iter([False, False, False, True])
+    supervisor._stop = SimpleNamespace(wait=lambda _: next(waits))
+    supervisor._traffic_loop()
+    assert [(event["rx_total"], event["tx_total"]) for event in events] == [
+        (1000, 100), (3500, 600), (0, 0),
+    ]
+    snapshot = sampler.snapshot()
+    assert (snapshot["day_rx"], snapshot["day_tx"]) == (2500, 500)

@@ -74,6 +74,30 @@ def test_legacy_mtu_9000_is_normalized(sandbox):
     assert config.load_settings().data["mtu"] == 1500
 
 
+def test_save_rejects_mtu_9000_with_explicit_reason(sandbox):
+    """Записать 9000 нельзя, но старый файл с ним читается как 1500.
+
+    Молчаливое понижение при записи скрывало бы, что значение не применилось:
+    до 2.1.0 TUN с mtu 9000 рвал TLS, поэтому отказ должен быть явным.
+    """
+    payload = config.default_settings()
+    payload["mtu"] = 9000
+
+    with pytest.raises(config.SettingsError) as excinfo:
+        config.save_settings(payload)
+
+    message = str(excinfo.value)
+    assert "9000" in message and "8999" in message
+    assert not paths.settings_path(sandbox).exists()
+
+
+def test_save_accepts_mtu_up_to_8999(sandbox):
+    payload = config.default_settings()
+    payload["mtu"] = 8999
+
+    assert config.save_settings(payload)["mtu"] == 8999
+
+
 def test_unknown_stack_falls_back_to_gvisor(sandbox):
     _write_settings(sandbox, {"stack": "magic"})
 

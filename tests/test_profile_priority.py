@@ -557,8 +557,13 @@ def test_steam_stays_direct_after_autotune_rewrites_file(cli, monkeypatch):
         assert domain in rules[direct]["domain_suffix"], domain
 
 
-def test_unknown_domain_falls_to_final_proxy(cli, monkeypatch):
-    """C12: домен вне профилей и списков попадает в final=proxy, а не в «дыру»."""
+def test_unknown_domain_falls_to_final_direct(cli, monkeypatch):
+    """C12: домен вне профилей и списков попадает в final, а не в «дыру».
+
+    С 4.0.6 (issue #6) маршрут по умолчанию задаёт сценарий: в режиме normal
+    («Просто работает», он же по умолчанию) final = direct. Раньше final был
+    жёстко proxy, и обычный трафик без правил уходил в туннель.
+    """
     unknown = "not-in-any-list.example"
     _write_override_file({
         "dota2.com": {"path": "direct", "reason": "profile:dota2", "ts": 1},
@@ -566,7 +571,7 @@ def test_unknown_domain_falls_to_final_proxy(cli, monkeypatch):
     cfg = _build_config(cli, monkeypatch)
     rules = cfg["route"]["rules"]
 
-    assert cfg["route"]["final"] == "proxy"
+    assert cfg["route"]["final"] == "direct"
     assert unknown not in cli.direct_domains()
     assert unknown not in cli.proxy_domains()
     for rule in rules:

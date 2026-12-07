@@ -49,6 +49,10 @@ ZAPRET_REPOS = ("bol-van/zapret",)
 # версию предлагать панели и как обновлять.
 ZAPRET2_REPO = "bol-van/zapret2"
 ZAPRET2_DIR = "/opt/zapret2"
+ZAPRET2_STRATEGY_BIN = "/usr/local/bin/zapret2-strategy"
+# Час с запасом на штатный 30-минутный таймер. Отрицательный итог
+# хранится до следующего полного подбора (штатный NO_STRATEGY_TTL — 6 ч).
+ZAPRET2_STATUS_MAX_AGE = {"ok": 3600, "no-strategy": 21600}
 ZAPRET2_PKG = "zapret2-bin"
 #: Фолбэк-пакеты: zapret2 (сборка из исходников) и zapret2-git — установку
 #: показываем, но ставим всегда bin-пакет (см. Z2_ALT_PKGS установщика).
@@ -654,23 +658,49 @@ def agent_vpn_selecting() -> bool:
 
 
 def zapret_status(iface: str) -> dict:
+    if zapret2_present():
+        service = run(["systemctl", "is-active", "zapret2-strategy.service"]) or "unknown"
+        # Подборщик сам определяет физический WAN и ключ: legacy net_key
+        # расходится на IPv6, именах NM и не-ASCII SSID.
+        info = run([ZAPRET2_STRATEGY_BIN, "status"], timeout=3).split()
+        network = mode = ""
+        if len(info) in (2, 4) and re.fullmatch(r"[A-Za-z0-9._-]{1,15}", info[0]) \
+                and re.fullmatch(r"(?:wifi|net)-[A-Za-z0-9._-]+", info[1]):
+            iface, network = info[:2]
+            if len(info) == 4 and info[2] in ZAPRET2_STATUS_MAX_AGE \
+                    and re.fullmatch(r"[0-9]{1,12}", info[3]):
+                stamp = int(info[3])
+                if stamp > 0 and 0 <= int(time.time()) - stamp <= ZAPRET2_STATUS_MAX_AGE[info[2]]:
+                    mode = info[2]
+        return {
+            "service": run(["systemctl", "is-active", "zapret2.service"]) or "unknown",
+            "autotune": service,
+            "timer": run(["systemctl", "is-active", "zapret2-strategy.timer"]) or "unknown",
+            "strategy_service": service,
+            "iface": iface,
+            "network": network,
+            "mode": mode,
+            "testing": (
+                service in ("active", "activating", "deactivating")
+                or strategy_lock_held()
+            ),
+            "retry_seconds": 0,
+            "retry_in": 0,
+            "services": "",
+            "direct": "",
+        }
+
     key = net_key(iface)
     mode = _read_text(os.path.join(AUTOTUNE_DIR, f"{key}.strategy")).strip()
-    strategy_service = run(["systemctl", "is-active", "zapret2-strategy.service"]) or "unknown"
     st = {
-        "service": run(["systemctl", "is-active", ("zapret2.service" if zapret2_present() else "zapret.service")]) or "unknown",
+        "service": run(["systemctl", "is-active", "zapret.service"]) or "unknown",
         "autotune": run(["systemctl", "is-active", "zapret-autotune.service"]) or "unknown",
         "timer": run(["systemctl", "is-active", "zapret-autotune.timer"]) or "unknown",
-        # Автоподбор zapret2 (blockcheck2): oneshot-юнит + flock-файл. Пока он
-        # идёт, zapret2.service намеренно остановлен — это не поломка.
-        "strategy_service": strategy_service,
+        "strategy_service": "unknown",
         "iface": iface,
         "network": key,
         "mode": mode,
-        "testing": (
-            strategy_service in ("active", "activating", "deactivating")
-            or strategy_lock_held()
-        ),
+        "testing": False,
     }
     ps = probe_state()
     if ps:
@@ -810,6 +840,17 @@ def _tgws_churn(pids: list[int], log_path: str) -> dict:
 def _omavpn_settings() -> dict:
     data = _read_json(os.path.join(HOME, ".config", "omavpn", "settings.json"))
     return data if isinstance(data, dict) else {}
+
+
+def _routing_final() -> str:
+    """Путь sing-box по умолчанию: routing_mode=all → proxy, иначе direct."""
+    mode = str(_omavpn_settings().get("routing_mode") or "").strip().lower()
+    return "proxy" if mode == "all" else "direct"
+
+
+def _effective_path(path: str) -> str:
+    """"default" — это final: direct в normal, proxy в all; остальное как есть."""
+    return _routing_final() if path == "default" else path
 
 
 def _telegram_path_setting() -> str:
@@ -1794,7 +1835,7 @@ def _domain_hit(dom: str, cand: str) -> bool:
 
 
 def route_path(domain: str, rules: list) -> str:
-    """Текущий путь домена: proxy / direct / default (final=proxy).
+    """Текущий путь домена: proxy / direct / default (final, см. _effective_path).
 
     Сравнение — по суффиксу с границей метки, как domain_suffix в sing-box;
     правила просматриваются сверху вниз, первое совпадение и решает.
@@ -1993,13 +2034,13 @@ def _probe_once(probe: dict, socks: int = 0) -> tuple[bool, dict, str]:
 
 
 def _path_socks(path: str, socks: int) -> int:
-    """Транспорт для пробы: путь proxy/default проверяем через SOCKS, direct — «как есть».
+    """Транспорт для пробы: proxy или default с учётом режима — через SOCKS, direct — «как есть».
 
     Без этого в режиме `omavpn mode proxy` (без TUN) проба шла напрямую, хотя
     домен живёт в туннеле: аудит видел ложные провалы и дёргал маршруты с
     перезапусками.
     """
-    return socks if (socks and path != "direct") else 0
+    return socks if (socks and _effective_path(path) != "direct") else 0
 
 
 def _vpn_socks(app: str) -> int:
@@ -2181,8 +2222,9 @@ def run_route_audit() -> dict:
 
       * путь direct и проба провалилась → проверяем через SOCKS; хорошо —
         ставим оверрайд proxy;
-      * путь proxy (или final=proxy) и проба провалилась → переводим в direct,
-        перезапускаем, проверяем; плохо и там — возвращаем как было.
+      * путь proxy (включая default при routing_mode=all) и проба провалилась →
+        переводим в direct, перезапускаем, проверяем; плохо и там — возвращаем
+        как было.
 
     Второе направление — ответ на случай 22.10.2026, когда `zapret-autotune`
     перевёл сеть в режим vpn и видеотрафик googlevideo ушёл в туннель, где не
@@ -2325,7 +2367,8 @@ def run_route_audit() -> dict:
         # --- фаза 1: только пробы, ничего не меняем -------------------------
         for probe in ROUTE_PROBES:
             dom = probe["domain"]
-            path = route_path(dom, rules)
+            raw = route_path(dom, rules)
+            path = _effective_path(raw)
             ok, res, detail = _probe_once(probe, socks=_path_socks(path, socks))
             item = {"domain": dom, "path": path, "before": ok, "after": ok, "action": "",
                     "detail": detail, "code": res["code"], "secs": res["secs"],
@@ -2356,7 +2399,7 @@ def run_route_audit() -> dict:
                     else:
                         item["detail"] = ("direct: " + detail + "; vpn: " + vpn_detail
                                           + "; недоступен обоими путями — не переключаю")
-            else:  # proxy или final=proxy
+            else:  # proxy, включая default при all
                 if in_list(dom, ctx["always_proxy"]):
                     item["detail"] = (detail
                                       + "; помечен «только через VPN» — в direct не перевожу")

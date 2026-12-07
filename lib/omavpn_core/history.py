@@ -11,9 +11,9 @@
 
 Правила:
 
-* одна запись на отчёт; одинаковые подряд (та же подпись) не плодятся;
-* хвост старше :data:`MAX_AGE_HOURS` и сверх :data:`MAX_ROWS` отрезается и
-  при записи, и при чтении — раздутый файл прошлой версии сам ужмётся;
+* лента хранит только переходы; отдельно хранятся метки свежих самопроверок
+  и их уровни, включая проверки без перехода;
+* обе коллекции ограничены :data:`MAX_AGE_HOURS` и :data:`MAX_ROWS`;
 * история вспомогательная: битый/отсутствующий файл даёт пустой список, а не
   исключение. Перезапуск агента историю не теряет — она на диске.
 """
@@ -34,6 +34,7 @@ __all__ = [
     "MAX_AGE_HOURS",
     "DEFAULT_WINDOW_HOURS",
     "append",
+    "report",
     "rows",
     "summary",
     "signature",
@@ -41,7 +42,7 @@ __all__ = [
 
 #: Окно хранения — двое суток с запасом, чтобы сравнивать «вчера» и «сегодня».
 MAX_AGE_HOURS = 48.0
-#: Предел записей. Штатный темп (раз в 10 минут) даёт 288 в сутки; потолок
+#: Предел записей. Штатный темп (раз в 10 минут) даёт 288 за двое суток; потолок
 #: нужен на случай ручных перепроверок и старых раздутых файлов.
 MAX_ROWS = 500
 #: Окно сводки по умолчанию — сутки (история хранится дольше, чем показываем).
@@ -71,24 +72,35 @@ def _window(hours: Any) -> float:
         value = float(hours)
     except (TypeError, ValueError):
         return DEFAULT_WINDOW_HOURS
-    if value <= 0 or value > MAX_AGE_HOURS:
+    if not 0 < value <= MAX_AGE_HOURS:
         return DEFAULT_WINDOW_HOURS
     return value
 
 
-def _read(root: str | os.PathLike[str] | None = None) -> list[dict]:
-    """Записи с диска в порядке добавления (старые сверху)."""
+def _read(root: str | os.PathLike[str] | None = None) -> tuple[list[dict], list[dict]]:
+    """Переходы и проверки с диска. Для старого списка оценки приближённые."""
     try:
         data = json.loads(paths.history_path(root).read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return []
-    if not isinstance(data, list):
-        return []
-    return [row for row in data if isinstance(row, dict)][-MAX_ROWS:]
+        return [], []
 
+    def records(value: Any) -> list[dict]:
+        if not isinstance(value, list):
+            return []
+        return [row for row in value if isinstance(row, dict)][-MAX_ROWS:]
 
-def _write(rows: list[dict], root: str | os.PathLike[str] | None = None) -> None:
-    save_json(paths.history_path(root), rows)
+    if isinstance(data, dict):
+        return records(data.get("rows")), records(data.get("checks"))
+    transitions = records(data)
+    # В старом формате есть только время перехода, не health.checked.
+    # Переносим по одному наблюдению на метку: после первой записи это уже
+    # часть checks, и новые строки ленты не будут учитываться повторно.
+    legacy_checks = {}
+    for row in transitions:
+        at = _as_time(row.get("at"), 0.0)
+        if 0 < at < float("inf"):
+            legacy_checks[at] = {"at": at, "level": row.get("level"), "legacy": True}
+    return transitions, list(legacy_checks.values())
 
 
 def _trim(rows: Iterable[dict], now: float) -> list[dict]:
@@ -141,9 +153,8 @@ def append(
 ) -> bool:
     """Дописать одну запись из снапшота состояния.
 
-    Возвращает ``True``, если на диск действительно легла новая запись.
-    Повтор того же состояния (та же подпись, что у последней строки) не
-    пишется — история хранит изменения, а не поток одинаковых тиков.
+    Возвращает ``True``, если в ленту добавлен переход. Свежая проверка
+    записывается и без перехода, но только один раз для её ``health.checked``.
 
     После записи в ``state["history_summary"]`` кладётся только сводка:
     сам ``state.json`` функция не сохраняет, это делает вызывающий.
@@ -152,21 +163,39 @@ def append(
         return False
     moment = _as_time(now, time.time()) if now is not None else time.time()
     row = _row_from_state(state, moment)
+    health = state.get("health") if isinstance(state.get("health"), dict) else {}
+    checked = _as_time(health.get("checked"), 0.0)
+    fresh = (
+        0 < checked <= moment
+        and checked >= moment - MAX_AGE_HOURS * 3600.0
+        and not health.get("stale")
+    )
     with _LOCK:
-        existing = _read(root)
-        if existing and signature(existing[-1]) == signature(row):
-            kept = existing
-            changed = False
-        else:
-            kept = _trim(existing, moment) + [row]
-            kept = kept[-MAX_ROWS:]
-            _write(kept, root)
-            changed = True
+        old_rows, old_checks = _read(root)
+        changed = not old_rows or signature(old_rows[-1]) != signature(row)
+        kept = _trim([*old_rows, row] if changed else old_rows, moment)
+        if not kept and not changed:
+            # Не рисуем ложный переход, если прежнее состояние длилось дольше
+            # окна хранения. Строка нужна только для дедупа и наружу не отдаётся.
+            kept = old_rows[-1:]
+        checks = old_checks
+        if fresh:
+            for index, item in enumerate(checks):
+                if _as_time(item.get("at"), 0.0) == checked:
+                    if item.get("legacy"):
+                        checks = list(checks)
+                        checks[index] = {"at": checked, "level": row["level"]}
+                    break
+            else:
+                checks = [*checks, {"at": checked, "level": row["level"]}]
+        checks = _trim(checks, moment)
+        if kept != old_rows or checks != old_checks:
+            save_json(paths.history_path(root), {"rows": kept, "checks": checks})
     state["history_summary"] = summary(
         rows=kept,
+        checks=checks,
         activity=state.get("activity"),
         now=moment,
-        root=root,
     )
     return changed
 
@@ -181,8 +210,30 @@ def rows(
     window = _window(hours)
     cutoff = when - window * 3600.0
     with _LOCK:
-        data = _read(root)
-    return [row for row in data if _as_time(row.get("at"), 0.0) >= cutoff]
+        data, _checks = _read(root)
+    return [row for row in data if cutoff <= _as_time(row.get("at"), 0.0) <= when]
+
+
+def report(
+    *,
+    hours: float = DEFAULT_WINDOW_HOURS,
+    activity: Iterable[dict] | None = None,
+    now: float | None = None,
+    root: str | os.PathLike[str] | None = None,
+) -> dict:
+    """Лента и обе сводки из одной версии файла, за один момент времени."""
+    when = time.time() if now is None else _as_time(now, time.time())
+    window = _window(hours)
+    cutoff = when - window * 3600.0
+    with _LOCK:
+        transitions, checks = _read(root)
+    args = {"rows": transitions, "checks": checks, "activity": activity, "now": when}
+    daily = summary(**args)
+    return {
+        "rows": [row for row in transitions if cutoff <= _as_time(row.get("at"), 0.0) <= when],
+        "summary": daily if window == DEFAULT_WINDOW_HOURS else summary(hours=window, **args),
+        "history_summary": daily,
+    }
 
 
 def _activity_heals(activity: Any, cutoff: float) -> int:
@@ -206,12 +257,14 @@ def summary(
     hours: float = DEFAULT_WINDOW_HOURS,
     now: float | None = None,
     root: str | os.PathLike[str] | None = None,
+    *,
+    checks: Iterable[dict] | None = None,
 ) -> dict:
     """Сводка за окно: uptime, сбои, смены сервера, лечения, окно.
 
-    ``rows``/``activity`` можно передать готовыми (тест, API); без них записи
-    читаются с диска, а журнал действий считается пустым. ``now`` — явное
-    время для детерминированных тестов.
+    Uptime считается по проверкам, сбои и смены узла — по переходам.
+    При явных ``rows`` без ``checks`` переданные строки считаются отдельными
+    отчётами (старый вызов). Без ``rows`` обе коллекции читаются с диска.
 
     ``failures`` считает только ухудшения уровня: два ``down`` подряд — один
     сбой, ``down → ok → down`` — два. ``switches`` — смена узла между двумя
@@ -223,17 +276,23 @@ def summary(
     cutoff = when - window * 3600.0
     if rows is None:
         with _LOCK:
-            source = _read(root)
+            source, checks = _read(root)
     else:
-        source = [row for row in rows or [] if isinstance(row, dict)]
-    kept = sorted(
-        (row for row in source if _as_time(row.get("at"), 0.0) >= cutoff),
-        key=lambda row: _as_time(row.get("at"), 0.0),
-    )
+        source = list(rows)
 
-    rated = 0
-    ok_count = 0
-    bad_count = 0
+    def in_window(records: Iterable[dict]) -> list[dict]:
+        return sorted(
+            (row for row in records if isinstance(row, dict)
+             and cutoff <= _as_time(row.get("at"), 0.0) <= when),
+            key=lambda row: _as_time(row.get("at"), 0.0),
+        )
+
+    kept = in_window(source)
+    samples = in_window(source if checks is None else checks)
+    levels = [_str(row.get("level")) for row in samples]
+    rated = sum(level in _LEVEL_RANK for level in levels)
+    ok_count = levels.count("ok")
+    bad_count = levels.count("down")
     failures = 0
     switches = 0
     previous_rank: int | None = None
@@ -242,11 +301,6 @@ def summary(
         level = _str(row.get("level"))
         rank = _LEVEL_RANK.get(level)
         if rank is not None:
-            rated += 1
-            if level == "ok":
-                ok_count += 1
-            elif level == "down":
-                bad_count += 1
             if previous_rank is not None and rank > previous_rank:
                 failures += 1
             previous_rank = rank
@@ -265,13 +319,13 @@ def summary(
         "window_hours": window,
         "window": window,
         "max_rows": MAX_ROWS,
-        "checks": len(kept),
+        "checks": len(samples),
         "ok": ok_count,
         "bad": bad_count,
         "uptime": round(100.0 * ok_count / rated) if rated else None,
         "failures": failures,
         "switches": switches,
         "heals": _activity_heals(activity, cutoff),
-        "since": _as_time(kept[0].get("at"), 0.0) if kept else 0,
-        "last_at": _as_time(kept[-1].get("at"), 0.0) if kept else 0,
+        "since": _as_time(samples[0].get("at"), 0.0) if samples else 0,
+        "last_at": _as_time(samples[-1].get("at"), 0.0) if samples else 0,
     }

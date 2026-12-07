@@ -509,6 +509,22 @@ def test_f6_methods_are_not_stubs():
         assert method not in STUB_METHODS, method
 
 
+def test_snapshot_and_history_share_live_daily_summary(agent, monkeypatch):
+    now = 1_800_000_000
+    monkeypatch.setattr(history, "time", types.SimpleNamespace(time=lambda: now))
+    for checked in (now - 7200, now):
+        snapshot = state_mod.initial_state()
+        snapshot["health"].update(checked=checked, level="ok", stale=False)
+        history.append(snapshot, now=checked)
+
+    daily = rpc(agent.socket_path, "status.snapshot")["result"]["history_summary"]
+    report = rpc(agent.socket_path, "history.get", {"hours": 1})["result"]
+    assert daily["checks"] == 2, "snapshot must not use the stale persisted summary"
+    assert report["history_summary"] == daily
+    assert report["summary"]["checks"] == 1
+    assert report["rows"] == []
+
+
 def test_history_and_diagnose_via_api(agent):
     hist = rpc(agent.socket_path, "history.get")["result"]
     assert hist["ok"] is True and isinstance(hist["rows"], list)
