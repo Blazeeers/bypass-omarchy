@@ -298,6 +298,24 @@ def test_managed_zapret2_is_noop(tmp_path: Path):
     assert _calls(world) == [], "при нашем zapret2 нельзя звать пакетный менеджер"
 
 
+def test_managed_marker_with_failed_rollback_preserves_state(tmp_path: Path):
+    cache = {"needs_user": True, "cooldown_until": 4102444800, "attempts": 2}
+    world = _world(tmp_path, legacy=True, foreign=True, user_state=cache)
+    config = world["z2"] / "config"
+    (world["state"] / "zapret2.managed").write_text(f"config={config}\n")
+    backup = str(tmp_path / "backups" / "zapret1-20260101-000000")
+    state = {"phase": "failed", "reason": "rollback incomplete",
+             "rollback": "failed", "backup": backup}
+    (world["state"] / "zapret2.install-state").write_text(
+        "".join(f"{key}={value}\n" for key, value in state.items()))
+
+    done = _run(world, "--quiet")
+    assert done.returncode == 5, done.stdout + done.stderr
+    assert done.stdout.splitlines()[-1] == f"zapret2: провал миграции, откат НЕ удался; бэкап: {backup}"
+    assert _state(world) == state and _cache(world) == cache
+    assert _calls(world) == []
+
+
 def test_foreign_zapret2_is_untouched(tmp_path: Path):
     world = _world(tmp_path, foreign=True, repo=True, packages=("zapret2-bin 1.0-1",))
     done = _run(world)

@@ -11,7 +11,7 @@
 #   no-op (уже управляем) / чужой zapret2 (ничего не трогаем) → бэкап zapret1 в
 #   /var/backups/omavpn/zapret1-<ts>/ → отключение legacy-автотюна → stop/disable
 #   zapret.service → принятие zapret2 (zapret-setup.sh --adopt-zapret2) →
-#   zapret2-strategy-install.sh → проверка привязки WAN и is-active.
+#   проверка привязки WAN и is-active → запись состояния → установка автоподбора.
 # Без WAN конфиг не принять: пишем marker и phase=pending — привязку доделает
 # check-wan при старте службы.
 #
@@ -22,7 +22,7 @@
 # обязателен: Z2_FRESH_OK=1 или install_phase=pending|fresh в пользовательском
 # кэше (пишет omavpn-zapret2-install). Без него — отказ, код 2, без записи.
 #
-# Любой сбой → откат в обратном порядке через restore.sh из бэкапа. Неудачный
+# Сбой до записи состояния → откат через restore.sh из бэкапа. Неудачный
 # откат → phase=failed, rollback=failed, путь бэкапа в reason. Неполный бэкап →
 # phase=failed, backup=partial:<путь>: установка стоп, копию не удаляем.
 #
@@ -45,6 +45,7 @@ Z2_SETUP_SCRIPT="${Z2_SETUP_SCRIPT:-$_HERE/zapret-setup.sh}"
 Z2_STRATEGY_SCRIPT="${Z2_STRATEGY_SCRIPT:-$_HERE/zapret2-strategy-install.sh}"
 Z2_BACKUP_ROOT="${Z2_BACKUP_ROOT:-/var/backups/omavpn}"
 Z2_LOCK="${Z2_LOCK:-/run/omavpn-zapret2-migrate.lock}"
+ZAPRET2_STRATEGY_LOCK="${ZAPRET2_STRATEGY_LOCK:-/run/zapret2-strategy.lock}"
 Z2_TS="${Z2_TS:-$(date +%Y%m%d-%H%M%S)}"
 # 1 — принимать только что установленный пакет (--fresh / Z2_FRESH_INSTALL=1).
 FRESH="${Z2_FRESH_INSTALL:-0}"
@@ -66,6 +67,13 @@ take_lock() {
   mkdir -p "$dir" 2>/dev/null || true
   exec 9>"$Z2_LOCK" || die "не удалось открыть lock $Z2_LOCK"
   flock -n 9 || die "миграция уже выполняется ($Z2_LOCK)"
+}
+
+take_strategy_lock() {
+  # Это тот же lock, который берёт и уже установленный подборщик. Один stop
+  # таймера не защищает от NM dispatcher и ручного запуска.
+  exec 8>"$ZAPRET2_STRATEGY_LOCK" || die "не удалось открыть lock автоподбора"
+  flock -n 8 || die "zapret2 занят настройкой или подбором; повтори после завершения"
 }
 
 is_active_unit() { "$Z2_SYSTEMCTL" is-active --quiet "$1" >/dev/null 2>&1; }
@@ -195,22 +203,30 @@ add_file() { # $1 — исходный путь, $2 — путь внутри б
 }
 
 make_backup() {
-  local unit hook u path z2cfg z2excl legacy_active=no legacy_enabled=no
-  local autotune_units="" autotune_enabled="" autotune_active=no
+  local unit hook u path z2cfg z2excl z2hosts legacy_active=no legacy_enabled=no
+  local exclude_present=no hosts_present=no caller_home
+  local autotune_units="" autotune_enabled="" autotune_active=""
+  local z2_active=no timer_active=no timer_enabled
+  local wan_dropin="${Z2_UNIT_DIRS%%:*}/zapret2.service.d/90-omavpn-wan.conf"
   back="$(z2_backup_dir)"
   mkdir -p -- "$back" || return 1
   : >"$back/files.tsv" || return 1
 
   legacy_active="$(is_active_unit zapret.service && echo yes || echo no)"
   legacy_enabled="$(is_enabled_unit zapret.service && echo yes || echo no)"
+  z2_active="$(is_active_unit zapret2.service && echo yes || echo no)"
+  timer_active="$(is_active_unit zapret2-strategy.timer && echo yes || echo no)"
+  timer_enabled="$("$Z2_SYSTEMCTL" is-enabled zapret2-strategy.timer 2>/dev/null || true)"
   z2cfg="$(z2_config)"
   z2excl="${ZAPRET_EXCLUDE:-$ZAPRET2_DIR/ipset/zapret-ip-exclude.txt}"
+  z2hosts="$(zapret2_hosts_file)"
+  caller_home="$(z2_caller_home)"
   hook="$(z2_autotune_hook 2>/dev/null || true)"
 
   for u in $(z2_autotune_units 2>/dev/null || true); do
     autotune_units="${autotune_units}${autotune_units:+ }$u"
     is_enabled_unit "$u" && autotune_enabled="${autotune_enabled}${autotune_enabled:+ }$u"
-    is_active_unit "$u" && autotune_active=yes
+    is_active_unit "$u" && autotune_active="${autotune_active}${autotune_active:+ }$u"
   done
 
   # config и исключения zapret1: без них откат бессмысленен.
@@ -239,12 +255,20 @@ make_backup() {
   if [ -e "$z2cfg" ]; then
     mkdir -p -- "$back/zapret2" && cp -a -- "$z2cfg" "$back/zapret2/config" || return 1
   fi
-  if [ -e "$z2excl" ]; then
+  if [ -e "$z2excl" ] || [ -L "$z2excl" ]; then
     mkdir -p -- "$back/zapret2" && cp -a -- "$z2excl" "$back/zapret2/exclude" || return 1
+    exclude_present=yes
   fi
+  if [ -e "$z2hosts" ] || [ -L "$z2hosts" ]; then
+    mkdir -p -- "$back/zapret2" && cp -a -- "$z2hosts" "$back/zapret2/hosts" || return 1
+    hosts_present=yes
+  fi
+  add_file "$wan_dropin" zapret2/wan-dropin || return 1
 
   {
-    printf 'format=1\n'
+    printf 'format=3\n'
+    printf 'migrator=%s\n' "$_HERE/zapret2-migrate.sh"
+    printf 'installed_migrator=%s\n' "${caller_home:+$caller_home/.local/share/omavpn/zapret/zapret2-migrate.sh}"
     printf 'created=%s\n' "$Z2_TS"
     printf 'legacy_dir=%s\n' "$ZAPRET1_DIR"
     printf 'legacy_service=zapret.service\n'
@@ -256,6 +280,13 @@ make_backup() {
     printf 'nm_hook=%s\n' "$hook"
     printf 'zapret2_config=%s\n' "$z2cfg"
     printf 'zapret2_exclude=%s\n' "$z2excl"
+    printf 'zapret2_exclude_present=%s\n' "$exclude_present"
+    printf 'zapret2_hosts=%s\n' "$z2hosts"
+    printf 'zapret2_hosts_present=%s\n' "$hosts_present"
+    printf 'zapret2_active=%s\n' "$z2_active"
+    printf 'wan_dropin=%s\n' "$wan_dropin"
+    printf 'strategy_timer_active=%s\n' "$timer_active"
+    printf 'strategy_timer_enabled=%s\n' "$timer_enabled"
   } >"$back/manifest" || return 1
 
   write_restore_script || return 1
@@ -276,25 +307,69 @@ rc=0
 note() { echo "restore: $*" >&2; }
 mget() { sed -n "s/^$1=//p" "$DIR/manifest" 2>/dev/null | head -n1; }
 
-# 1. Гасим zapret2 и наш автоподбор.
-"$SYS" stop zapret2.service >/dev/null 2>&1 || true
-"$SYS" disable zapret2-strategy.timer >/dev/null 2>&1 || true
-"$SYS" stop zapret2-strategy.service >/dev/null 2>&1 || true
+if [ "$#" -eq 0 ]; then
+  migrator="$(mget migrator)"
+  [ -f "$migrator" ] || migrator="$(mget installed_migrator)"
+  if [ ! -f "$migrator" ]; then
+    note "мигратор не найден; запусти актуальный zapret2-migrate.sh --rollback \"$DIR\""
+    exit 2
+  fi
+  exec bash "$migrator" --rollback "$DIR"
+fi
+# Внутренний вызов: оба fd унаследованы от мигратора. Не перезапускаем --rollback.
+if [ "$#" -ne 1 ] || [ "$1" != --locked ] ||
+   ! [ /proc/self/fd/9 -ef "${Z2_LOCK:-/run/omavpn-zapret2-migrate.lock}" ] ||
+   ! [ /proc/self/fd/8 -ef "${ZAPRET2_STRATEGY_LOCK:-/run/zapret2-strategy.lock}" ] ||
+   ! flock -n 9 || ! flock -n 8; then
+  note "запусти restore.sh без аргументов или zapret2-migrate.sh --rollback"
+  exit 2
+fi
 
-# 2. Снимаем marker: иначе check-wan посчитает пакетный конфиг своим.
-rm -f -- "$STATE_DIR/zapret2.managed" || rc=1
+# 1. Не даём таймеру активировать подборщик, пока возвращаем конфиги.
+timer=zapret2-strategy.timer
+stop_if_active() {
+  if "$SYS" is-active --quiet "$1"; then "$SYS" stop "$1" || rc=1; fi
+}
+stop_if_active "$timer"
+stop_if_active zapret2-strategy.service
+"$SYS" stop zapret2.service || rc=1
 
-# 3. Возвращаем config и исключения zapret2, какими они были до принятия.
+# 2. Возвращаем config, exclude и hostlist, затем снимаем marker.
 z2cfg="$(mget zapret2_config)"
-z2excl="$(mget zapret2_exclude)"
 if [ -f "$DIR/zapret2/config" ] && [ -n "$z2cfg" ]; then
   cp -a -- "$DIR/zapret2/config" "$z2cfg" || rc=1
 fi
-if [ -f "$DIR/zapret2/exclude" ] && [ -n "$z2excl" ]; then
-  cp -a -- "$DIR/zapret2/exclude" "$z2excl" || rc=1
+restore_optional() {
+  local dst src present
+  dst="$(mget "zapret2_$1")"
+  present="$(mget "zapret2_${1}_present")"
+  src="$DIR/zapret2/$2"
+  [ -n "$dst" ] || return 0
+  case "$present" in
+    yes)
+      mkdir -p -- "$(dirname "$dst")" && cp -aT -- "$src" "$dst" || rc=1 ;;
+    no)
+      rm -f -- "$dst" || rc=1 ;;
+    *)
+      # Старые манифесты не различали отсутствие файла и отсутствие копии.
+      if [ -f "$src" ]; then cp -a -- "$src" "$dst" || rc=1; fi ;;
+  esac
+}
+restore_optional exclude exclude
+restore_optional hosts hosts
+rm -f -- "$STATE_DIR/zapret2.managed" || rc=1
+
+# 3. При ручном откате снимаем добавленный позднее ExecStartPre: иначе
+# check-wan откажется запускать исходный, неуправляемый zapret2.
+dropin="$(mget wan_dropin)"
+if [ ! -e "$DIR/zapret2/wan-dropin" ] && [ ! -L "$DIR/zapret2/wan-dropin" ] &&
+   [ -f "$dropin" ] && [ ! -L "$dropin" ] &&
+   grep -Fxq 'ExecStartPre=/usr/local/bin/zapret2-strategy check-wan' "$dropin" &&
+   grep -Fxq '# Managed by omavpn zapret2' "$dropin"; then
+  rm -f -- "$dropin" || rc=1
 fi
 
-# 4. Возвращаем файлы zapret1: config, исключения, юниты, drop-in, NM-хук.
+# 4. Возвращаем сохранённые файлы и перечитываем юниты перед стартом.
 if [ -f "$DIR/files.tsv" ]; then
   while IFS=$'\t' read -r dst rel; do
     [ -n "$dst" ] || continue
@@ -303,15 +378,16 @@ if [ -f "$DIR/files.tsv" ]; then
     cp -a -- "$DIR/$rel" "$dst" || rc=1
   done <"$DIR/files.tsv"
 fi
+"$SYS" daemon-reload || rc=1
 
-# 5. Снимаем отложенный NM-хук и возвращаем legacy-автотюн.
+# 5. Восстанавливаем enablement отдельно от запущенности.
 hook="$(mget nm_hook)"
-[ -n "$hook" ] && rm -f -- "$hook.omavpn-disabled"
+[ -z "$hook" ] || rm -f -- "$hook.omavpn-disabled" || rc=1
 for u in $(mget autotune_enabled); do
-  "$SYS" enable --now "$u" >/dev/null 2>&1 || rc=1
+  "$SYS" enable "$u" >/dev/null 2>&1 || rc=1
 done
 
-# 6. Поднимаем zapret1 в прежнем состоянии и проверяем, что он жив.
+# 6. Поднимаем только службы, которые работали до миграции.
 if [ "$(mget legacy_enabled)" = yes ]; then
   "$SYS" enable zapret.service >/dev/null 2>&1 || rc=1
 fi
@@ -319,7 +395,29 @@ if [ "$(mget legacy_active)" = yes ]; then
   "$SYS" start zapret.service >/dev/null 2>&1 || rc=1
   "$SYS" is-active --quiet zapret.service >/dev/null 2>&1 || rc=1
 fi
-if [ "$rc" -eq 0 ]; then note "zapret1 восстановлен"; else note "откат неполный"; fi
+for u in $(mget autotune_active); do
+  "$SYS" start "$u" >/dev/null 2>&1 || rc=1
+done
+if [ "$(mget zapret2_active)" = yes ]; then
+  "$SYS" start zapret2.service && "$SYS" is-active --quiet zapret2.service || rc=1
+fi
+
+want="$(mget strategy_timer_enabled)"
+have="$("$SYS" is-enabled "$timer" 2>/dev/null || true)"
+if [ "$want" != "$have" ]; then
+  case "$have" in
+    enabled) "$SYS" disable "$timer" || rc=1 ;;
+    enabled-runtime) "$SYS" disable --runtime "$timer" || rc=1 ;;
+  esac
+  case "$want" in
+    enabled) "$SYS" enable "$timer" || rc=1 ;;
+    enabled-runtime) "$SYS" enable --runtime "$timer" || rc=1 ;;
+  esac
+fi
+if [ "$(mget strategy_timer_active)" = yes ]; then
+  "$SYS" start "$timer" && "$SYS" is-active --quiet "$timer" || rc=1
+fi
+if [ "$rc" -eq 0 ]; then note "исходное состояние служб восстановлено"; else note "откат неполный"; fi
 exit "$rc"
 RESTORE
   chmod 0755 "$back/restore.sh" || return 1
@@ -346,10 +444,20 @@ fail_early() { # сбой до бэкапа: откатывать нечего
   exit 1
 }
 
+restore_locked() {
+  # Проверка старых бэкапов: их restore.sh не знает внутреннего аргумента.
+  case "$(sed -n 's/^format=//p' "$1/manifest" 2>/dev/null | head -n1)" in
+    3)
+      Z2_LOCK="$Z2_LOCK" ZAPRET2_STRATEGY_LOCK="$ZAPRET2_STRATEGY_LOCK" \
+        bash "$1/restore.sh" --locked ;;
+    *) bash "$1/restore.sh" ;;
+  esac
+}
+
 fail() { # $1 — причина; откат по бэкапу, состояние фиксируется всегда
   local msg="$1"
   echo "ОШИБКА: $msg" >&2
-  if [ -n "$back" ] && [ -f "$back/restore.sh" ] && bash "$back/restore.sh"; then
+  if [ -n "$back" ] && [ -f "$back/restore.sh" ] && restore_locked "$back"; then
     z2_state_write failed "$msg; откат выполнен" "" "" "$back" ok || true
     z2_user_note_failure false || true
   else
@@ -364,9 +472,18 @@ cmd_migrate() {
   action="$(z2_action)"
   case "$action" in
     noop)
-      pkg="$(z2_zapret2_package 2>/dev/null || true)"
-      ver=""; [ -n "$pkg" ] && ver="$(z2_pkg_version "$pkg" 2>/dev/null || true)"
-      z2_state_write adopted "already-managed" "$pkg" "$ver" "" "" || true
+      case "$(z2_state_phase)" in
+        migrated|pending|adopted) ;; # Не теряем фазу, причину и путь для отката.
+        *)
+          # Метка может остаться после неполного отката; это не успех.
+          if [ "$(z2_state_get rollback 2>/dev/null || true)" = failed ]; then
+            echo "[!] предыдущий откат не завершился; состояние и бэкап сохранены" >&2
+            return 0
+          fi
+          pkg="$(z2_zapret2_package 2>/dev/null || true)"
+          ver=""; [ -n "$pkg" ] && ver="$(z2_pkg_version "$pkg" 2>/dev/null || true)"
+          z2_state_write adopted "already-managed" "$pkg" "$ver" "" "" || true ;;
+      esac
       z2_user_note_success || true
       say "zapret2 уже под управлением omavpn — ничего не меняю"
       return 0 ;;
@@ -386,6 +503,7 @@ cmd_migrate() {
       fail_early "пакет zapret2 не установлен: сначала поставь zapret2-bin" ;;
   esac
 
+  take_strategy_lock
   z2_user_note_attempt || true
   say "бэкап → $(z2_backup_dir)"
   if ! make_backup; then
@@ -396,6 +514,11 @@ cmd_migrate() {
     z2_user_note_failure true || true
     echo "ОШИБКА: бэкап неполный, установка остановлена; частичная копия: $back" >&2
     exit 1
+  fi
+
+  trap 'fail "миграция прервана"' INT TERM
+  if is_active_unit zapret2-strategy.timer; then
+    "$Z2_SYSTEMCTL" stop zapret2-strategy.timer || fail "не удалось остановить таймер автоподбора"
   fi
 
   say "отключаю legacy-автотюн"
@@ -412,14 +535,13 @@ cmd_migrate() {
   fi
   if [ "$wan" = 1 ]; then
     say "принимаю zapret2 (zapret-setup.sh --adopt-zapret2)"
-    bash "$Z2_SETUP_SCRIPT" --adopt-zapret2 || fail "принятие zapret2 завершилось с ошибкой"
+    ZAPRET2_STRATEGY_LOCK="$ZAPRET2_STRATEGY_LOCK" ZAPRET2_MIGRATION=1 \
+      ZAPRET2_STRATEGY_INSTALL=0 bash "$Z2_SETUP_SCRIPT" --adopt-zapret2 9<&8 \
+      || fail "принятие zapret2 завершилось с ошибкой"
   else
     say "WAN не найден: записываю marker, привязку доделает check-wan при старте"
     zapret2_mark "$(z2_config)" || fail "не удалось записать marker zapret2"
   fi
-
-  say "ставлю автоподбор стратегии zapret2"
-  bash "$Z2_STRATEGY_SCRIPT" || fail "zapret2-strategy-install.sh завершился с ошибкой"
 
   if [ "$wan" = 1 ]; then
     zapret2_wan || fail "WAN пропал во время миграции"
@@ -436,7 +558,20 @@ cmd_migrate() {
   [ "$action" = fresh ] && reason="fresh-install-adopted"
   z2_state_write "$phase" "$reason" "$pkg" "$ver" "$back" "" || \
     fail "не удалось записать состояние миграции"
+  trap - INT TERM
+  # Больше не проверяем is-active и не откатываем: подбор теперь может
+  # временно остановить zapret2. При pending установщик нужен для check-wan.
+  flock -u 8
+  exec 8>&-
   z2_user_note_success || true
+
+  say "ставлю автоподбор стратегии zapret2"
+  if ! bash "$Z2_STRATEGY_SCRIPT"; then
+    echo "[!] автоподбор не установлен; состояние zapret2 сохранено. Повтори: sudo bash $Z2_STRATEGY_SCRIPT" >&2
+    if grep -qx 'strategy_timer_active=yes' "$back/manifest"; then
+      "$Z2_SYSTEMCTL" start zapret2-strategy.timer || echo "[!] не удалось вернуть таймер автоподбора" >&2
+    fi
+  fi
 
   if [ "$phase" = pending ]; then
     say "готово: zapret2 принят, привязка WAN будет восстановлена при старте службы"
@@ -450,7 +585,8 @@ cmd_migrate() {
 cmd_rollback() {
   local dir="${1:-}"
   { [ -n "$dir" ] && [ -f "$dir/restore.sh" ]; } || die "укажи каталог бэкапа с restore.sh"
-  if bash "$dir/restore.sh"; then
+  take_strategy_lock
+  if restore_locked "$dir"; then
     z2_state_write failed "manual-rollback" "" "" "$dir" ok || true
     z2_user_note_success || true
     say "откат выполнен по бэкапу $dir"

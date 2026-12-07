@@ -295,6 +295,13 @@ cmd_run() {
   local repo=0 fresh=0 retry=0
 
   if z2_managed_config; then
+    rollback="$(z2_state_get rollback 2>/dev/null || true)"
+    if [ "$rollback" = failed ]; then
+      backup="$(z2_state_get backup 2>/dev/null || true)"
+      # install.sh --quiet берёт итог из stdout, а не из stderr.
+      note "провал миграции, откат НЕ удался; бэкап: ${backup:-не сохранён}"
+      exit 5
+    fi
     z2_user_note_success || true
     note "уже под управлением omavpn"
     exit 0

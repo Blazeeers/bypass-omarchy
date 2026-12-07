@@ -136,7 +136,7 @@ printf 'config=%s\n' "$ZAPRET2_CFG" > "$ZAPRET2_STATE_DIR/zapret2.managed"
 
 STRATEGY_STUB = r"""#!/bin/sh
 echo "strategy $*" >> "$STUB_LOG"
-[ -f "$STRATEGY_FAIL" ] && exit 1
+[ -f "$STRATEGY_FAIL" ] && exit 143
 exit 0
 """
 
@@ -233,6 +233,7 @@ def _world(tmp_path: Path, *, legacy: bool = False, autotune: bool = False,
         "Z2_CACHE_DIR": str(cache),
         "Z2_BACKUP_ROOT": str(backups),
         "Z2_LOCK": str(root / "migrate.lock"),
+        "ZAPRET2_STRATEGY_LOCK": str(root / "strategy.lock"),
         "Z2_TS": "20260101-000000",
         "Z2_SETUP_SCRIPT": str(root / "setup-stub.sh"),
         "Z2_STRATEGY_SCRIPT": str(root / "strategy-stub.sh"),
@@ -401,16 +402,68 @@ def test_zapret2_not_active_rolls_back(tmp_path: Path):
     assert "zapret2.service не запустился" in done.stderr
 
 
-def test_second_run_is_noop(tmp_path: Path):
-    world = _world(tmp_path, legacy=True, zapret2=True,
+def test_strategy_runs_after_commit_and_failure_does_not_roll_back(tmp_path: Path):
+    timer = "zapret2-strategy.timer"
+    world = _world(tmp_path, legacy=True, zapret2=True, active=(timer,),
+                   enabled=(timer,), strategy_fail=True)
+    setup = Path(world["env"]["Z2_SETUP_SCRIPT"])
+    setup.write_text(SETUP_STUB.replace(
+        'echo "setup $*"',
+        '''[ "$ZAPRET2_STRATEGY_INSTALL" = 0 ] || exit 1
+[ ! -e "$SYSTEMCTL_STATE/active/zapret2-strategy.timer" ] || exit 1
+if flock -n "$ZAPRET2_STRATEGY_LOCK" true; then exit 1; fi
+echo "setup $*"'''), encoding="utf-8")
+    strategy = Path(world["env"]["Z2_STRATEGY_SCRIPT"])
+    strategy.write_text(STRATEGY_STUB.replace(
+        'echo "strategy $*"',
+        '''grep -qx phase=migrated "$ZAPRET2_STATE_DIR/zapret2.install-state" || exit 0
+flock -n "$ZAPRET2_STRATEGY_LOCK" true || exit 0
+echo "strategy $*"'''), encoding="utf-8")
+    done = _run(world, "--migrate")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert _stub_calls(world) == ["setup --adopt-zapret2", "strategy "]
+    assert "автоподбор не установлен" in done.stderr
+    assert _state(world)["phase"] == "migrated" and _state(world)["rollback"] == ""
+    assert (world["sysstate"] / "active" / timer).exists()
+
+
+def test_rollback_restores_service_and_timer_active_separately_from_enabled(tmp_path: Path):
+    timer, service = "zapret2-strategy.timer", "zapret2.service"
+    legacy_timer, legacy_service = "zapret-autotune.timer", "zapret-autotune.service"
+    world = _world(tmp_path, legacy=True, autotune=True, zapret2=True, setup_fail=True,
+                   active=(timer, service, legacy_service), enabled=(legacy_timer,))
+    done = _run(world, "--migrate")
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert _state(world)["rollback"] == "ok"
+    assert {p.name for p in (world["sysstate"] / "active").iterdir()} == {
+        timer, service, legacy_service}
+    assert {p.name for p in (world["sysstate"] / "enabled").iterdir()} == {legacy_timer}
+    assert not any(line.startswith("strategy ") for line in _stub_calls(world))
+
+
+def test_busy_strategy_defers_migration_without_service_changes(tmp_path: Path):
+    world = _world(tmp_path, legacy=True, zapret2=True, active=("zapret2-strategy.timer",))
+    done = subprocess.run(
+        ["flock", world["env"]["ZAPRET2_STRATEGY_LOCK"], BASH, str(MIGRATE), "--migrate"],
+        capture_output=True, text=True, env=world["env"], timeout=30)
+    assert done.returncode == 2, done.stdout + done.stderr
+    assert not _calls(world) and not _stub_calls(world)
+    assert _state(world) == {}
+
+
+@pytest.mark.parametrize(("wan", "phase"), [(True, "migrated"), (False, "pending")])
+def test_second_run_is_noop(tmp_path: Path, wan: bool, phase: str):
+    world = _world(tmp_path, legacy=True, zapret2=True, wan=wan,
                    active=("zapret.service",), enabled=("zapret.service",))
     first = _run(world, "--migrate")
     assert first.returncode == 0, first.stdout + first.stderr
-    stops = [line for line in _calls(world) if line.startswith("stop zapret.service")]
+    before = _state(world)
+    assert before["phase"] == phase and Path(before["backup"]).is_dir()
+    calls = _calls(world)
     second = _run(world, "--migrate")
     assert second.returncode == 0, second.stdout + second.stderr
-    assert _state(world)["phase"] == "adopted"
-    assert [line for line in _calls(world) if line.startswith("stop zapret.service")] == stops
+    assert _state(world) == before
+    assert _calls(world) == calls
 
 
 def test_foreign_zapret2_is_untouched(tmp_path: Path):
@@ -422,6 +475,28 @@ def test_foreign_zapret2_is_untouched(tmp_path: Path):
     assert (world["z2"] / "config").read_text() == ZAPRET2_DEFAULT
     assert _calls(world) == []
     assert _stub_calls(world) == []
+
+
+def test_noop_preserves_failed_rollback_and_needs_user(tmp_path: Path):
+    world = _world(tmp_path, legacy=True, zapret2=True)
+    first = _run(world, "--migrate")
+    assert first.returncode == 0, first.stdout + first.stderr
+    before = _state(world)
+    # После неполного отката конфиг может всё ещё иметь признак управления.
+    before.update(phase="failed", reason="rollback incomplete", rollback="failed")
+    (world["state"] / "zapret2.install-state").write_text(
+        "".join(f"{key}={value}\n" for key, value in before.items()))
+    cache_file = world["cache"] / "zapret2-install.json"
+    cache = {**json.loads(cache_file.read_text()), "needs_user": True,
+             "cooldown_until": 86400}
+    cache_file.write_text(json.dumps(cache))
+    calls = _calls(world)
+    done = _run(world, "--migrate")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "откат не завершился" in done.stderr
+    assert _state(world) == before and Path(before["backup"]).is_dir()
+    assert json.loads(cache_file.read_text()) == cache
+    assert _calls(world) == calls
 
 
 def test_fresh_adopts_unmarked_zapret2_with_backup(tmp_path: Path):
@@ -507,7 +582,8 @@ def test_missing_wan_leaves_pending_with_marker(tmp_path: Path):
     assert (world["state"] / "zapret2.managed").is_file()
     assert not any(line.startswith("setup ") for line in _stub_calls(world))
     assert any(line.startswith("strategy ") for line in _stub_calls(world))
-    assert not any("is-active --quiet zapret2.service" in line for line in _calls(world))
+    # Только снимок для возможного отката, не проверка успешного старта.
+    assert _calls(world).count("is-active --quiet zapret2.service") == 1
 
 
 def test_missing_zapret2_package_fails_before_touching_legacy(tmp_path: Path):
@@ -525,12 +601,78 @@ def test_manual_rollback_from_backup(tmp_path: Path):
                    active=("zapret.service",), enabled=("zapret.service",))
     assert _run(world, "--migrate").returncode == 0
     backup = Path(_state(world)["backup"])
+    dropin = world["units"] / "zapret2.service.d" / "90-omavpn-wan.conf"
+    dropin.parent.mkdir()
+    dropin.write_text(
+        "# Managed by omavpn zapret2\n[Service]\n"
+        "ExecStartPre=/usr/local/bin/zapret2-strategy check-wan\n", encoding="utf-8")
     done = _run(world, "--rollback", str(backup))
     assert done.returncode == 0, done.stdout + done.stderr
     state = _state(world)
     assert state["rollback"] == "ok" and state["reason"] == "manual-rollback"
     assert (world["sysstate"] / "active" / "zapret.service").exists()
     assert not (world["state"] / "zapret2.managed").exists()
+    assert not dropin.exists()
+
+
+@pytest.mark.parametrize("lock_key", ["Z2_LOCK", "ZAPRET2_STRATEGY_LOCK"])
+def test_direct_restore_uses_both_migrator_locks(tmp_path: Path, lock_key: str):
+    world = _world(tmp_path, legacy=True, zapret2=True)
+    assert _run(world, "--migrate").returncode == 0
+    state, calls = _state(world), _calls(world)
+    restore = str(Path(state["backup"]) / "restore.sh")
+    for args in (
+        [BASH, restore, "--locked"],
+        ["flock", world["env"][lock_key], BASH, restore],
+    ):
+        blocked = subprocess.run(args, capture_output=True, text=True,
+                                 env=world["env"], timeout=15)
+        assert blocked.returncode == 2, blocked.stdout + blocked.stderr
+        assert _state(world) == state and _calls(world) == calls
+    done = subprocess.run([BASH, restore], capture_output=True, text=True,
+                          env=world["env"], timeout=15)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert _state(world)["reason"] == "manual-rollback"
+
+
+@pytest.mark.parametrize("present", [True, False])
+def test_failed_migration_restores_original_exclude_and_hostlist(tmp_path: Path, present: bool):
+    world = _world(tmp_path, legacy=True, zapret2=True, never_active=("zapret2.service",))
+    exclude = world["z2"] / "ipset" / "zapret-ip-exclude.txt"
+    hosts = world["root"] / "custom-hosts.txt"
+    exclude.parent.mkdir()
+    world["env"]["ZAPRET2_HOSTS_FILE"] = str(hosts)
+    world["env"]["TEST_EXCLUDE"] = str(exclude)
+    if present:
+        exclude.write_text("original exclude\n")
+        hosts.write_text("original hostlist\n")
+    with Path(world["env"]["Z2_SETUP_SCRIPT"]).open("a") as script:
+        script.write('echo new > "$TEST_EXCLUDE"\necho new > "$ZAPRET2_HOSTS_FILE"\n')
+    done = _run(world, "--migrate")
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert _state(world)["rollback"] == "ok"
+    if present:
+        assert exclude.read_text() == "original exclude\n"
+        assert hosts.read_text() == "original hostlist\n"
+    else:
+        assert not exclude.exists() and not hosts.exists()
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_legacy_backup_runs_original_restore_without_internal_argument(tmp_path: Path, version: int):
+    world = _world(tmp_path)
+    backup = tmp_path / "old backup"
+    backup.mkdir()
+    (backup / "manifest").write_text(f"format={version}\n")
+    (backup / "restore.sh").write_text(
+        'test "$#" -eq 0 || exit 1\n'
+        'for lock in "$Z2_LOCK" "$ZAPRET2_STRATEGY_LOCK"; do\n'
+        '  if flock -n "$lock" true; then exit 1; fi\n'
+        'done\n'
+    )
+    done = _run(world, "--rollback", str(backup))
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert _state(world)["rollback"] == "ok"
 
 
 def test_scripts_use_path_shims_not_real_tools(tmp_path: Path):
@@ -629,3 +771,23 @@ def test_setup_adopt_writes_phase_adopted(tmp_path: Path):
     # Конфиг принят: метка на месте.
     assert "# Managed by omavpn zapret2" in world["cfg"].read_text(
         encoding="utf-8").splitlines()
+
+
+def test_nested_setup_leaves_parent_lock_and_state_intact(tmp_path: Path):
+    world = _setup_world(tmp_path)
+    lock = str(tmp_path / "lock")
+    installer = world["setup"].with_name("zapret2-strategy-install.sh")
+    installer.write_text('touch "$HOME/strategy-ran"\n', encoding="utf-8")
+    done = subprocess.run(
+        [BASH, "-ec", '''
+exec 8>"$ZAPRET2_STRATEGY_LOCK"
+flock -n 8
+bash "$1" --adopt-zapret2 9<&8
+if flock -n "$ZAPRET2_STRATEGY_LOCK" true; then exit 1; fi
+''', "test", str(world["setup"])],
+        capture_output=True, text=True,
+        env={**world["env"], "ZAPRET2_STRATEGY_LOCK": lock, "ZAPRET2_MIGRATION": "1"},
+        timeout=30)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert not (world["home"] / "strategy-ran").exists()
+    assert "phase=failed\n" in (world["state"] / "zapret2.install-state").read_text()

@@ -55,7 +55,14 @@ write_adopted_state() {
   z2_state_write adopted "setup-adopt" "$pkg" "$ver" "" "" >/dev/null 2>&1 || true
   return 0
 }
-exec 9>/run/zapret2-strategy.lock
+strategy_lock="${ZAPRET2_STRATEGY_LOCK:-/run/zapret2-strategy.lock}"
+if [ "${ZAPRET2_MIGRATION:-0}" = 1 ]; then
+  # Мигратор передал уже запертый fd: не освобождаем его до его финальной
+  # проверки и не пишем промежуточный adopted поверх состояния миграции.
+  [ /proc/self/fd/9 -ef "$strategy_lock" ] || exit 1
+else
+  exec 9>"$strategy_lock"
+fi
 flock -n 9 || { echo "Уже выполняется настройка zapret2" >&2; exit 1; }
 zapret2_wan || { echo "Нет физического WAN с маршрутом по умолчанию" >&2; exit 1; }
 
@@ -180,9 +187,11 @@ if ! zapret2_wan || ! zapret2_scope "$CFG" check ||
   exit 1
 fi
 committed=1
-flock -u 9
-if [ "${1:-}" = --adopt-zapret2 ]; then
-  write_adopted_state
+if [ "${ZAPRET2_MIGRATION:-0}" != 1 ]; then
+  flock -u 9
+  if [ "${1:-}" = --adopt-zapret2 ]; then
+    write_adopted_state
+  fi
 fi
 
 # Автоподбор стратегии — только для zapret2: у него есть blockcheck2 и маркеры
