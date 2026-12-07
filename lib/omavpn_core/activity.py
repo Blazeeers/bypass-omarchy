@@ -25,6 +25,8 @@ from . import paths, secrets
 __all__ = [
     "WINDOW_SECONDS",
     "LIMIT",
+    "HISTORY_LIMIT",
+    "NO_ACTION_MARKERS",
     "normalize_entry",
     "merge_entries",
     "ActivityJournal",
@@ -34,6 +36,18 @@ __all__ = [
 WINDOW_SECONDS = 2 * 60 * 60
 #: Сколько записей отдаём панели.
 LIMIT = 60
+#: Лимит для суточных сводок: ``guard.log`` хранит последние 400 строк, и
+#: короткий лимит панели обрезал бы старые лечения из счётчика.
+HISTORY_LIMIT = 400
+#: Фразы, которыми guard сообщает, что не вмешивался. Такая строка — факт
+#: наблюдения, а не лечение, даже если в ней есть слово «VPN».
+NO_ACTION_MARKERS = (
+    "не трогаю",
+    "не вмешива",
+    "без вмешательства",
+    "заработали сами",
+    "ничего не делаю",
+)
 
 _MAX_TEXT = 300
 _GUARD_LINE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\s+(.*\S)\s*$")
@@ -94,6 +108,10 @@ def _infer_kind(text: str) -> str:
         return "route"
     if any(word in low for word in ("обнов", "update", "версия", "release")):
         return "update"
+    # Guard прямо пишет, что не вмешивался: «сервисы заработали сами — VPN не
+    # трогаю». Слово «VPN» в такой строке не делает её лечением.
+    if any(marker in low for marker in NO_ACTION_MARKERS):
+        return "guard"
     if any(
         word in low
         for word in ("поднял", "перезапуст", "restart", "heal", "леч", "туннел", "vpn")

@@ -110,3 +110,21 @@ def test_journal_survives_restart_via_state(sandbox):
     rows = journal.collect()
 
     assert rows and rows[0]["text"] == "запись прошлого запуска"
+
+
+def test_guard_that_did_nothing_is_not_a_heal(sandbox):
+    from omavpn_core import history, paths
+
+    moment = time.time()
+    guard_dir = paths.state_dir().parent / "omavpn-guard"
+    guard_dir.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(moment - 60))
+    (guard_dir / "guard.log").write_text(
+        f"{stamp} сервисы заработали сами — VPN не трогаю\n", encoding="utf-8"
+    )
+
+    journal = ActivityJournal(clock=lambda: moment)
+    rows = journal.collect()
+
+    assert rows and rows[0]["kind"] == "guard"
+    assert history.summary(activity=rows, hours=24, now=moment)["heals"] == 0

@@ -52,6 +52,7 @@ __all__ = [
     "update",
     "subscription_get",
     "subscription_set",
+    "valid_subscription_url",
     "probe_task",
     "best_task",
 ]
@@ -566,7 +567,7 @@ def update(
 # Подписка (файл, не CLI)
 # --------------------------------------------------------------------------- #
 
-def _valid_subscription_url(url: Any) -> str:
+def valid_subscription_url(url: Any) -> str:
     """Проверить URL подписки до записи; бросить ``ValueError`` с причиной.
 
     Тот же набор правил, что у CLI: http(s), непустой хост, без пробелов.
@@ -625,7 +626,7 @@ def subscription_set(
             "файл не меняю",
         }
     try:
-        new_url = _valid_subscription_url(url)
+        new_url = valid_subscription_url(url)
     except ValueError as exc:
         return {"ok": False, "error": str(exc)}
     file_path = paths.subscription_path(root)

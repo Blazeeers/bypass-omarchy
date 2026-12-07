@@ -418,7 +418,12 @@ class Api:
                     ERROR_CODES["invalid_params"],
                     "include_secrets должен быть true/false",
                 )
-            return {"ok": True, **transfer.export(settings, include_secrets=include)}
+            return {
+                "ok": True,
+                **transfer.export(
+                    settings, include_secrets=include, root=self.root
+                ),
+            }
         payload = params.get("payload", params.get("data"))
         if payload is None:
             raise RpcError(

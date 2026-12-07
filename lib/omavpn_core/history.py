@@ -195,6 +195,7 @@ def append(
         rows=kept,
         checks=checks,
         activity=state.get("activity"),
+        root=root,
         now=moment,
     )
     return changed
@@ -236,9 +237,46 @@ def report(
     }
 
 
+def _activity_for_window(
+    activity: Any,
+    *,
+    root: str | os.PathLike[str] | None,
+    hours: float,
+    now: float,
+) -> list[dict]:
+    """Лента действий за всё окно сводки, а не только короткая лента панели.
+
+    В ``state.json`` лежит ``activity`` с окном 2 часа и лимитом 60 записей —
+    этого хватает панели, но суточный счётчик терял лечение, случившееся три
+    часа назад. Поэтому к снапшоту добавляются источники журнала, прочитанные
+    заново с окном сводки (``guard.log``, кэши, лента прошлого запуска).
+    ``root`` соблюдает песочницу ``OMAVPN_ROOT``.
+    """
+    rows: list[dict] = []
+    if isinstance(activity, (list, tuple)):
+        rows.extend(item for item in activity if isinstance(item, dict))
+    try:
+        from . import activity as activity_mod
+    except Exception:  # импорт не должен ронять историю
+        return rows
+    window = max(1.0, float(hours) * 3600.0)
+    try:
+        journal = activity_mod.ActivityJournal(
+            root, window=window, limit=activity_mod.HISTORY_LIMIT
+        )
+        rows.extend(journal.read_sources())
+        return activity_mod.merge_entries(
+            [], rows, now=now, window=window, limit=activity_mod.HISTORY_LIMIT
+        )
+    except Exception:
+        return rows
+
+
 def _activity_heals(activity: Any, cutoff: float) -> int:
     if not isinstance(activity, list):
         return 0
+    from .activity import NO_ACTION_MARKERS
+
     count = 0
     for entry in activity or []:
         if not isinstance(entry, dict):
@@ -248,6 +286,10 @@ def _activity_heals(activity: Any, cutoff: float) -> int:
             continue
         kind = _str(entry.get("kind")).lower()
         text = _str(entry.get("text")).lower()
+        if any(marker in text for marker in NO_ACTION_MARKERS):
+            # Старая запись могла быть классифицирована как heal до исправления:
+            # прямой текст guard важнее сохранённого kind.
+            continue
         if kind in _HEAL_KINDS or "перезапустил" in text or "вылеч" in text:
             count += 1
     return count
@@ -297,8 +339,25 @@ def summary(
     bad_count = levels.count("down")
     failures = 0
     switches = 0
-    previous_rank: int | None = None
+    # Последняя запись до окна — исходное состояние, а не событие внутри него.
+    # Без неё первый переход после границы (ok→down, узел A→B) терялся: строка
+    # внутри окна оказывалась «первой» и сравнивать её было не с чем.
+    before = sorted(
+        (
+            row
+            for row in source
+            if isinstance(row, dict)
+            and 0 < _as_time(row.get("at"), 0.0) < cutoff
+        ),
+        key=lambda row: _as_time(row.get("at"), 0.0),
+    )
+    seed = before[-1] if before else None
+    previous_rank: int | None = (
+        _LEVEL_RANK.get(_str(seed.get("level"))) if seed is not None else None
+    )
     previous_node: str | None = None
+    if seed is not None and _str(seed.get("vpn")) == "on" and _str(seed.get("node")):
+        previous_node = _str(seed.get("node"))
     for row in kept:
         level = _str(row.get("level"))
         rank = _LEVEL_RANK.get(level)
@@ -327,7 +386,9 @@ def summary(
         "uptime": round(100.0 * ok_count / rated) if rated else None,
         "failures": failures,
         "switches": switches,
-        "heals": _activity_heals(activity, cutoff),
+        "heals": _activity_heals(
+            _activity_for_window(activity, root=root, hours=window, now=when), cutoff
+        ),
         "since": _as_time(samples[0].get("at"), 0.0) if samples else 0,
         "last_at": _as_time(samples[-1].get("at"), 0.0) if samples else 0,
     }

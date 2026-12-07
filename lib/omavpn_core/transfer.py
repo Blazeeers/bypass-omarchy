@@ -3,7 +3,10 @@
 Файл переноса содержит только ключи ``config.DEFAULT_SETTINGS``. По умолчанию
 секретов в нём нет: адрес подписки — это ключ доступа, и он попадает в файл
 лишь с явным ``include_secrets=True``. Строки, похожие на ссылки серверов,
-маскируются через :mod:`secrets` даже без этой галочки.
+маскируются через :mod:`secrets` даже без этой галочки. Штатная подписка
+хранится не в ``settings.json``, а отдельным файлом ``paths.subscription_path``:
+при ``include_secrets=True`` она читается оттуда на экспорте и пишется обратно
+на импорте — в обе стороны и по тому же явному согласию.
 
 Импорт ничего не ломает при плохом входе:
 
@@ -62,7 +65,39 @@ _LINK_RE = re.compile(
 _META_KEYS = ("schema",)
 
 
-def export(settings: dict[str, Any], include_secrets: bool = False) -> dict[str, Any]:
+def _subscription_url(root: str | os.PathLike[str] | None = None) -> str:
+    """Действующий адрес подписки: файл или ``OMAVPN_SUB_URL``.
+
+    Ленивый импорт ``vpn``: он тянет CLI-обёртки, а этому модулю нужны только
+    чтение/запись файла подписки. Никаких подпроцессов здесь не запускается.
+    """
+    from . import vpn
+
+    result = vpn.subscription_get(root=root)
+    url = result.get("url") if isinstance(result, dict) else ""
+    return url if isinstance(url, str) else ""
+
+
+def _write_subscription(
+    url: str,
+    root: str | os.PathLike[str] | None = None,
+) -> dict[str, Any]:
+    """Записать подписку атомарно (0600) через тот же путь, что и API.
+
+    ``vpn.subscription_set`` проверяет URL и уважает ``OMAVPN_SUB_URL``;
+    результат ``{ok, error}`` возвращается как есть.
+    """
+    from . import vpn
+
+    return vpn.subscription_set(url, root=root)
+
+
+def export(
+    settings: dict[str, Any],
+    include_secrets: bool = False,
+    *,
+    root: str | os.PathLike[str] | None = None,
+) -> dict[str, Any]:
     """Собрать переносимый словарь настроек.
 
     Возвращает ``{version, app, exported_at, secrets_included, settings}``.
@@ -70,6 +105,10 @@ def export(settings: dict[str, Any], include_secrets: bool = False) -> dict[str,
     значения проходят :func:`secrets.redact_obj` — ссылки и UUID в файл не
     утекают. С галочкой значения сохраняются как есть: файл равен копии
     доступов, и пользователь должен понимать, что делает.
+
+    Подписка живёт отдельным файлом, а не в ``settings.json``: с галочкой её
+    действующий адрес попадает в ``settings.subscription_url``. Без галочки
+    файл подписки не читается вовсе.
     """
     source = settings if isinstance(settings, dict) else {}
     exported: dict[str, Any] = {}
@@ -79,7 +118,13 @@ def export(settings: dict[str, Any], include_secrets: bool = False) -> dict[str,
         if not include_secrets and key in SECRET_KEYS:
             continue
         exported[key] = copy.deepcopy(value)
-    if not include_secrets:
+    if include_secrets:
+        # Файл — канонический источник: settings.subscription_url из старых
+        # файлов остаётся, только если подписки на диске нет.
+        subscription = _subscription_url(root)
+        if subscription:
+            exported["subscription_url"] = subscription
+    else:
         exported = secrets.redact_obj(exported)
     return {
         "version": FORMAT_VERSION,
@@ -196,12 +241,33 @@ def _coerce(key: str, value: Any, default: Any) -> tuple[bool, Any, str, int]:
         if not isinstance(value, list):
             return False, None, "ожидался список", 0
         kept = [item for item in value if isinstance(item, dict)]
+        if value and not kept:
+            # Непустой список без единого объекта — это не намеренное «очистить
+            # всё», а мусор из чужого файла. Иначе ["Office"] вместо профиля
+            # стирал бы рабочие профили; пустой [] по-прежнему очищает.
+            return False, None, "в списке нет ни одного объекта", 0
         return True, kept, "", len(value) - len(kept)
     if default is None:
         # ``mtu`` и ``scenario_snapshot``: None — «не задано», иначе тип
         # проверит ``validate_settings``.
         return True, value, "", 0
     return False, None, "неизвестный тип значения", 0
+
+
+def _coerce_subscription(value: Any) -> tuple[bool, str, str]:
+    """Проверить адрес подписки из файла переноса.
+
+    Возвращает ``(подходит, url, причина)``. Проверка та же, что у ручной
+    записи подписки: иначе мусор в файле сломал бы ``update`` и автозапуск.
+    """
+    if not isinstance(value, str):
+        return False, "", "ожидалась строковая ссылка подписки"
+    from . import vpn
+
+    try:
+        return True, vpn.valid_subscription_url(value), ""
+    except ValueError as exc:
+        return False, "", str(exc)
 
 
 def import_settings(
@@ -219,7 +285,9 @@ def import_settings(
 
     Отчёт: ``ok``, ``applied``, ``skipped`` (+ ``skipped_reasons``),
     ``dropped``, ``backup``, ``secrets_included``, ``links``. Неизвестные
-    ключи и значения неверного типа не трогают конфиг.
+    ключи и значения неверного типа не трогают конфиг. Подписка пишется в
+    штатный файл только при пометке ``secrets_included``: без неё ключ
+    остаётся в ``skipped``.
     """
     data, size, error = _decode(payload)
     if data is None:
@@ -245,9 +313,11 @@ def import_settings(
 
     current = config.normalize_settings(settings)
     applied: list[str] = []
+    settings_applied: list[str] = []
     skipped: list[str] = []
     reasons: dict[str, str] = {}
     dropped: list[str] = []
+    subscriptions: list[tuple[str, str]] = []
     now_secret = bool(data.get("secrets_included"))
 
     for key, value in section.items():
@@ -256,9 +326,19 @@ def import_settings(
             skipped.append(name)
             reasons[name] = "служебный ключ"
             continue
-        if name in SECRET_KEYS and not now_secret:
-            skipped.append(name)
-            reasons[name] = "секрет не включён в файл"
+        if name in SECRET_KEYS:
+            if not now_secret:
+                skipped.append(name)
+                reasons[name] = "секрет не включён в файл"
+                continue
+            ok, url, reason = _coerce_subscription(value)
+            if not ok:
+                skipped.append(name)
+                reasons[name] = reason
+                continue
+            # Файл пишем только после проверки остальных ключей: отчёт не
+            # должен обещать подписку, которую не удалось сохранить.
+            subscriptions.append((name, url))
             continue
         if name not in config.DEFAULT_SETTINGS:
             skipped.append(name)
@@ -284,6 +364,7 @@ def import_settings(
 
         current = checked
         applied.append(name)
+        settings_applied.append(name)
         if removed:
             dropped.append(name)
 
@@ -298,7 +379,7 @@ def import_settings(
         "links": links,
         "size": size,
     }
-    if not applied:
+    if not applied and not subscriptions:
         # Пустой или целиком непригодный импорт ничего не пишет: иначе
         # случайный файл «обнулял» бы рабочие настройки.
         report["changed"] = False
@@ -306,20 +387,32 @@ def import_settings(
 
     target = paths.settings_path(root)
     backup = ""
-    if target.exists():
+    if settings_applied and target.exists():
         try:
             backup = str(backup_file(target))
         except OSError as exc:
             return _fail(f"backup_failed: {exc}", applied=applied, links=links)
     report["backup"] = backup
 
-    try:
-        config.save_settings(current, root)
-    except (config.SettingsError, OSError) as exc:
-        report["ok"] = False
-        report["error"] = f"settings.json не записан: {exc}"
-        return report
-    report["changed"] = True
+    for name, url in subscriptions:
+        written = _write_subscription(url, root)
+        if written.get("ok"):
+            applied.append(name)
+        else:
+            skipped.append(name)
+            reasons[name] = str(written.get("error") or "подписка не записана")
+
+    if settings_applied:
+        try:
+            config.save_settings(current, root)
+        except (config.SettingsError, OSError) as exc:
+            report["ok"] = False
+            report["error"] = f"settings.json не записан: {exc}"
+            report["applied"] = applied
+            report["changed"] = bool(applied)
+            return report
+    report["applied"] = applied
+    report["changed"] = bool(applied)
     return report
 
 

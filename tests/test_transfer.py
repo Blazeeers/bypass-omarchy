@@ -163,6 +163,90 @@ def test_import_drops_non_dict_items_in_lists(sandbox):
     assert [item["id"] for item in config.load_settings().data["profiles"]] == ["ok"]
 
 
+def test_import_list_without_dicts_keeps_existing_profiles(sandbox):
+    _saved({"profiles": [{"id": "Office", "name": "Office"}]})
+
+    report = transfer.import_settings(
+        config.load_settings().data,
+        {"version": 1, "app": "omavpn", "settings": {"profiles": ["Office"]}},
+    )
+
+    assert report["ok"] is True
+    assert report["applied"] == []
+    assert "profiles" in report["skipped"]
+    assert "объект" in report["skipped_reasons"]["profiles"]
+    assert [item["id"] for item in config.load_settings().data["profiles"]] == ["Office"]
+
+
+def test_import_empty_list_still_clears_profiles(sandbox):
+    _saved({"profiles": [{"id": "Office"}]})
+
+    report = transfer.import_settings(
+        config.load_settings().data,
+        {"version": 1, "app": "omavpn", "settings": {"profiles": []}},
+    )
+
+    assert report["ok"] is True
+    assert report["applied"] == ["profiles"]
+    assert config.load_settings().data["profiles"] == []
+
+
+def test_export_with_secrets_includes_subscription_file(sandbox):
+    _saved({})
+    subscription = paths.subscription_path()
+    subscription.parent.mkdir(parents=True, exist_ok=True)
+    subscription.write_text("https://example.invalid/demo\n", encoding="utf-8")
+
+    payload = transfer.export(config.load_settings().data, include_secrets=True)
+
+    assert payload["secrets_included"] is True
+    assert payload["settings"]["subscription_url"] == "https://example.invalid/demo"
+
+    plain = transfer.export(config.load_settings().data)
+    assert "subscription_url" not in plain["settings"]
+    assert "example.invalid" not in json.dumps(plain, ensure_ascii=False)
+
+
+def test_import_with_secrets_writes_subscription_file(sandbox):
+    _saved({})
+
+    report = transfer.import_settings(
+        config.load_settings().data,
+        {
+            "version": 1,
+            "app": "omavpn",
+            "secrets_included": True,
+            "settings": {"subscription_url": "https://example.invalid/demo"},
+        },
+    )
+
+    assert report["ok"] is True
+    assert "subscription_url" in report["applied"]
+    assert paths.subscription_path().read_text(encoding="utf-8").strip() == (
+        "https://example.invalid/demo"
+    )
+
+
+def test_import_rejects_bad_subscription_url(sandbox):
+    _saved({})
+
+    report = transfer.import_settings(
+        config.load_settings().data,
+        {
+            "version": 1,
+            "app": "omavpn",
+            "secrets_included": True,
+            "settings": {"subscription_url": "ftp://example.invalid/demo"},
+        },
+    )
+
+    assert report["ok"] is True
+    assert report["applied"] == []
+    assert "subscription_url" in report["skipped"]
+    assert "http" in report["skipped_reasons"]["subscription_url"]
+    assert not paths.subscription_path().exists()
+
+
 def test_import_skips_bad_type_without_writing(sandbox):
     _saved({"mtu": 1400})
     target = paths.settings_path()

@@ -468,6 +468,28 @@ def test_transfer_export_and_import_via_api(agent):
     assert no_payload["error"]["code"] == -32602
 
 
+def test_transfer_subscription_roundtrip_via_api(agent):
+    subscription = paths.subscription_path()
+    subscription.parent.mkdir(parents=True, exist_ok=True)
+    subscription.write_text("https://example.invalid/demo\n", encoding="utf-8")
+
+    exported = rpc(
+        agent.socket_path, "transfer.export", {"include_secrets": True}
+    )["result"]
+    assert exported["secrets_included"] is True
+    assert exported["settings"]["subscription_url"] == "https://example.invalid/demo"
+
+    subscription.unlink()
+    report = rpc(
+        agent.socket_path, "transfer.import", {"payload": exported}
+    )["result"]
+    assert report["ok"] is True
+    assert "subscription_url" in report["applied"]
+    assert subscription.read_text(encoding="utf-8").strip() == (
+        "https://example.invalid/demo"
+    )
+
+
 def test_wizard_via_api(agent):
     fresh = rpc(agent.socket_path, "wizard.status")["result"]
     assert fresh["ok"] is True and fresh["step"] == "transfer" and fresh["total"] == 8

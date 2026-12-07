@@ -67,7 +67,7 @@ updates, jobs, net, fsm, netmap, degraded`. Секреты (ссылки `vless:
 | `profile.list/template/create/update/delete/apply/remove/active` | профили-наборы доменных маршрутов |
 | `preset.apply {id}`, `preset.state` | 2 сценария + `scenario_snapshot` |
 | `wizard.status/next/back/skip/finish/reset/test` | мастер 8 шагов (strategy не пропустить) |
-| `transfer.export {include_secrets}`, `transfer.import {payload}` | экспорт/импорт с отчётом и бэкапом |
+| `transfer.export {include_secrets}`, `transfer.import {payload}` | экспорт/импорт с отчётом и бэкапом; с `include_secrets=true` переносится и файл подписки |
 
 ### Профили: ответы и коды ошибок
 

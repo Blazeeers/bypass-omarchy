@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import json
+import time
 
-from omavpn_core import history, paths, state as state_mod
+from omavpn_core import activity, history, paths, state as state_mod
 
 NOW = 1_800_000_000.0
 
@@ -147,6 +148,34 @@ def test_summary_without_rows_is_empty(sandbox):
     assert summary["failures"] == 0
 
 
+def test_summary_seeds_first_transition_from_before_window():
+    rows = [
+        {"at": NOW - 86401, "level": "ok", "vpn": "on", "node": "A"},
+        {"at": NOW - 86399, "level": "down", "vpn": "on", "node": "B"},
+    ]
+
+    summary = history.summary(rows=rows, hours=24, now=NOW)
+
+    # Внутри окна одна проверка, но оба перехода — сбой и смена узла — уже
+    # произошли после границы; строка до окна задаёт только исходное состояние.
+    assert summary["checks"] == 1
+    assert summary["bad"] == 1
+    assert summary["failures"] == 1
+    assert summary["switches"] == 1
+
+
+def test_summary_does_not_count_switch_from_disabled_seed():
+    rows = [
+        {"at": NOW - 86401, "level": "ok", "vpn": "off", "node": "A"},
+        {"at": NOW - 86399, "level": "ok", "vpn": "on", "node": "B"},
+    ]
+
+    summary = history.summary(rows=rows, hours=24, now=NOW)
+
+    assert summary["failures"] == 0
+    assert summary["switches"] == 0
+
+
 def test_history_survives_agent_restart(sandbox):
     # Две ok-записи различаются узлом — подпись разная, дедуп их не схлопнет.
     rows_src = [
@@ -242,3 +271,26 @@ def test_real_check_replaces_same_timestamp_legacy_observation(sandbox):
         history.append(_snapshot(checked=NOW - 60), now=NOW + delay)
     summary = history.summary(now=NOW + 1)
     assert (summary["checks"], summary["uptime"]) == (1, 100)
+
+
+def test_daily_summary_keeps_heal_older_than_panel_feed(sandbox):
+    moment = time.time()
+    old = moment - 3 * 3600
+    guard_dir = paths.state_dir().parent / "omavpn-guard"
+    guard_dir.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(old))
+    (guard_dir / "guard.log").write_text(
+        f"{stamp} перезапустил sing-box\n", encoding="utf-8"
+    )
+
+    # Как в state.json: короткая лента панели уже выбросила запись старше 2 ч.
+    short_feed = activity.merge_entries(
+        [{"ts": int(old), "kind": "heal", "text": "перезапустил sing-box"}],
+        [],
+        now=moment,
+    )
+    assert short_feed == []
+
+    report = history.report(activity=short_feed, hours=24, now=moment)
+    assert report["history_summary"]["heals"] == 1
+    assert history.summary(activity=short_feed, hours=24, now=moment)["heals"] == 1
