@@ -266,24 +266,44 @@ for tool in curl python3 tar sha256sum jq ip flock; do
   command -v "$tool" >/dev/null || { echo "Нужен '$tool' в PATH"; exit 1; }
 done
 
-# --- Активный агент: отказ ДО любых изменений --------------------------------
+# --- Активный агент: остановить на время установки ---------------------------
 # Подмена lib/CLI/юнита под работающим процессом оставляет в памяти старый код
-# и делает поведение панели неопределённым. Проверяем до mkdir, скачиваний,
-# setcap и любых записей; перезапуск — решение человека в окно обслуживания,
-# а не установщика.
+# и делает поведение панели неопределённым. Отказывать нельзя: кнопка
+# «обновить» в панели работает именно при живом агенте, и обновление из панели
+# всегда упиралось в этот отказ. Поэтому установщик останавливает юнит сам и
+# поднимает его обратно на выходе (trap EXIT — в том числе при сбое и Ctrl+C).
 AGENT_UNIT_NAME="omavpn-agent.service"
+AGENT_WAS_ACTIVE=0
+agent_restore() {
+  local rc=$?
+  if [ "$AGENT_WAS_ACTIVE" = 1 ]; then
+    # best-effort: код возврата установщика не меняем; повторный start после
+    # штатного запуска агента в конце установки безвреден.
+    systemctl --user start "$AGENT_UNIT_NAME" >/dev/null 2>&1 || \
+      warn "Не удалось вернуть $AGENT_UNIT_NAME — запусти: systemctl --user start $AGENT_UNIT_NAME"
+  fi
+  return "$rc"
+}
+# INT/TERM не порождают EXIT-событие, поэтому гасим их обычным exit: тогда
+# сработает общий trap и агент вернётся.
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap agent_restore EXIT
+if command -v systemctl >/dev/null 2>&1 \
+   && systemctl --user is-active --quiet "$AGENT_UNIT_NAME" 2>/dev/null; then
+  say "Останавливаю агент на время установки…"
+  if ! systemctl --user stop "$AGENT_UNIT_NAME"; then
+    warn "Не удалось остановить $AGENT_UNIT_NAME. Установщик ничего не меняет."
+    warn "Остановите агент вручную и повторите:"
+    warn "  systemctl --user stop $AGENT_UNIT_NAME && ./install.sh"
+    exit 1
+  fi
+  AGENT_WAS_ACTIVE=1
+fi
 # Причина, по которой агент панели не поднялся. Пусто — всё хорошо. Проверяется
 # в конце: если агент не active или status не отвечает, установка не имеет права
 # сказать «Готово».
 AGENT_FAIL=""
-if command -v systemctl >/dev/null 2>&1 \
-   && systemctl --user is-active --quiet "$AGENT_UNIT_NAME" 2>/dev/null; then
-  warn "Служба $AGENT_UNIT_NAME активна. Установщик ничего не меняет."
-  warn "Остановите агент в окно обслуживания и повторите:"
-  warn "  systemctl --user stop $AGENT_UNIT_NAME"
-  warn "После установки запустите вручную: systemctl --user start $AGENT_UNIT_NAME"
-  exit 1
-fi
 # getcap — только чтобы показать выданные caps и подсказать, что записать.
 # Без него (нет libcap) установка не должна отказывать: caps ставятся setcap,
 # а guard умеет жить без getcap и не считает это поломкой.
@@ -449,7 +469,10 @@ if [ -f "$HERE/bin/omavpn-agent" ] && [ -d "$HERE/lib/omavpn_core" ] \
       fi
     done
   }
-  trap tx_cleanup EXIT
+  # tx_cleanup убирает staging; agent_restore возвращает остановленный агент.
+  # Одиночный handler: второй trap на EXIT затёр бы первый. Bash сохраняет
+  # исходный код возврата и после handler'а, поэтому rc установки не меняется.
+  trap 'tx_cleanup; agent_restore' EXIT
   if [ "$UNIT_ACTION" = "install" ]; then
     if ! mkdir -p "$UNIT_DIR"; then
       tx_cleanup
@@ -600,8 +623,8 @@ if [ -f "$HERE/bin/omavpn-agent" ] && [ -d "$HERE/lib/omavpn_core" ] \
 
   if command -v systemctl >/dev/null 2>&1; then
     systemctl --user daemon-reload >/dev/null 2>&1 || true
-    # Ранний гейт уже отклонил активный агент. Повторная проверка — только
-    # чтобы не перезапускать процесс, который подняли параллельно.
+    # Ранний гейт остановил агент, если он был активен. Повторная проверка —
+    # на случай, если процесс подняли параллельно во время установки.
     if systemctl --user is-active --quiet "$AGENT_UNIT_NAME"; then
       # «Активен» ≠ «готов»: у Type=simple сокет открывается позже, а старый
       # процесс мог остаться без нового кода. Проверяем ответ по RPC.

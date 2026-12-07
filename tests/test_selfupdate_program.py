@@ -402,3 +402,71 @@ def test_versions_file_failure_does_not_break_install(tmp_path):
     assert proc.returncode == 0, proc.stderr
     assert "rc:0" in proc.stdout
     assert not target.exists()
+
+
+# --- update_all: отложенный установщик не теряется ---------------------------
+# Кнопка «обновить» в панели зовёт updates.update_all. Для программы агент
+# делегирует CLI, а тот открывает установщик в терминале и отвечает
+# deferred+messages. Раньше общий результат переносил только updated/failed/
+# rolled_back/errors/manual/busy, поэтому панель видела пустой успех и не
+# писала «установщик открыт в терминале».
+def test_update_all_keeps_deferred_and_messages(monkeypatch):
+    from omavpn_core import updater
+
+    monkeypatch.setattr(
+        updater,
+        "check",
+        lambda **kwargs: {"outdated": [], "program": {"outdated": True}, "error": None},
+    )
+    seen: list[str] = []
+
+    def fake_update(name, **kwargs):
+        seen.append(name)
+        return {
+            "ok": True,
+            "deferred": True,
+            "updated": [],
+            "failed": [],
+            "rolled_back": [],
+            "errors": {},
+            "messages": ["установщик открыт в терминале — введи пароль"],
+            "notes": ["zapret2: phase=adopted"],
+        }
+
+    monkeypatch.setattr(updater, "update_component", fake_update)
+
+    result = updater.update_all()
+
+    assert seen == ["program"], result
+    assert result.get("deferred") is True, result
+    assert result["messages"] == ["установщик открыт в терминале — введи пароль"], result
+    assert result["notes"] == ["zapret2: phase=adopted"], result
+    assert result["ok"] is True, "deferred — не сбой, ok остаётся true"
+    assert result["failed"] == [], result
+
+
+def test_update_all_merges_notes_without_duplicates(monkeypatch):
+    from omavpn_core import updater
+
+    monkeypatch.setattr(
+        updater,
+        "check",
+        lambda **kwargs: {"outdated": ["xray-core", "tgws"], "error": None},
+    )
+
+    def fake_update(name, **kwargs):
+        return {
+            "ok": True,
+            "updated": [],
+            "failed": [],
+            "rolled_back": [],
+            "errors": {},
+            "notes": ["одинаковая заметка"],
+        }
+
+    monkeypatch.setattr(updater, "update_component", fake_update)
+
+    result = updater.update_all()
+
+    assert result["notes"] == ["одинаковая заметка"], "notes не должны дублироваться"
+

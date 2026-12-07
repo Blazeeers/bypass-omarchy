@@ -1776,6 +1776,17 @@ def _update_all_locked(
         result["errors"].update(single.get("errors") or {})
         if single.get("manual"):
             result["manual"] = True
+        # deferred/messages раньше терялись: «обновить всё» возвращало пустой
+        # успех, и панель не писала «установщик открыт в терминале». Теперь
+        # отложенное обновление видно в общем результате и не делает ok=false.
+        if single.get("deferred"):
+            result["deferred"] = True
+        if single.get("messages"):
+            result.setdefault("messages", []).extend(single.get("messages") or [])
+        for note in single.get("notes") or []:
+            notes = result.setdefault("notes", [])
+            if note not in notes:
+                notes.append(note)
         if single.get("busy"):
             # Занятый компонент — не успех и не «нечего обновлять»: второй
             # прогон должен увидеть явный отказ, а не ok=true без изменений.
