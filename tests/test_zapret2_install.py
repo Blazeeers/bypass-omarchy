@@ -30,6 +30,7 @@ TOOLS = (
     "bash", "dirname", "basename", "cat", "cp", "mv", "rm", "mkdir",
     "mktemp", "chmod", "chown", "date", "sed", "awk", "grep", "head",
     "tail", "sort", "id", "python3", "sleep", "timeout", "seq", "install",
+    "cmp", "sha256sum",
 )
 
 PACMAN_STUB = r"""#!/bin/sh
@@ -132,6 +133,16 @@ fi
 exit "$Z2_MIGRATE_RC"
 """
 
+# Обновление системной копии стратегии: логируем --update и кладём новый скрипт,
+# как это сделал бы настоящий установщик под root.
+STRATEGY_STUB = r"""#!/bin/sh
+printf 'strategy %s\n' "$*" >> "$Z2_LOG"
+[ "${1:-}" = --update ] || exit 1
+[ -n "${Z2_SRC_STRATEGY:-}" ] || exit 1
+cp "$Z2_SRC_STRATEGY" "$Z2_STRATEGY_BIN"
+exit 0
+"""
+
 
 def _stub(bindir: Path, name: str, text: str) -> None:
     path = bindir / name
@@ -176,7 +187,8 @@ def _world(
     cache = root / "cache"
     units = root / "units"
     nm = root / "nm"
-    for path in (bindir, home, state, cache, units, nm):
+    usrbin = root / "usr-bin"
+    for path in (bindir, home, state, cache, units, nm, usrbin):
         path.mkdir(parents=True, exist_ok=True)
     if legacy:
         z1.mkdir()
@@ -213,6 +225,9 @@ def _world(
 
     migrate = root / "migrate-stub.sh"
     _stub(root, migrate.name, MIGRATE_STUB)
+    strategy = root / "strategy-install-stub.sh"
+    _stub(root, strategy.name, STRATEGY_STUB)
+    system_strategy = usrbin / "zapret2-strategy"
 
     env = {
         "PATH": str(bindir),
@@ -239,6 +254,9 @@ def _world(
         "Z2_MIGRATE_RC": str(migrate_rc),
         "Z2_MIGRATE_BACKUP": migrate_backup,
         "Z2_MIGRATE_ROLLBACK": migrate_rollback,
+        "Z2_STRATEGY_INSTALL": str(strategy),
+        "Z2_STRATEGY_BIN": str(system_strategy),
+        "Z2_SRC_STRATEGY": str(REPO_ROOT / "zapret" / "zapret2-strategy.sh"),
     }
     (root / "tmp").mkdir(exist_ok=True)
     if curl_fail:
@@ -255,7 +273,8 @@ def _world(
         (cache / "zapret2-install.json").write_text(
             json.dumps(user_state), encoding="utf-8")
     return {"root": root, "env": env, "db": db, "log": log, "state": state,
-            "cache": cache, "z2": z2, "z1": z1}
+            "cache": cache, "z2": z2, "z1": z1,
+            "system_strategy": system_strategy}
 
 
 def _run(world: dict, *args: str, timeout: int = 60):
@@ -292,10 +311,36 @@ def _cache(world: dict) -> dict:
 
 def test_managed_zapret2_is_noop(tmp_path: Path):
     world = _world(tmp_path, legacy=True, managed=True, repo=True, sudo_ok=True)
+    # Штатная системная копия уже совпадает с этой версией: обновлять нечего.
+    world["system_strategy"].write_bytes(
+        (REPO_ROOT / "zapret" / "zapret2-strategy.sh").read_bytes())
     done = _run(world)
     assert done.returncode == 0, done.stderr
     assert "уже под управлением" in done.stdout
     assert _calls(world) == [], "при нашем zapret2 нельзя звать пакетный менеджер"
+
+
+def test_managed_zapret2_updates_stale_system_strategy(tmp_path: Path):
+    """Апгрейд управляемой установки: миграции нет, системный скрипт обновлён.
+
+    Регрессия 4.0.6: ранний выход «уже под управлением» оставлял
+    /usr/local/bin/zapret2-strategy от прошлой версии без новой команды status.
+    """
+    world = _world(tmp_path, legacy=True, managed=True, repo=True, sudo_ok=True)
+    world["system_strategy"].write_text(
+        "#!/bin/sh\n# Managed by omavpn zapret2 (старая версия без status)\n",
+        encoding="utf-8")
+    done = _run(world)
+    assert done.returncode == 0, done.stderr
+    assert "системный zapret2-strategy обновлён" in done.stdout
+    calls = _calls(world)
+    assert any(line.startswith("sudo -n bash ") and line.endswith(" --update")
+               for line in calls), calls
+    assert world["system_strategy"].read_bytes() == (
+        REPO_ROOT / "zapret" / "zapret2-strategy.sh").read_bytes()
+    # Миграция и подбор не запускаются.
+    assert not any(line.startswith("migrate") for line in calls)
+    assert not any("zapret2-strategy run" in line for line in calls)
 
 
 def test_managed_marker_with_failed_rollback_preserves_state(tmp_path: Path):

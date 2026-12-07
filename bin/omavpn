@@ -1514,6 +1514,22 @@ def route_entries(over: dict | None = None, rules: tuple | None = None) -> list:
     return sorted(rows, key=lambda row: (row["path"] != "proxy", row["domain"]))
 
 
+def effective_domain_rules(rules: tuple | None = None) -> tuple:
+    """Действующие доменные правила: в ``routing_mode=all`` direct не ставится.
+
+    ``_domain_rules`` возвращает полный набор, включая direct-исключения,
+    которые ``build_singbox`` в режиме all намеренно не пишет (final=proxy
+    обещает весь трафик в туннель). Для ``route list`` и аудита нужен именно
+    действующий набор: иначе один и тот же домен получал proxy в ``routes`` и
+    direct в ``domain_rules``, и аудит выбирал транспорт пробы по неактивному
+    правилу.
+    """
+    rules = _domain_rules() if rules is None else rules
+    if route_final() != "proxy":
+        return rules
+    return tuple((path, group) for path, group in rules if path != "direct")
+
+
 def route_table_text(rows: list) -> str:
     if not rows:
         return "маршруты не заданы"
@@ -1746,14 +1762,69 @@ def _session_off() -> None:
     })
 
 
+def _legacy_refilter(raw) -> bool | None:
+    """Re:filter из файлов до 4.0: bool или ``None``, если ключа нет.
+
+    ``refilter_enabled`` новее ``refilter``, но оба старше
+    ``blocked_list_enabled``. Вызывающий сам решает, что важнее; здесь только
+    разбор значения, чтобы ``on``/``да``/``0`` не считались мусором.
+    """
+    if not isinstance(raw, dict):
+        return None
+    for key in ("refilter_enabled", "refilter"):
+        if key not in raw:
+            continue
+        value = raw[key]
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)):
+            return bool(value)
+        if isinstance(value, str):
+            text = value.strip().lower()
+            if text in ("1", "true", "yes", "on", "да"):
+                return True
+            if text in ("0", "false", "no", "off", "нет"):
+                return False
+    return None
+
+
+def _merge_refilter(modern, legacy) -> bool | None:
+    """Современный и легаси-ключ Re:filter → фактическое значение.
+
+    ``None`` — ключа нет. Если оба есть и расходятся, выключение важнее:
+    фильтр, выключенный в одной версии, не должен включаться после записи
+    другим компонентом.
+    """
+    if legacy is None:
+        return modern
+    if modern is None:
+        return legacy
+    return bool(modern and legacy)
+
+
 def settings() -> dict:
     """Настройки; битый/чужой JSON не повод падать (иначе падает весь status)."""
     data = load_json(SETTINGS, {})
     s = dict(DEFAULT_SETTINGS)
-    if isinstance(data, dict):
-        s.update(data)
-    else:
+    raw = data if isinstance(data, dict) else {}
+    if not isinstance(data, dict):
         warn(f"{SETTINGS}: ожидался объект настроек — беру умолчания")
+    s.update(raw)
+    # Легаси v4.0.5: старый CLI писал `refilter=false` рядом с
+    # `blocked_list_enabled`. Сохраняем фактический выбор и убираем легаси-ключи,
+    # чтобы следующая запись не воскресила включённый фильтр.
+    legacy = _legacy_refilter(raw)
+    if legacy is not None or "refilter" in raw or "refilter_enabled" in raw:
+        modern = (
+            _truthy(raw["blocked_list_enabled"])
+            if "blocked_list_enabled" in raw
+            else None
+        )
+        merged = _merge_refilter(modern, legacy)
+        if merged is not None:
+            s["blocked_list_enabled"] = merged
+    for key in ("refilter", "refilter_enabled"):
+        s.pop(key, None)
     # Наследие установок до 2.1.0: там TUN поднимался с mtu 9000 и стеком mixed
     # (рвалось ~20% TLS к YouTube, mixed ломал туннель). Правим при чтении и
     # ничего не пишем: файл настроек остаётся как есть, установка идемпотентна.
@@ -2303,15 +2374,21 @@ def refilter_enabled() -> bool:
     """Re:filter включён? Настройка — `blocked_list_enabled` (v2).
 
     В settings.json до 4.0 лежал булев `refilter` (и промежуточный
-    `refilter_enabled`). Читаем легаси только если нового ключа в файле нет:
-    умолчание из DEFAULT_SETTINGS иначе маскировало бы явный `false`, и
-    выключенный фильтр включался бы сам после переустановки.
+    `refilter_enabled`). Пока легаси-ключ есть в файле, он участвует в выборе:
+    старый CLI писал его позже, чем `blocked_list_enabled`, а при расхождении
+    «выключено» важнее. После первой записи новой версией легаси-ключей уже
+    нет, и работает только новый ключ.
     """
     raw = load_json(SETTINGS, {})
-    if isinstance(raw, dict):
-        for key in ("blocked_list_enabled", "refilter_enabled", "refilter"):
-            if key in raw:
-                return _truthy(raw[key])
+    legacy = _legacy_refilter(raw)
+    modern = (
+        _truthy(raw["blocked_list_enabled"])
+        if isinstance(raw, dict) and "blocked_list_enabled" in raw
+        else None
+    )
+    merged = _merge_refilter(modern, legacy)
+    if merged is not None:
+        return merged
     return _truthy(DEFAULT_SETTINGS["blocked_list_enabled"])
 
 
@@ -5731,11 +5808,19 @@ def main(argv: list) -> int:
                 confirmed = youtube_confirmed()
                 rules = _domain_rules(over, confirmed)
                 rows = route_entries(rules=rules)
+                active_rules = effective_domain_rules(rules)
+                suppressed = ([row[0] for path, group in rules
+                               if path == "direct" for row in group]
+                              if route_final() == "proxy" else [])
                 emit({"ok": True, "file": str(ROUTE_OVERRIDES_FILE),
                       "overrides": [{"domain": dom, **ent} for dom, ent in over.items()],
                       "youtube_confirmed": confirmed,
+                      # Только действующие правила: direct-группы подавлены
+                      # генератором лишь в routing_mode=all (см.
+                      # effective_domain_rules).
                       "domain_rules": [(path, [row[0] for row in group])
-                                       for path, group in rules if group],
+                                       for path, group in active_rules if group],
+                      "suppressed_direct": suppressed,
                       # списки «всегда» нужны аудиту маршрутов: он не имеет права
                       # уводить их на противоположный путь (см. docs/route-audit.md)
                       "always_direct": list(ALWAYS_DIRECT_DOMAINS),

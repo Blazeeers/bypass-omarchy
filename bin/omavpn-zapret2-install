@@ -70,6 +70,8 @@ Z2_PKEXEC="${Z2_PKEXEC:-pkexec}"
 Z2_TERMINAL="${Z2_TERMINAL:-}"
 Z2_CURL="${Z2_CURL:-curl}"
 Z2_MIGRATE="${Z2_MIGRATE:-${OMAVPN_ZAPRET2_MIGRATE:-$ZAPRET_SRC/zapret2-migrate.sh}}"
+Z2_STRATEGY_INSTALL="${Z2_STRATEGY_INSTALL:-$ZAPRET_SRC/zapret2-strategy-install.sh}"
+Z2_STRATEGY_BIN="${Z2_STRATEGY_BIN:-/usr/local/bin/zapret2-strategy}"
 Z2_UPSTREAM_TIMEOUT="${Z2_UPSTREAM_TIMEOUT:-12}"
 Z2_UPSTREAM_API="${Z2_UPSTREAM_API:-https://api.github.com/repos/bol-van/zapret2/releases/latest}"
 Z2_EUID="${Z2_EUID:-$(id -u 2>/dev/null || echo 1)}"
@@ -276,6 +278,25 @@ run_migrator() { # $@ — дополнительные флаги миграто
   return 99
 }
 
+# Обновление штатной системной копии zapret2-strategy без миграции: только
+# файлы, без запуска подбора и без изменения состояния таймера. Права — те же,
+# что у мигратора; 99 — root недоступен.
+run_strategy_update() {
+  if [ "$Z2_EUID" -eq 0 ]; then
+    bash "$Z2_STRATEGY_INSTALL" --update
+    return
+  fi
+  if "$Z2_SUDO" -n true >/dev/null 2>&1; then
+    "$Z2_SUDO" -n bash "$Z2_STRATEGY_INSTALL" --update
+    return
+  fi
+  if command -v "$Z2_PKEXEC" >/dev/null 2>&1; then
+    "$Z2_PKEXEC" bash "$Z2_STRATEGY_INSTALL" --update
+    return
+  fi
+  return 99
+}
+
 # --- авто-режим -------------------------------------------------------------
 
 # Прерванная fresh-установка: пакет поставили мы, /opt/zapret2 на месте, а
@@ -303,7 +324,26 @@ cmd_run() {
       exit 5
     fi
     z2_user_note_success || true
-    note "уже под управлением omavpn"
+    # Управляемый zapret2 уже настроен — миграцию и подбор не повторяем, но
+    # системную копию скрипта обновляем: иначе после апгрейда /usr/local/bin
+    # остаётся от прошлой версии (так и терялась команда status в 4.0.6).
+    if [ ! -f "$Z2_STRATEGY_INSTALL" ] || [ ! -f "$ZAPRET_SRC/zapret2-strategy.sh" ]; then
+      note "уже под управлением omavpn; нет установщика стратегии для обновления"
+      exit 0
+    fi
+    if [ -f "$Z2_STRATEGY_BIN" ] &&
+       cmp -s "$ZAPRET_SRC/zapret2-strategy.sh" "$Z2_STRATEGY_BIN"; then
+      note "уже под управлением omavpn; системный zapret2-strategy актуален"
+      exit 0
+    fi
+    urc=0
+    run_strategy_update || urc=$?
+    case "$urc" in
+      0) note "уже под управлением omavpn; системный zapret2-strategy обновлён" ;;
+      2) note "уже под управлением omavpn; zapret2-strategy изменён вручную — не трогал" ;;
+      99) note "уже под управлением omavpn; нужен root для обновления zapret2-strategy" ;;
+      *) note "уже под управлением omavpn; zapret2-strategy не обновлён (код $urc)" ;;
+    esac
     exit 0
   fi
   if z2_foreign; then

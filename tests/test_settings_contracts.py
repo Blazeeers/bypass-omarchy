@@ -7,13 +7,14 @@
 
 import importlib.machinery
 import importlib.util
+import json
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
-from omavpn_core import profiles
+from omavpn_core import config, paths, profiles
 from omavpn_core.api import Api
 
 
@@ -89,3 +90,38 @@ def test_profile_apply_preserves_concurrent_cli_setting(sandbox, cli, monkeypatc
     monkeypatch.setattr(profiles, "_route_set", set_route)
     assert api.call("profile.apply", {"id": profile["id"]})["ok"]
     assert cli.settings()["strict_route"] is True
+
+
+def _write_raw_settings(root, payload: dict) -> None:
+    path = paths.settings_path(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+
+def test_v405_disabled_refilter_survives_upgrade(sandbox, cli):
+    """Файл 4.0.5: тема включила блок-лист, старый CLI его выключил.
+
+    На v4.0.6 копия сырых ключей затирала `refilter=false`, и фильтр включался
+    сам. После миграции и записи другим компонентом выбор обязан остаться «выкл».
+    """
+    _write_raw_settings(sandbox, {
+        "theme": "auto", "blocked_list_enabled": True, "refilter": False,
+    })
+    assert config.load_settings(sandbox).data["blocked_list_enabled"] is False
+    assert Api(sandbox).call("theme.set", {"value": "dark"})["ok"]
+    assert cli.refilter_enabled() is False
+    cli.set_settings(strict_route=True)
+    assert cli.refilter_enabled() is False
+    disk = json.loads(paths.settings_path(sandbox).read_text(encoding="utf-8"))
+    assert disk["blocked_list_enabled"] is False
+    assert "refilter" not in disk
+
+
+def test_v405_refilter_only_survives_unrelated_write(sandbox, cli):
+    """Только `refilter=false`: запись strict_route не должна добавить true."""
+    _write_raw_settings(sandbox, {"refilter": False})
+    cli.set_settings(strict_route=True)
+    assert cli.refilter_enabled() is False
+    disk = json.loads(paths.settings_path(sandbox).read_text(encoding="utf-8"))
+    assert disk["blocked_list_enabled"] is False
+    assert "refilter" not in disk

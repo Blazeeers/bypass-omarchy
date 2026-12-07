@@ -300,7 +300,11 @@ Item {
         root.loadError = String(result.error || "сценарий не применён")
         return
       }
-      root.notice = "сценарий «" + root.presetTitle(id) + "» применён"
+      var pending = !!(result && (result.pending_apply === true
+                                  || result.requires_restart === true))
+      root.notice = pending
+        ? "сценарий «" + root.presetTitle(id) + "» сохранён, применится при перезапуске VPN"
+        : "сценарий «" + root.presetTitle(id) + "» применён"
       // Значения придут из свежего preset.state, локальные правки поверх — нет.
       root.values = ({})
       root.loadPresetState()
