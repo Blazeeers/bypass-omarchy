@@ -5536,7 +5536,9 @@ def main(argv: list) -> int:
 
     sub.add_parser("update", help="обновить подписку")
     sub.add_parser("profiles", help="список профилей")
-    sub.add_parser("nodes", help="ноды текущего профиля")
+    snodes = sub.add_parser("nodes", help="ноды профиля")
+    snodes.add_argument("--profile-index", type=int, default=None,
+                        help="профиль (по умолчанию текущий)")
     sub.add_parser("status", help="текущий статус")
     son = sub.add_parser("on", help="подключить")
     # Условный старт для локального восстановления: только если сессия ещё
@@ -5692,8 +5694,13 @@ def main(argv: list) -> int:
             emit({"ok": True, "profiles": pro},
                  "\n".join(f"{x['index']}: {x['name']} ({x['node_count']})" for x in pro))
         elif args.cmd == "nodes":
-            nd = nodes(settings_profile())
-            emit({"ok": True, "nodes": nd},
+            # Индекс проверяется ДО чтения нод: иначе `nodes --profile-index 99`
+            # молча отдавал пустой список вместо понятной ошибки.
+            idx = (args.profile_index if args.profile_index is not None
+                   else settings_profile())
+            idx = check_profile(idx)
+            nd = nodes(idx)
+            emit({"ok": True, "profile_index": idx, "nodes": nd},
                  "\n".join(f"{x['index']}: {x['tag']} · {x['detail']}" for x in nd))
         elif args.cmd == "status":
             st = status()

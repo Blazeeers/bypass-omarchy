@@ -27,6 +27,7 @@ import copy
 import hashlib
 import json
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -132,6 +133,9 @@ def _version_key(text: str) -> tuple[int, ...] | None:
 
     ``v``, регистр и хвостовые нули не важны: ``xray version`` печатает
     «26.3.27», тег релиза — «v26.3.27», версия из манифеста — «1.11.2.0».
+    Ядра печатают версию не с начала строки («Xray 26.3.27 (…»,
+    «sing-box version 1.14.1»), поэтому при неудаче разбора с начала
+    ищем первое похожее на версию число в любом месте строки.
     """
     value = str(text or "").strip()
     if value[:1] in ("v", "V"):
@@ -147,7 +151,12 @@ def _version_key(text: str) -> tuple[int, ...] | None:
             break
         parts.append(int(digits))
     if not parts:
-        return None
+        # «Xray 26.3.27 (test)»: разбор с начала упирается в слово — берём
+        # первую версию из строки (минимум одна точка, чтобы не поймать «64»).
+        match = re.search(r"\d+(?:\.\d+)+", value)
+        if match is None:
+            return None
+        parts = [int(piece) for piece in match.group(0).split(".")]
     while len(parts) > 1 and parts[-1] == 0:
         parts.pop()
     return tuple(parts)
@@ -534,16 +543,95 @@ def _is_archive(asset: dict) -> bool:
     return content_type in _ARCHIVE_TYPES or name.endswith(_ARCHIVE_EXT)
 
 
+#: Токен имени ассета → семейство архитектур. Имя делим по не-буквам/цифрам,
+#: поэтому «Xray-linux-arm64-v8a» даёт токен ``arm64``, а не «64» внутри него.
+_ARCH_TOKENS: dict[str, str] = {
+    "x86_64": "x86_64",
+    "amd64": "x86_64",
+    "x64": "x86_64",
+    "64": "x86_64",
+    "64bit": "x86_64",
+    "x86": "x86",
+    "i386": "x86",
+    "i486": "x86",
+    "i586": "x86",
+    "i686": "x86",
+    "386": "x86",
+    "32": "x86",
+    "32bit": "x86",
+    "arm64": "arm64",
+    "aarch64": "arm64",
+    "v8a": "arm64",
+    "armv7": "arm32",
+    "armv7l": "arm32",
+    "armv6": "arm32",
+    "armv6l": "arm32",
+    "arm32": "arm32",
+    "arm": "arm32",
+    "mips": "mips",
+    "mipsle": "mips",
+    "mipsel": "mips",
+    "mips64": "mips",
+    "mips64le": "mips",
+    "s390x": "s390x",
+    "riscv64": "riscv",
+    "rv64": "riscv",
+    "loong64": "loong",
+    "loongarch64": "loong",
+    "ppc64": "ppc",
+    "ppc64le": "ppc",
+    "powerpc": "ppc",
+}
+
+
+def _asset_arch(name: str) -> str | None:
+    """Архитектура из имени ассета; ``None`` — имени без арх-токена.
+
+    Ассеты zapret2 (``zapret2-v1.0.8.tar.gz``) архитектурно-нейтральны —
+    для них ``None``, и выбор остаётся прежним. Число после точки — кусок
+    версии (``tool-1.0.64.zip``), а не архитектура.
+    """
+    for match in re.finditer(r"([^a-z0-9]*)([a-z0-9]+)", name.lower()):
+        separator, token = match.group(1), match.group(2)
+        if token.isdigit() and separator.endswith("."):
+            continue
+        if token in _ARCH_TOKENS:
+            return _ARCH_TOKENS[token]
+    return None
+
+
+def _machine_arch() -> str:
+    """Семейство архитектур текущей машины (для выбора ассета).
+
+    Незнакомое имя — разумный дефолт ``x86_64``: так на обычном десктопе
+    выбирается рабочая сборка, а не случайная.
+    """
+    machine = platform.machine().strip().lower()
+    if machine in {"x86_64", "amd64", "x64"}:
+        return "x86_64"
+    if machine in {"aarch64", "arm64", "armv8", "armv8l"}:
+        return "arm64"
+    if machine in {"i386", "i486", "i586", "i686", "x86", "i86pc"}:
+        return "x86"
+    if machine.startswith("arm"):
+        return "arm32"
+    if machine.startswith(("mips", "s390x", "riscv", "ppc", "powerpc", "loong")):
+        return _ARCH_TOKENS.get(machine.split("_")[0], "x86_64")
+    return "x86_64"
+
+
 def _pick_asset(assets: Any) -> tuple[str, str]:
     """Выбрать подходящий ассет релиза → ``(url, sha256)``.
 
-    Берём именно архив под нашу платформу, а не ``sha256sum.txt`` и не
-    сборки для других систем. Иначе установка падает на распаковке txt или
-    ставит бинарь чужой архитектуры. Логика устойчива к тому, что раньше
-    брался «первый ассет с digest».
+    Берём именно архив под нашу платформу и архитектуру, а не
+    ``sha256sum.txt`` и не сборки для других систем/арх: у Xray-core все
+    архивы linux-*, и без учёта ``platform.machine()`` ничью решал порядок
+    (выбирался ``Xray-linux-32.zip``). Ассет без арх-токена (zapret2)
+    архитектурно-нейтрален и оценивается как раньше.
     """
     if not isinstance(assets, list):
         return "", ""
+    target_arch = _machine_arch()
     best: dict | None = None
     best_score = -10**9
     for asset in assets:
@@ -563,6 +651,9 @@ def _pick_asset(assets: Any) -> tuple[str, str]:
             "freebsd", "openbsd", "bsd", "armv7", "mips", "mipsel",
         )):
             score -= 50
+        arch = _asset_arch(name)
+        if arch is not None:
+            score += 8 if arch == target_arch else -30
         if score > best_score:
             best_score = score
             best = asset

@@ -16,13 +16,19 @@ _HERE="$(cd "$(dirname "$0")" && pwd)"
 . "$_HERE/zapret-env.sh"
 . "$_HERE/zapret2-wan.sh"
 
+# -h/--help — до проверки root: справка не должна требовать sudo.
+case "${1:-}" in
+  -h|--help)
+    sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+    exit 0 ;;
+esac
+
 [ "$(id -u)" -eq 0 ] || { echo "Запусти через sudo: sudo bash $0"; exit 1; }
 
 UPDATE_ONLY=0
 for arg in "$@"; do
   case "$arg" in
     --update|--files-only) UPDATE_ONLY=1 ;;
-    -h|--help) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "Неизвестный аргумент: $arg" >&2; exit 2 ;;
   esac
 done

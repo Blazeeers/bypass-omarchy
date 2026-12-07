@@ -3482,6 +3482,10 @@ def main() -> int:
     ap.add_argument("--route-audit-recheck", action="store_true",
                     help="перепроверить оверрайды старше суток (вернуть домен на direct)")
     args = ap.parse_args()
+    # --migrate без плана миграции молча ничего не делал: пользователь думал,
+    # что переход выполнен. Правая пара — только --zapret2-migrate [--migrate].
+    if args.migrate and not args.zapret2_migrate:
+        ap.error("--migrate работает только вместе с --zapret2-migrate")
     if args.vpn:
         app, cli = resolve_cli()
         print(json.dumps(vpn_info(app, cli), ensure_ascii=False))

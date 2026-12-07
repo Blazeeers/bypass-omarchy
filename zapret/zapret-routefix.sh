@@ -36,6 +36,7 @@ clear() {
 }
 
 case "${1:-apply}" in
+  -h|--help) echo "Использование: $0 {apply|clear|status}"; exit 0 ;;
   apply) apply ;;
   clear) clear ;;
   status) ip rule show | grep -E "fwmark 0x(40000000|20000000)/" || echo "routefix: правил нет" ;;

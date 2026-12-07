@@ -459,8 +459,9 @@ def test_versions_file_written_from_disk_state(tmp_path):
     assert target.is_file(), proc.stderr
     data = json.loads(target.read_text(encoding="utf-8"))
     assert data["program"] == "4.0.2"
-    assert data["xray-core"].startswith("Xray 26.3.27")
-    assert data["sing-box"].startswith("sing-box version 1.14.1")
+    # Версии ядер нормализованы: в снимке только число, без «Xray …»/«version».
+    assert data["xray-core"] == "26.3.27"
+    assert data["sing-box"] == "1.14.1"
     assert data["tgws"] == "1.2.3"
     assert data["zapret"] == "1.0.8-1"
 

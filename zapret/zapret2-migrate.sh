@@ -607,6 +607,9 @@ done
 set -- "${args[@]}"
 
 case "${1:-}" in
+  -h|--help)
+    sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'
+    exit 0 ;;
   --plan)
     [ "$#" -eq 1 ] || die "использование: $0 --plan"
     cmd_plan ;;

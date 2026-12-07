@@ -14,6 +14,13 @@ _HERE="$(cd "$(dirname "$0")" && pwd)"
 . "$_HERE/zapret-env.sh"
 . "$_HERE/zapret2-wan.sh"
 
+# -h/--help — до проверки root и до любых изменений конфига.
+case "${1:-}" in
+  -h|--help)
+    sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'
+    exit 0 ;;
+esac
+
 if [ "$(id -u)" -ne 0 ]; then
   echo "Запусти через sudo: sudo bash $0"
   exit 1

@@ -529,9 +529,6 @@ scan_and_apply() { # $1 netkey
 run() { # $1 = force|normal
   local force="${1:-normal}" key cache_opt age status
   need_root "run"
-  # Проверка видео в verify_direct идёт через yt-dlp: без него автоподбор не
-  # может подтвердить стратегию реальным потоком YouTube. Ставит пакет человек.
-  command -v yt-dlp >/dev/null 2>&1 || die "не найден yt-dlp: без него нельзя проверить видео YouTube; установите: sudo pacman -S yt-dlp"
   if zapret2_managed "$CFG"; then
     # Старый код оставлял признак только в config. Дозаписываем marker-файл:
     # иначе следующее обновление пакета сотрёт метку и конфиг станет «чужим».
@@ -548,6 +545,11 @@ run() { # $1 = force|normal
     log "нет физического WAN — фильтр не запускаю"
     exit 0
   fi
+  # Проверка видео в verify_direct идёт через yt-dlp: без него автоподбор не
+  # может подтвердить стратегию реальным потоком YouTube. Ставит пакет человек.
+  # Проверяем после ветки «нет WAN»: без сети останавливать фильтр можно и без
+  # yt-dlp, иначе таймер падал с ошибкой вместо нормального выхода.
+  command -v yt-dlp >/dev/null 2>&1 || die "не найден yt-dlp: без него нельзя проверить видео YouTube; установите: sudo pacman -S yt-dlp"
   [ -x "$BLOCKCHECK" ] || die "нет $BLOCKCHECK (zapret2 не установлен?)"
   NETWORK="$(network_identity)" || die "не удалось определить текущую сеть"
   key="${NETWORK%%$'\n'*}"
@@ -606,6 +608,9 @@ run() { # $1 = force|normal
 }
 
 case "${1:-run}" in
+  -h|--help)
+    sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'
+    exit 0 ;;
   run)
     run normal
     ;;

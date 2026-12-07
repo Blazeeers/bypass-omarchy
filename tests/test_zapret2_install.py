@@ -309,15 +309,19 @@ def _cache(world: dict) -> dict:
 
 # --- пропуски ---------------------------------------------------------------
 
-def test_managed_zapret2_is_noop(tmp_path: Path):
+def test_managed_zapret2_syncs_without_package_manager(tmp_path: Path):
     world = _world(tmp_path, legacy=True, managed=True, repo=True, sudo_ok=True)
-    # Штатная системная копия уже совпадает с этой версией: обновлять нечего.
+    # Штатная системная копия уже совпадает с этой версией.
     world["system_strategy"].write_bytes(
         (REPO_ROOT / "zapret" / "zapret2-strategy.sh").read_bytes())
     done = _run(world)
     assert done.returncode == 0, done.stderr
     assert "уже под управлением" in done.stdout
-    assert _calls(world) == [], "при нашем zapret2 нельзя звать пакетный менеджер"
+    calls = _calls(world)
+    # Регрессия 4.0.8: ранний выход по совпадению одного zapret2-strategy.sh
+    # не дозаписывал env/wan/юниты. Установщик идемпотентен — зовём всегда.
+    assert "strategy --update" in calls, calls
+    assert not any("-S " in line for line in calls), "пакетный менеджер не нужен"
 
 
 def test_managed_zapret2_updates_stale_system_strategy(tmp_path: Path):
@@ -332,7 +336,7 @@ def test_managed_zapret2_updates_stale_system_strategy(tmp_path: Path):
         encoding="utf-8")
     done = _run(world)
     assert done.returncode == 0, done.stderr
-    assert "системный zapret2-strategy обновлён" in done.stdout
+    assert "системные файлы zapret2-strategy синхронизированы" in done.stdout
     calls = _calls(world)
     assert any(line.startswith("sudo -n bash ") and line.endswith(" --update")
                for line in calls), calls

@@ -512,7 +512,15 @@ class Api:
         except Exception as exc:  # noqa: BLE001
             note("vpn", False, f"{type(exc).__name__}: {exc}")
 
-        # 4. Автозапуск при входе.
+        # 4. Автозапуск и закрытие мастера — только если обязательные шаги прошли.
+        critical = {"preset", "vpn", "autoconnect"}
+        critical_ok = all(s["ok"] for s in steps if s["id"] in ("preset", "vpn"))
+        if not critical_ok:
+            return {
+                "ok": False,
+                "steps": steps,
+                "wizard": wizard.status(state.load_state(self.root)),
+            }
         try:
             with config.settings_lock(self.root):
                 settings = config.load_settings(self.root).data
@@ -521,13 +529,20 @@ class Api:
             note("autoconnect", True, "включён")
         except Exception as exc:  # noqa: BLE001
             note("autoconnect", False, f"{type(exc).__name__}: {exc}")
+        if not steps[-1]["ok"]:
+            # Автозапуск — обязательный шаг настройки: без него мастер не
+            # закрываем, иначе пользователь останется без автозапуска и без
+            # возможности повторить.
+            return {
+                "ok": False,
+                "steps": steps,
+                "wizard": wizard.status(state.load_state(self.root)),
+            }
 
         # 5. Закрыть мастер.
         current = state.load_state(self.root)
         report = wizard.finish(current)
         state.save_state(current, self.root)
-
-        critical = {"preset", "vpn", "autoconnect"}
         ok = all(s["ok"] for s in steps if s["id"] in critical)
         return {"ok": ok, "steps": steps, "wizard": report}
 
@@ -697,7 +712,13 @@ class Api:
         plan = self._wizard_dpi_plan()
         if plan["status"] != "manual":
             return {"ok": False, "detail": plan["detail"], "plan": plan}
-        release = plan["release"]
+        release = plan.get("release")
+        if not isinstance(release, dict):
+            return {
+                "ok": False,
+                "detail": plan.get("detail") or "Релиз ещё не определён — повторите проверку плана",
+                "plan": plan,
+            }
         if tag != release["tag"] or digest != release["sha256"]:
             return {"ok": False, "detail": "Релиз изменился. Проверьте новый план.",
                     "plan": plan}
@@ -1459,6 +1480,18 @@ class Api:
 
     def call(self, method: Any, params: Any = None) -> Any:
         """Выполнить метод. Ошибки — :class:`RpcError`."""
+        try:
+            return self._call_impl(method, params)
+        except RpcError:
+            raise
+        except OSError as exc:
+            raise RpcError(
+                ERROR_CODES["internal"],
+                f"не удалось записать настройки: {type(exc).__name__}: {exc}",
+            ) from None
+
+    def _call_impl(self, method: Any, params: Any = None) -> Any:
+        """Выполнить метод. Ошибки — :class:`RpcError`."""
         if not isinstance(method, str) or not method:
             raise RpcError(ERROR_CODES["invalid_request"], "метод должен быть строкой")
         if params is None:
@@ -1779,7 +1812,7 @@ class JsonRpcServer:
                 f"internal error: {type(exc).__name__}: {exc}",
             )
             return
-        if request_id is not None:
+        if "id" in request:
             self._send(conn, {"jsonrpc": "2.0", "id": request_id, "result": result})
 
     def _serve_events(self, conn: socket.socket, request: dict[str, Any]) -> None:

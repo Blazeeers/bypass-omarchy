@@ -9,6 +9,13 @@ _HERE="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=/dev/null
 [ -f "$_HERE/zapret-env.sh" ] && . "$_HERE/zapret-env.sh"
 
+# -h/--help — до проверки root и до любых изменений.
+case "${1:-}" in
+  -h|--help)
+    sed -n '2,5p' "$0" | sed 's/^# \{0,1\}//'
+    exit 0 ;;
+esac
+
 if [ "$(id -u)" -ne 0 ]; then
   echo "Запусти через sudo: sudo bash $0 [quick|standard|force]"
   exit 1

@@ -1282,6 +1282,17 @@ def package_version():
     return parts[1] if len(parts) > 1 else ""
 
 
+def version_number(text):
+    """Только число версии из вывода ядра.
+
+    xray печатает «Xray 26.3.27 (…», sing-box — «sing-box version 1.14.1»;
+    в снимке должно лежать «26.3.27»/«1.14.1», иначе updater видит строку
+    без версии в начале. Если числа нет — пишем строку как есть.
+    """
+    match = re.search(r"\d+(?:\.\d+)+", text or "")
+    return match.group(0) if match else (text or "").strip()
+
+
 def tgws_version():
     try:
         with open(os.path.join(home, ".local", "share", "tgwsproxy", "version"),
@@ -1293,8 +1304,8 @@ def tgws_version():
 
 versions = {
     "program": module_version(init_py),
-    "xray-core": first_line([os.path.join(bin_dir, "xray"), "version"]),
-    "sing-box": first_line([os.path.join(bin_dir, "sing-box"), "version"]),
+    "xray-core": version_number(first_line([os.path.join(bin_dir, "xray"), "version"])),
+    "sing-box": version_number(first_line([os.path.join(bin_dir, "sing-box"), "version"])),
     "tgws": tgws_version(),
     "zapret": package_version(),
 }

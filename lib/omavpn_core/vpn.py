@@ -308,13 +308,15 @@ def nodes(
     path: str | os.PathLike[str] | None = None,
     timeout: float = DEFAULT_TIMEOUT,
 ) -> dict[str, Any]:
-    """Серверы профиля: ``omavpn --json nodes``.
+    """Серверы профиля: ``omavpn --json nodes [--profile-index N]``.
 
-    CLI отдаёт серверы *текущего* профиля и не принимает индекс (смена
-    профиля — действие). Поэтому ``profile_index`` здесь только справочно:
-    он попадает в ответ и не сравнивается с текущим.
+    Без ``profile_index`` — серверы текущего профиля; с индексом CLI отдаёт
+    серверы указанного профиля (индекс не меняет настройки).
     """
-    data, error = _call_json(["--json", "nodes"], timeout, path=path)
+    args = ["--json", "nodes"]
+    if profile_index is not None:
+        args.extend(["--profile-index", str(_int(profile_index))])
+    data, error = _call_json(args, timeout, path=path)
     if data is None:
         return {"ok": False, "nodes": [], "error": error}
     items = [

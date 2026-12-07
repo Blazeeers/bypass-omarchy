@@ -105,7 +105,7 @@ def test_nodes_normalized(monkeypatch):
         {"index": 0, "name": "de-1", "detail": "DE · 443"},
         {"index": 1, "name": "de-2"},
     ]
-    assert fake.calls == [["--json", "nodes"]]
+    assert fake.calls == [["--json", "nodes", "--profile-index", "2"]]
 
 
 def test_probe_normalized_with_best_and_progress(monkeypatch):

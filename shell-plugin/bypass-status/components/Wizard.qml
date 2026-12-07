@@ -66,9 +66,14 @@ Item {
   function checkDpi(prepare) {
     if (root.busy || root.done || root.preview) return
     root.dpiConfirm = ""
+    var rel = (root.dpiPlan && root.dpiPlan.release
+               && typeof root.dpiPlan.release === "object") ? root.dpiPlan.release : null
+    if (prepare && !rel) {
+      root.dpiStatus = "Релиз ещё не определён — сначала проверьте план"
+      return
+    }
     var method = prepare ? "wizard.dpi_prepare" : "wizard.dpi_plan"
-    var args = prepare ? {confirm: true, tag: root.dpiPlan.release.tag,
-                          sha256: root.dpiPlan.release.sha256} : {}
+    var args = prepare ? {confirm: true, tag: rel.tag, sha256: rel.sha256} : {}
     var request = ++root.dpiRequest
     root.busy = true
     root.dpiStatus = prepare ? "Скачиваю архив и проверяю SHA-256…" : "Проверяю службы и релиз…"
@@ -401,6 +406,7 @@ Item {
         Rectangle {
           // Ручной фолбэк: только когда авто-путь недоступен.
           visible: !root.done && root.dpiPlan !== null && root.dpiPlan.status === "manual"
+                   && root.dpiPlan.release !== undefined && root.dpiPlan.release !== null
                    && !root.dpiAuto && root.dpiArchive === ""
           width: parent.width; height: Style.space(36)
           radius: Style.cornerRadius > 0 ? Style.space(8) : 0

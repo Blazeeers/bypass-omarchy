@@ -950,6 +950,13 @@ main() {
   if [ "${ZAPRET_AUTOTUNE_SOURCE:-0}" = 1 ]; then
     return 0 2>/dev/null || exit 0
   fi
+  # -h/--help — до проверки root: под обычным пользователем справка обязана
+  # печататься и выходить с кодом 0.
+  case "${1:-}" in
+    -h|--help)
+      sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'
+      exit 0 ;;
+  esac
   if [ "$(id -u)" -ne 0 ]; then
     echo "zapret-autotune: нужен root (sudo zapret-autotune ${1:-run})" >&2
     exit 1

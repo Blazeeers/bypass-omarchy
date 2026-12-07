@@ -301,7 +301,9 @@ def save_state(
 def merge_intent(state: dict[str, Any], settings: dict[str, Any]) -> dict[str, Any]:
     """Заполнить ``state["intent"]`` из настроек (декларация → намерение)."""
     source = normalize_settings(settings)
-    intent = state.setdefault("intent", {})
+    current = state.get("intent")
+    intent = current if isinstance(current, dict) else {}
+    state["intent"] = intent
     intent.update(
         {
             "desired": source["desired_mode"],

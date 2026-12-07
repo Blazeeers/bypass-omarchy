@@ -331,15 +331,14 @@ cmd_run() {
       note "уже под управлением omavpn; нет установщика стратегии для обновления"
       exit 0
     fi
-    if [ -f "$Z2_STRATEGY_BIN" ] &&
-       cmp -s "$ZAPRET_SRC/zapret2-strategy.sh" "$Z2_STRATEGY_BIN"; then
-      note "уже под управлением omavpn; системный zapret2-strategy актуален"
-      exit 0
-    fi
+    # --update идемпотентен: обновляет только изменившиеся файлы. Раньше здесь
+    # был ранний выход по совпадению одного zapret2-strategy.sh, и env/wan,
+    # юниты и NM-хук оставались от прошлой версии (или не появлялись вовсе).
+    # Поэтому установщик стратегии зовём всегда, когда установка управляемая.
     urc=0
     run_strategy_update || urc=$?
     case "$urc" in
-      0) note "уже под управлением omavpn; системный zapret2-strategy обновлён" ;;
+      0) note "уже под управлением omavpn; системные файлы zapret2-strategy синхронизированы" ;;
       2) note "уже под управлением omavpn; zapret2-strategy изменён вручную — не трогал" ;;
       99) note "уже под управлением omavpn; нужен root для обновления zapret2-strategy" ;;
       *) note "уже под управлением omavpn; zapret2-strategy не обновлён (код $urc)" ;;

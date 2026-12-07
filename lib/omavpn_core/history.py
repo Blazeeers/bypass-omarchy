@@ -237,6 +237,8 @@ def report(
 
 
 def _activity_heals(activity: Any, cutoff: float) -> int:
+    if not isinstance(activity, list):
+        return 0
     count = 0
     for entry in activity or []:
         if not isinstance(entry, dict):
