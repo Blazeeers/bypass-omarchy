@@ -124,8 +124,12 @@ Item {
         root.notice = String(result.error || "сценарий не применён")
         return
       }
+      var pending = !!(result && (result.pending_apply === true
+                                  || result.requires_restart === true))
       root.active = { id: String(id), active: true, changed: false, changed_keys: [] }
-      root.notice = "сценарий «" + root.presetTitle(root.find(id)) + "» применён"
+      root.notice = pending
+        ? "сценарий «" + root.presetTitle(root.find(id)) + "» сохранён, применится при перезапуске VPN"
+        : "сценарий «" + root.presetTitle(root.find(id)) + "» применён"
     })
   }
 

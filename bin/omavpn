@@ -5809,15 +5809,18 @@ def main(argv: list) -> int:
                 rules = _domain_rules(over, confirmed)
                 rows = route_entries(rules=rules)
                 active_rules = effective_domain_rules(rules)
+                suppressed = ([row[0] for path, group in rules
+                               if path == "direct" for row in group]
+                              if route_final() == "proxy" else [])
                 emit({"ok": True, "file": str(ROUTE_OVERRIDES_FILE),
                       "overrides": [{"domain": dom, **ent} for dom, ent in over.items()],
                       "youtube_confirmed": confirmed,
-                      # Только действующие правила: direct-группы в режиме all
-                      # подавлены генератором (см. effective_domain_rules).
+                      # Только действующие правила: direct-группы подавлены
+                      # генератором лишь в routing_mode=all (см.
+                      # effective_domain_rules).
                       "domain_rules": [(path, [row[0] for row in group])
                                        for path, group in active_rules if group],
-                      "suppressed_direct": [row[0] for path, group in rules
-                                            if path == "direct" for row in group],
+                      "suppressed_direct": suppressed,
                       # списки «всегда» нужны аудиту маршрутов: он не имеет права
                       # уводить их на противоположный путь (см. docs/route-audit.md)
                       "always_direct": list(ALWAYS_DIRECT_DOMAINS),

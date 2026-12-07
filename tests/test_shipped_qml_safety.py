@@ -49,3 +49,24 @@ def test_manifest_entry_point_exists_in_shipped_tree():
     entry = manifest["entryPoints"]["barWidget"]
     assert entry == "PanelV4.qml"
     assert (PLUGIN / entry).is_file(), f"входа {entry} нет в shell-plugin/bypass-status"
+
+
+def test_both_preset_switches_report_pending_apply():
+    """Главная и Настройки одинаково сообщают, что сценарий ждёт перезапуска.
+
+    API отвечает ``pending_apply``/``requires_restart``, когда живой TUN ещё
+    работает по прежней конфигурации. Оба обработчика обязаны показать это,
+    а не подтверждать смену маршрута.
+    """
+    handlers = {
+        "pages/SettingsPage.qml": "function applyPreset",
+        "components/PresetChips.qml": "function apply",
+    }
+    for rel, marker in handlers.items():
+        text = (PLUGIN / rel).read_text(encoding="utf-8")
+        start = text.index(marker)
+        block = text[start:text.index("\n  }", start)]
+        assert "pending_apply" in block, f"{rel}: нет проверки pending_apply"
+        assert "requires_restart" in block, f"{rel}: нет проверки requires_restart"
+        assert "применится при перезапуске VPN" in block, rel
+        assert "» применён" in block, rel

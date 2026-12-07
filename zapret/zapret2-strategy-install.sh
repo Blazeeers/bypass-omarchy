@@ -34,6 +34,12 @@ STATE_DIR=/var/lib/omavpn/zapret2-strategy
 # Отпечаток установленного нами скрипта: по нему `--update` отличает нашу
 # прошлую версию от файла, отредактированного вручную.
 RECORD="$STATE_DIR/installed.sha256"
+# Отпечатки `zapret2-strategy.sh` из выпусков до 4.0.7: тогда `installed.sha256`
+# ещё не было, и первое обновление не может сравнить файл со своим прошлым
+# отпечатком. Совпал с выпуском — это наша копия, её можно обновить; не совпал —
+# файл правили руками, его не трогаем. Список пополнять не нужно: начиная с
+# 4.0.7 установщик всегда оставляет RECORD.
+KNOWN_RELEASE_SHA256="67cbfa7d50581b19704e3764c52ac8f0cefb5324ba86e1731e15143ea83ebc64 de0eb98a1d6d7aab5cc88a7f5460f4e6146e3478864ca64817632f4d83726e14 e9110971bcedd9d37fae27663f6a07cfee5b52c8e07caf7702b35c24ac5a884a 9aafbea0ee2e8d62f7accd4d71b5a26910a0bf4de073905c07fcd4d785d9ab3b"
 
 if ! zapret2_managed "$ZAPRET_CONFIG" && ! zapret2_adopted "$ZAPRET_CONFIG"; then
   echo "Нужен управляемый zapret2; сначала настрой его через zapret-setup.sh." >&2
@@ -87,19 +93,38 @@ write_file() { # $1 путь, $2 режим
 
 sha_of() { sha256sum "$1" 2>/dev/null | awk '{print $1}'; }
 
+is_known_release_sha() {
+  case " $KNOWN_RELEASE_SHA256 " in
+    *" $1 "*) return 0 ;;
+  esac
+  return 1
+}
+
 # Свой прошлый файл и текущий исходник различаются — обновляем. Но если
 # установленный BIN отличается и от нашего отпечатка, и от нового исходника,
-# его правили руками: молча не затираем, а сообщаем.
+# его правили руками: молча не затираем, а сообщаем. Перед первым обновлением
+# отпечатка ещё нет (до 4.0.7) — тогда свою копию узнаём по контрольным суммам
+# выпущенных версий.
 MANUAL_BIN=0
 NEW_BIN_SHA="$(sha_of "$_HERE/zapret2-strategy.sh")"
-if [ "$UPDATE_ONLY" = 1 ] && [ -f "$BIN" ] && [ -f "$RECORD" ]; then
-  installed_sha="$(cat "$RECORD" 2>/dev/null || true)"
+if [ "$UPDATE_ONLY" = 1 ] && [ -f "$BIN" ]; then
+  installed_sha=""
+  if [ -f "$RECORD" ]; then
+    installed_sha="$(cat "$RECORD" 2>/dev/null || true)"
+  fi
   current_sha="$(sha_of "$BIN")"
-  if [ -n "$installed_sha" ] && [ -n "$current_sha" ] &&
-     [ "$current_sha" != "$installed_sha" ] && [ "$current_sha" != "$NEW_BIN_SHA" ]; then
+  if [ -n "$current_sha" ] && [ "$current_sha" != "$NEW_BIN_SHA" ]; then
+    if [ -n "$installed_sha" ]; then
+      if [ "$current_sha" != "$installed_sha" ]; then
+        MANUAL_BIN=1
+      fi
+    elif ! is_known_release_sha "$current_sha"; then
+      MANUAL_BIN=1
+    fi
+  fi
+  if [ "$MANUAL_BIN" = 1 ]; then
     echo "[!] $BIN изменён вручную — не заменяю." >&2
     echo "    Сохрани свои правки и удали файл, либо повтори установку без --update." >&2
-    MANUAL_BIN=1
   fi
 fi
 

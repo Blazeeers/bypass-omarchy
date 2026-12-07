@@ -593,7 +593,8 @@ esac
         "ZAPRET2_STATE_DIR": str(state),
     }
     return {"script": script, "bin": usrbin / "zapret2-strategy",
-            "usrbin": usrbin, "units": units, "nm": nm, "env": env}
+            "usrbin": usrbin, "units": units, "nm": nm, "env": env,
+            "src": src}
 
 
 def _run_strategy_install(world: dict, *args: str) -> subprocess.CompletedProcess[str]:
@@ -679,21 +680,62 @@ def _log_systemctl(world: dict, tmp_path: Path) -> Path:
 
 
 def test_strategy_install_update_refreshes_files_without_timer(tmp_path: Path):
-    """Апгрейд уже управляемой установки: файлы обновлены, таймер не тронут."""
+    """Повторное обновление по отпечатку: файлы обновлены, таймер не тронут."""
     world = _strategy_install_world(tmp_path)
-    world["bin"].write_text(
-        "#!/bin/sh\n# Managed by omavpn zapret2\n# версия 4.0.5 без status\n",
-        encoding="utf-8")
-    world["bin"].chmod(0o755)
+    first = _run_strategy_install(world)
+    assert first.returncode == 0, first.stdout + first.stderr
+    src = world["src"] / "zapret2-strategy.sh"
+    src.write_text(src.read_text(encoding="utf-8") + "\n# новая версия\n",
+                   encoding="utf-8")
     log = _log_systemctl(world, tmp_path)
 
     done = _run_strategy_install(world, "--update")
     assert done.returncode == 0, done.stdout + done.stderr
-    assert world["bin"].read_bytes() == (ZDIR / "zapret2-strategy.sh").read_bytes()
+    assert world["bin"].read_bytes() == src.read_bytes()
     record = Path(world["env"]["ZAPRET2_STATE_DIR"]) / "installed.sha256"
     assert record.is_file(), "отпечаток установленного скрипта нужен для --update"
     calls = log.read_text(encoding="utf-8").splitlines()
     assert "daemon-reload" in calls
+    assert not any(call.startswith("enable") for call in calls), calls
+    assert not any("start" in call for call in calls), calls
+
+
+def _prepare_first_update(world: dict, installed: bytes) -> Path:
+    """Первое обновление без installed.sha256: старый BIN и новый исходник."""
+    world["bin"].write_bytes(installed)
+    world["bin"].chmod(0o755)
+    src = world["src"] / "zapret2-strategy.sh"
+    src.write_text(src.read_text(encoding="utf-8") + "\n# новая версия\n",
+                   encoding="utf-8")
+    return _log_systemctl(world, world["bin"].parent.parent)
+
+
+def test_strategy_install_first_update_accepts_known_release(tmp_path: Path):
+    """Без отпечатка точная копия выпуска обновляется, а не считается правкой."""
+    world = _strategy_install_world(tmp_path)
+    log = _prepare_first_update(world, (ZDIR / "zapret2-strategy.sh").read_bytes())
+
+    done = _run_strategy_install(world, "--update")
+    assert done.returncode == 0, done.stdout + done.stderr
+    src = world["src"] / "zapret2-strategy.sh"
+    assert world["bin"].read_bytes() == src.read_bytes()
+    calls = log.read_text(encoding="utf-8").splitlines()
+    assert not any(call.startswith("enable") for call in calls), calls
+    assert not any("start" in call for call in calls), calls
+
+
+def test_strategy_install_first_update_keeps_manually_changed_release(tmp_path: Path):
+    """Без отпечатка копия выпуска с ручной правкой остаётся нетронутой."""
+    world = _strategy_install_world(tmp_path)
+    modified = ((ZDIR / "zapret2-strategy.sh").read_text(encoding="utf-8")
+                + "\n# моя правка\n").encode("utf-8")
+    log = _prepare_first_update(world, modified)
+
+    done = _run_strategy_install(world, "--update")
+    assert done.returncode == 2, done.stdout + done.stderr
+    assert "изменён вручную" in done.stderr
+    assert world["bin"].read_bytes() == modified
+    calls = log.read_text(encoding="utf-8").splitlines()
     assert not any(call.startswith("enable") for call in calls), calls
     assert not any("start" in call for call in calls), calls
 

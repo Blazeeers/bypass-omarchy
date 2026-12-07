@@ -41,9 +41,34 @@ def test_audit_and_cli_agree_on_maximum(tools):
     domain = 'deepseek.com'
     row = next(r for r in report['routes'] if r['domain'] == domain)
     assert row['path'] == build(cli)['route']['final'] == 'proxy'
+    assert domain in report['suppressed_direct']
+    assert not any(domain in domains for path, domains in report['domain_rules']
+                   if path == 'direct')
     ctx = status.route_context('omavpn', str(BIN / 'omavpn'))
     audit_path = status._effective_path(status.route_path(domain, ctx['rules']))
     assert audit_path == row['path']
+
+
+def test_suppressed_direct_only_when_rules_are_suppressed(tools):
+    """normal: direct действует; all: он подавлен и виден только как пояснение."""
+    api, cli, _ = tools
+    domain = 'deepseek.com'
+    cmd = [str(BIN / 'omavpn'), '--json', 'route', 'list']
+
+    normal = json.loads(subprocess.check_output(cmd, timeout=10))
+    row = next(r for r in normal['routes'] if r['domain'] == domain)
+    assert row['path'] == build(cli)['route']['final'] == 'direct'
+    assert normal['suppressed_direct'] == []
+    assert any(domain in domains for path, domains in normal['domain_rules']
+               if path == 'direct')
+
+    assert api.call('preset.apply', {'id': 'max'})['ok']
+    maximum = json.loads(subprocess.check_output(cmd, timeout=10))
+    row = next(r for r in maximum['routes'] if r['domain'] == domain)
+    assert row['path'] == build(cli)['route']['final'] == 'proxy'
+    assert domain in maximum['suppressed_direct']
+    assert not any(domain in domains for path, domains in maximum['domain_rules']
+                   if path == 'direct')
 
 
 def test_negative_zapret2_summary_is_not_viable(tools, monkeypatch):
