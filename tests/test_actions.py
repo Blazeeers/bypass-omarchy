@@ -296,6 +296,35 @@ def test_tgws_falls_back_to_legacy_unit(monkeypatch):
     ]
 
 
+def test_tgws_stop_uses_user_unit(monkeypatch):
+    fake = FakeCommand()
+    monkeypatch.setattr(actions, "_run_command", fake)
+
+    result = actions.tgws("stop")
+
+    assert result["ok"] is True
+    assert result["action"] == "stop"
+    assert result["unit"] == "tg-ws-proxy.service"
+    assert fake.calls == [["systemctl", "--user", "stop", "tg-ws-proxy.service"]]
+
+
+def test_tgws_stop_falls_back_to_legacy_unit(monkeypatch):
+    fake = FakeCommand(
+        (1, "", "Failed to stop tg-ws-proxy.service: Unit tg-ws-proxy.service not found."),
+        (0, "", ""),
+    )
+    monkeypatch.setattr(actions, "_run_command", fake)
+
+    result = actions.tgws("stop")
+
+    assert result["ok"] is True
+    assert result["unit"] == "TgWsProxy.service"
+    assert fake.calls == [
+        ["systemctl", "--user", "stop", "tg-ws-proxy.service"],
+        ["systemctl", "--user", "stop", "TgWsProxy.service"],
+    ]
+
+
 def test_tgws_permission_denied_stops_fallback(monkeypatch):
     fake = FakeCommand((1, "", "Failed to start tg-ws-proxy.service: Access denied"))
     monkeypatch.setattr(actions, "_run_command", fake)

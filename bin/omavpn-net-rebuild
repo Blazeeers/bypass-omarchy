@@ -34,6 +34,18 @@ if ! ip route show default 2>/dev/null | grep -q .; then
   exit 0
 fi
 
+# Не поднимаем VPN, который человек выключил: NetworkManager зовёт нас и при
+# обычном переподключении Wi-Fi, а `omavpn restart` безусловно запускает
+# туннель. Живой туннель (running=true) восстанавливаем даже без сессии —
+# так чинятся установки, где state.json остался от прежнего запуска.
+SESSION="$HOME_DIR/.local/state/omavpn/liveness-session.json"
+running=$("$OMAVPN" --json status 2>/dev/null | jq -r '.running // false' 2>/dev/null || echo false)
+session=$(jq -r '.state // empty' "$SESSION" 2>/dev/null || true)
+if [ "$running" != "true" ] && [ "$session" != "on" ]; then
+  log "VPN выключен (running=$running, session=${session:-нет}) — не восстанавливаю"
+  exit 0
+fi
+
 # Анти-флап: не чаще одного восстановления в 60 с.
 last=$(cat "$MARK" 2>/dev/null)
 case "${last:-}" in ''|*[!0-9]*) last=0 ;; esac
@@ -74,4 +86,5 @@ log "omavpn restart: код $rc${out:+ — $(printf '%s' "$out" | tr '\n' ' ' | 
 sleep 3
 st=$("$OMAVPN" status 2>&1 | head -1)
 log "после: ${st:-статус не получен}"
+if [ "$rc" -ne 0 ]; then exit "$rc"; fi
 exit 0

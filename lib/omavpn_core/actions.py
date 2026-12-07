@@ -351,9 +351,9 @@ def _systemctl(
 
 
 def tgws(op: str) -> dict[str, Any]:
-    """``tgws.start|restart``: пользовательский юнит, затем старое имя."""
-    if op not in ("start", "restart"):
-        return _bad("tgws: допустимо start или restart")
+    """``tgws.start|stop|restart``: пользовательский юнит, затем старое имя."""
+    if op not in ("start", "stop", "restart"):
+        return _bad("tgws: допустимо start, stop или restart")
     last: dict[str, Any] = _bad("юнит tg-ws-proxy не найден")
     for unit in TGWS_UNITS:
         result = _systemctl(["systemctl", "--user", op, unit])

@@ -126,6 +126,7 @@ SERVICE_METHODS = frozenset(
         "route.audit_apply",
         "telegram.mode",
         "tgws.start",
+        "tgws.stop",
         "tgws.restart",
         "zapret.start",
         "zapret.stop",
@@ -994,11 +995,17 @@ class Api:
     }
 
     def _bool_value(self, params: dict[str, Any], key: str) -> bool:
-        """Строгий bool: ``{"value": true}`` или ``{"<ключ>": true}``."""
+        """Строгий bool: ``{"value": true}`` или ``{"<ключ>": true}``.
+
+        Для ``youtube_via_vpn`` принимаются и старые имена: ``enabled`` и
+        ``via_vpn`` (так ключ звали прежние клиенты).
+        """
         if "value" in params:
             value = params["value"]
         elif "enabled" in params and key in ("youtube_via_vpn",):
             value = params["enabled"]
+        elif "via_vpn" in params and key in ("youtube_via_vpn",):
+            value = params["via_vpn"]
         else:
             value = params.get(key)
         if not isinstance(value, bool):
@@ -1422,6 +1429,34 @@ class Api:
         }
 
     # --- вызовы -----------------------------------------------------------
+    def _tunnel_live(self) -> bool:
+        """Живой ли туннель по последнему снапшоту (для «сохранено ≠ применено»)."""
+        runtime = state.load_state(self.root)
+        vpn = runtime.get("vpn") if isinstance(runtime, dict) else None
+        return bool(
+            isinstance(vpn, dict)
+            and (vpn.get("state") == "on" or vpn.get("sbox_alive") or vpn.get("xray_alive"))
+        )
+
+    def _mark_pending_apply(self, result: Any) -> Any:
+        """Добавить честную отметку «применится при перезапуске VPN».
+
+        Вызывается только там, где изменение реально пишет маршруты/конфиг,
+        которые живой sing-box не перечитывает: preset.apply, profile.apply,
+        profile.remove. Сохранение в файл — не применение.
+        """
+        if not isinstance(result, dict) or result.get("ok") is not True:
+            return result
+        if not result.get("changed") or not self._tunnel_live():
+            return result
+        result["pending_apply"] = True
+        result["requires_restart"] = True
+        result["note"] = (
+            "сохранено; текущий туннель работает по прежним настройкам — "
+            "изменение применится при следующем перезапуске VPN"
+        )
+        return result
+
     def call(self, method: Any, params: Any = None) -> Any:
         """Выполнить метод. Ошибки — :class:`RpcError`."""
         if not isinstance(method, str) or not method:
@@ -1470,7 +1505,10 @@ class Api:
                 if method in ("profile.list", "profile.create", "profile.update"):
                     with config.settings_lock(self.root):
                         return self._profile_call(method, params)
-                return self._profile_call(method, params)
+                result = self._profile_call(method, params)
+            if method in ("profile.apply", "profile.remove"):
+                return self._mark_pending_apply(result)
+            return result
         if method in PRESET_METHODS:
             if method == "preset.apply":
                 with self._settings_lock, config.settings_lock(self.root):

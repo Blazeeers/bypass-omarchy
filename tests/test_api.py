@@ -575,6 +575,85 @@ def test_settings_setters_via_api(agent):
     assert rpc(agent.socket_path, "discord.via", {"value": "carrier-pigeon"})["error"]["code"] == -32602
 
 
+def test_youtube_via_vpn_accepts_legacy_keys(agent):
+    """Старые клиенты слали ``via_vpn`` — синоним ключа youtube_via_vpn."""
+    assert (
+        rpc(agent.socket_path, "youtube.via_vpn", {"via_vpn": True})["result"][
+            "youtube_via_vpn"
+        ]
+        is True
+    )
+    assert (
+        rpc(agent.socket_path, "youtube.via_vpn", {"value": True})["result"][
+            "youtube_via_vpn"
+        ]
+        is True
+    )
+    assert rpc(agent.socket_path, "youtube.via_vpn", {"via_vpn": "yes"})["error"][
+        "code"
+    ] == -32602
+
+
+def test_tgws_stop_routes_to_actions(agent, monkeypatch):
+    """tgws.stop идёт в actions.tgws, а не в несуществующий zapret/omavpn."""
+    import subprocess
+
+    from omavpn_core import actions
+
+    calls: list[list[str]] = []
+
+    def fake_systemctl(command, timeout=actions.SYSTEMCTL_TIMEOUT):
+        calls.append([str(item) for item in command])
+        return subprocess.CompletedProcess(calls[-1], 0, "", "")
+
+    monkeypatch.setattr(actions, "_run_command", fake_systemctl)
+
+    result = rpc(agent.socket_path, "tgws.stop")["result"]
+
+    assert result["ok"] is True
+    assert calls == [["systemctl", "--user", "stop", "tg-ws-proxy.service"]]
+
+
+def test_mark_pending_apply_live_tunnel_flags_restart(sandbox, monkeypatch):
+    """Живой туннель: правка сохранена, но применится только после рестарта."""
+    monkeypatch.setattr(state_mod, "load_state", lambda root: {"vpn": {"state": "on"}})
+
+    result = Api(root=sandbox)._mark_pending_apply({"ok": True, "changed": True})
+
+    assert result["pending_apply"] is True
+    assert result["requires_restart"] is True
+    assert "применится при следующем перезапуске" in result["note"]
+
+
+def test_mark_pending_apply_live_by_sbox_alive(sandbox, monkeypatch):
+    """state=off, но процесс sing-box жив — туннель считается живым."""
+    monkeypatch.setattr(
+        state_mod, "load_state", lambda root: {"vpn": {"state": "off", "sbox_alive": True}}
+    )
+
+    result = Api(root=sandbox)._mark_pending_apply({"ok": True, "changed": True})
+
+    assert result["pending_apply"] is True
+    assert result["requires_restart"] is True
+
+
+def test_mark_pending_apply_dead_tunnel_not_flagged(sandbox, monkeypatch):
+    monkeypatch.setattr(state_mod, "load_state", lambda root: {"vpn": {"state": "off"}})
+
+    result = Api(root=sandbox)._mark_pending_apply({"ok": True, "changed": True})
+
+    assert "pending_apply" not in result
+    assert "requires_restart" not in result
+
+
+def test_mark_pending_apply_requires_ok_and_changed(sandbox, monkeypatch):
+    monkeypatch.setattr(state_mod, "load_state", lambda root: {"vpn": {"state": "on"}})
+    api = Api(root=sandbox)
+
+    assert "pending_apply" not in api._mark_pending_apply({"ok": False, "changed": True})
+    assert "pending_apply" not in api._mark_pending_apply({"ok": True, "changed": False})
+
+
 def test_telegram_config_masks_secret(agent):
     """Готовый конфиг Telegram: секрет MTProto наружу целиком не уходит."""
     snapshot = state_mod.initial_state()
