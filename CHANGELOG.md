@@ -78,6 +78,45 @@
 - **↻ в шапке** — проверить и обновить: без обновлений пишет «обновлений
   нет», с обновлениями запускает установку и показывает итог.
 
+### Как правильно обновиться до 4.0.2
+
+- **С 4.0.2 обновление идёт из панели:** «Обновить всё» или ↻ в шапке.
+  Панель закрепляет тег и SHA коммита, скачивает архив и запускает установщик
+  в терминале — root-пароль нужен один раз.
+- **Первый переход с 4.0.1 и раньше — вручную** (старая панель этого не умеет):
+
+  ```bash
+  git clone https://github.com/Blazeeers/bypass-omarchy.git
+  cd bypass-omarchy
+  git checkout v4.0.2
+  systemctl --user stop omavpn-agent.service
+  ./install.sh
+  ```
+
+  - **без `sudo`**: `install.sh` берёт домашний каталог из `$HOME`. При запуске
+    через `sudo` пользовательская часть уедет в `/root`, а панель и CLI
+    останутся старой версии;
+  - установщик **отказывается работать при активном агенте** — поэтому
+    `systemctl --user stop` перед запуском. После установки агент поднимется
+    сам; если нет — `systemctl --user start omavpn-agent.service`;
+  - root нужен один раз: установщик сам запросит пароль (`sudo`/`pkexec`) для
+    `/usr/local/libexec/omavpn`, caps, polkit и системных хуков.
+- **Если принятие zapret2 завершилось `phase=failed`** с бэкапом
+  `/var/backups/omavpn/zapret1-*`: причина может быть в старых файлах
+  `/usr/local/bin/zapret2-strategy`, `zapret2-strategy.service/.timer` и
+  NM-хуке без нашего маркера (остались от прошлых версий). Переименуйте их в
+  `*.omavpn-old-<дата>` и повторите:
+
+  ```bash
+  sudo bash zapret/zapret-setup.sh --adopt-zapret2
+  ```
+
+  Откат уже вернул zapret1, VPN и обход при этом не ломаются.
+- **Проверка после установки:** `~/.local/lib/omavpn_core/__init__.py` и
+  манифест плагина — `4.0.2`; `bypass-status --health`;
+  `bypass-status --zapret2-migrate` (фаза zapret2); `versions.json` в
+  `~/.local/state/omavpn/` больше не показывает «версия неизвестна».
+
 ### Безопасность и обновления
 - **Панель больше не рапортует ложное «ядро обновлено»:** при root-owned
   `$SYS_BIN/xray` обновление отдаётся как ручное (`sudo ./install.sh`).
