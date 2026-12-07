@@ -100,6 +100,8 @@ def _installed_version(module, version: str) -> None:
 
 def _run_program(module, monkeypatch, bundle, terminal) -> tuple[dict, _FakeSubprocess]:
     monkeypatch.setattr(module, "_terminal", lambda: terminal)
+    # Отцепку от cgroup проверяем отдельными тестами; здесь — простой запуск.
+    monkeypatch.setattr(module, "_SCOPE_PREFIX", [])
     fake = _FakeSubprocess()
     monkeypatch.setattr(module, "subprocess", fake)
     monkeypatch.setattr(module, "RepoBundle", lambda: bundle)
@@ -146,6 +148,84 @@ def test_cli_program_same_version_is_already_current(updater_cli, monkeypatch, t
     assert "уже актуальна" in result["message"], result
     assert fake.calls == [], "при равных версиях установщик не запускается"
     assert bundle.keep is False
+
+
+def test_cli_program_runs_installer_outside_agent_cgroup(updater_cli, monkeypatch, tmp_path):
+    """Терминал запускается через systemd-run --scope: агент остановится — установщик живёт."""
+    module = updater_cli
+    _installed_version(module, "4.0.0")
+    bundle_root = tmp_path / "bundle"
+    _bundle_version(bundle_root, "4.1.0")
+    bundle = _FakeBundle(bundle_root)
+    prefix = ["/usr/bin/systemd-run", "--user", "--scope", "--collect", "--quiet",
+              "--description=omavpn: установка обновления", "--"]
+
+    monkeypatch.setattr(module, "_terminal", lambda: ["/usr/bin/foot", "-e"])
+    monkeypatch.setattr(module, "_SCOPE_PREFIX", list(prefix))
+    fake = _FakeSubprocess()
+    monkeypatch.setattr(module, "subprocess", fake)
+    monkeypatch.setattr(module, "RepoBundle", lambda: bundle)
+
+    result = module.cmd_update("program", _locked=True)
+
+    assert result["ok"] is True and result["deferred"] is True, result
+    assert len(fake.calls) == 1, fake.calls
+    argv, _kwargs = fake.calls[0]
+    assert argv[:len(prefix)] == prefix, argv
+    assert argv[len(prefix):len(prefix) + 2] == ["/usr/bin/foot", "-e"], argv
+    assert "FORCE=1 ./install.sh" in argv[-1]
+
+
+def test_scope_prefix_without_systemd_run_is_empty(updater_cli, monkeypatch):
+    """Нет systemd-run — запуск как раньше, без префикса и без падения."""
+    module = updater_cli
+    monkeypatch.setattr(module, "_SCOPE_PREFIX", None)
+    monkeypatch.setattr(module.shutil, "which", lambda name: None)
+
+    assert module._scope_prefix() == []
+    assert module._scope_prefix() is module._SCOPE_PREFIX
+
+
+def test_scope_prefix_probe_failure_falls_back(updater_cli, monkeypatch):
+    """systemd-run есть, но --user недоступен — тоже запуск как есть."""
+    module = updater_cli
+
+    class _Fail:
+        returncode = 1
+
+    monkeypatch.setattr(module, "_SCOPE_PREFIX", None)
+    monkeypatch.setattr(module.shutil, "which", lambda name: "/usr/bin/systemd-run")
+    monkeypatch.setattr(module, "subprocess",
+                        type("_SP", (), {"DEVNULL": -3,
+                                         "run": staticmethod(lambda *a, **k: _Fail())}))
+
+    assert module._scope_prefix() == []
+
+
+def test_scope_prefix_probe_success_used_once(updater_cli, monkeypatch):
+    """Удачный пробник — префикс с --scope, повторно не проверяем."""
+    module = updater_cli
+    calls: list[list[str]] = []
+
+    class _Ok:
+        returncode = 0
+
+    def fake_run(argv, **kwargs):
+        calls.append(list(argv))
+        return _Ok()
+
+    monkeypatch.setattr(module, "_SCOPE_PREFIX", None)
+    monkeypatch.setattr(module.shutil, "which", lambda name: "/usr/bin/systemd-run")
+    monkeypatch.setattr(module, "subprocess",
+                        type("_SP", (), {"DEVNULL": -3, "run": staticmethod(fake_run)}))
+
+    first = module._scope_prefix()
+    second = module._scope_prefix()
+
+    assert first == second, "префикс кэшируется"
+    assert first[1:3] == ["--user", "--scope"], first
+    assert first[-1] == "--", first
+    assert len(calls) == 1, "пробник выполняется один раз"
 
 
 def test_cli_program_without_terminal_is_manual(updater_cli, monkeypatch, tmp_path):

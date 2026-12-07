@@ -325,15 +325,27 @@ else
   curl -fL --retry 3 -o "$TMP/xray.zip" "$XRAY_URL"
   verify_sha256 "$TMP/xray.zip" "$XRAY_SHA256" "Xray-linux-64.zip"
   python3 - "$TMP/xray.zip" "$BIN_DIR" <<'PY'
-import sys, zipfile, os, stat
+import sys, zipfile, os, shutil, tempfile
 zf = zipfile.ZipFile(sys.argv[1])
 dest = sys.argv[2]
 for name in zf.namelist():
     if os.path.basename(name) == "xray":
         out = os.path.join(dest, "xray")
-        with zf.open(name) as src, open(out, "wb") as dst:
-            dst.write(src.read())
-        os.chmod(out, 0o755)
+        # Работающий xray занят ядром: запись поверх даёт ETXTBSY («Text file
+        # busy»), и установка падает. Пишем во временный файл рядом и подменяем
+        # атомарным rename — он поверх занятого файла проходит.
+        fd, tmp = tempfile.mkstemp(prefix=".xray.", dir=dest)
+        try:
+            with os.fdopen(fd, "wb") as dst, zf.open(name) as src:
+                shutil.copyfileobj(src, dst)
+            os.chmod(tmp, 0o755)
+            os.replace(tmp, out)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
         break
 else:
     sys.exit("xray не найден в архиве")

@@ -1178,6 +1178,45 @@ def _terminal() -> list[str] | None:
     return None
 
 
+# Установщик сам останавливает omavpn-agent.service. Если терминал с ним запущен
+# из агента, то он живёт в cgroup юнита, и systemd по KillMode=control-group
+# убивает вместе с юнитом всё, что в этой cgroup, — сам установщик и терминал.
+# Тогда trap, который должен поднять агент обратно, не выполняется, и панель
+# остаётся без связи. systemd-run --scope выносит терминал в отдельный
+# transient-юнит: остановка агента его не задевает.
+_SCOPE_PREFIX: list[str] | None = None
+
+
+def _scope_prefix() -> list[str]:
+    """Префикс запуска вне cgroup агента (пустой список — запуск как есть)."""
+    global _SCOPE_PREFIX
+    if _SCOPE_PREFIX is not None:
+        return _SCOPE_PREFIX
+    exe = shutil.which("systemd-run")
+    if not exe:
+        _SCOPE_PREFIX = []
+        return _SCOPE_PREFIX
+    try:
+        probe = subprocess.run(
+            [exe, "--user", "--scope", "--collect", "--quiet", "--", "true"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, timeout=10,
+        )
+        ok = probe.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        ok = False
+    _SCOPE_PREFIX = (
+        [exe, "--user", "--scope", "--collect", "--quiet",
+         "--description=omavpn: установка обновления", "--"] if ok else []
+    )
+    return _SCOPE_PREFIX
+
+
+def _installer_argv(terminal: list[str], script: str) -> list[str]:
+    """Команда терминала с установщиком, по возможности вне cgroup агента."""
+    return _scope_prefix() + terminal + ["bash", "-lc", script]
+
+
 def _interactive() -> bool:
     """Есть ли человек за терминалом (иначе спрашивать некого)."""
     try:
@@ -1289,7 +1328,7 @@ def update_program(bundle: RepoBundle) -> dict:
         f"fi; omarchy restart shell"
     )
     try:
-        subprocess.Popen(terminal + ["bash", "-lc", script],
+        subprocess.Popen(_installer_argv(terminal, script),
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL, start_new_session=True)
     except OSError as exc:
@@ -1365,7 +1404,7 @@ def update_core(bundle: RepoBundle) -> dict:
         f"fi; omarchy restart shell"
     )
     try:
-        subprocess.Popen(terminal + ["bash", "-lc", script],
+        subprocess.Popen(_installer_argv(terminal, script),
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL, start_new_session=True)
     except OSError as exc:

@@ -327,6 +327,8 @@ def test_update_core_launches_installer_when_cli_matches(sandbox, monkeypatch):
 
     monkeypatch.setattr(mod.subprocess, "Popen", _Popen)
     monkeypatch.setattr(mod, "_terminal", lambda: ["foot"])
+    # Отцепку от cgroup проверяют тесты самообновления; здесь важен сам запуск.
+    monkeypatch.setattr(mod, "_SCOPE_PREFIX", [])
 
     result = mod.update_core(_Bundle(bundle))
     assert result["ok"] is True and result["deferred"] is True, result
