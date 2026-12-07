@@ -13,11 +13,11 @@
 
 * лента хранит только переходы; отдельно хранятся метки свежих самопроверок
   и их уровни, включая проверки без перехода;
-* лента действий тоже сохраняется сюда: ``activity`` живёт
-  :data:`MAX_AGE_HOURS` и переживает ротацию ``guard.log`` и короткое окно
-  панели, поэтому суточный счётчик лечений не зависит от размера журнала;
-* обе коллекции ограничены :data:`MAX_AGE_HOURS` и :data:`MAX_ROWS`
-  (лента действий — :data:`MAX_ACTIVITY_ROWS`);
+* события восстановления сохраняются отдельно (`heals`): они живут
+  :data:`MAX_AGE_HOURS`, переживают ротацию ``guard.log`` и короткое окно
+  панели, а обычные наблюдения не вытесняют их из счётчика;
+* коллекции ограничены :data:`MAX_AGE_HOURS`, :data:`MAX_ROWS` и
+  :data:`MAX_HEAL_ROWS`;
 * история вспомогательная: битый/отсутствующий файл даёт пустой список, а не
   исключение. Перезапуск агента историю не теряет — она на диске.
 """
@@ -49,9 +49,9 @@ MAX_AGE_HOURS = 48.0
 #: Предел записей. Штатный темп (раз в 10 минут) даёт 288 за двое суток; потолок
 #: нужен на случай ручных перепроверок и старых раздутых файлов.
 MAX_ROWS = 500
-#: Лента действий хранится в ``history.json`` отдельно от короткой ленты панели:
-#: суточная сводка не должна зависеть от ротации ``guard.log``.
-MAX_ACTIVITY_ROWS = activity_mod.HISTORY_LIMIT
+#: События восстановления хранятся отдельно от обычных наблюдений: строки
+#: «обычная проверка» не должны вытеснять heal из суточного счётчика.
+MAX_HEAL_ROWS = 1000
 #: Окно сводки по умолчанию — сутки (история хранится дольше, чем показываем).
 DEFAULT_WINDOW_HOURS = 24.0
 
@@ -84,13 +84,44 @@ def _window(hours: Any) -> float:
     return value
 
 
+def _is_heal_entry(row: Any) -> bool:
+    """Событие восстановления: kind ``heal``/``reconnect`` или явный текст.
+
+    Строки guard «не трогаю» — наблюдения, а не лечение: их отсекаем даже при
+    kind ``heal`` из старого снапшота.
+    """
+    if not isinstance(row, dict):
+        return False
+    text = _str(row.get("text")).lower()
+    if any(marker in text for marker in activity_mod.NO_ACTION_MARKERS):
+        return False
+    kind = _str(row.get("kind")).lower()
+    return kind in _HEAL_KINDS or "перезапустил" in text or "вылеч" in text
+
+
+def _merge_heals(
+    rows: Iterable[dict],
+    now: float,
+    *,
+    window: float = MAX_AGE_HOURS * 3600.0,
+) -> list[dict]:
+    """Оставить только лечения, схлопнуть дубликаты и применить окно по времени."""
+    return activity_mod.merge_entries(
+        (row for row in rows if _is_heal_entry(row)),
+        [],
+        now=now,
+        window=window,
+        limit=MAX_HEAL_ROWS,
+    )
+
+
 def _read(
     root: str | os.PathLike[str] | None = None,
 ) -> tuple[list[dict], list[dict], list[dict]]:
-    """Переходы, проверки и лента действий с диска.
+    """Переходы, проверки и сохранённые события восстановления с диска.
 
-    Для старого списка оценками проверок служат сами переходы; ленты действий
-    в старом формате нет.
+    Для старого списка оценками проверок служат сами переходы; в старом
+    формате нет ни ленты действий, ни отдельного списка восстановлений.
     """
     try:
         data = json.loads(paths.history_path(root).read_text(encoding="utf-8"))
@@ -106,10 +137,16 @@ def _read(
         return rows[:limit] if newest_first else rows[-limit:]
 
     if isinstance(data, dict):
+        heals = records(data.get("heals"), MAX_HEAL_ROWS, newest_first=True)
+        # Совместимость с промежуточной версией, где в history.json лежала вся
+        # лента под ключом activity: из неё берём только восстановления.
+        for row in records(data.get("activity"), MAX_HEAL_ROWS, newest_first=True):
+            if _is_heal_entry(row) and row not in heals:
+                heals.append(row)
         return (
             records(data.get("rows")),
             records(data.get("checks")),
-            records(data.get("activity"), MAX_ACTIVITY_ROWS, newest_first=True),
+            heals,
         )
     transitions = records(data)
     # В старом формате есть только время перехода, не health.checked.
@@ -127,23 +164,6 @@ def _trim(rows: Iterable[dict], now: float) -> list[dict]:
     cutoff = now - MAX_AGE_HOURS * 3600.0
     kept = [row for row in rows if _as_time(row.get("at"), 0.0) >= cutoff]
     return kept[-MAX_ROWS:]
-
-
-def _trim_activity(rows: Iterable[dict], now: float) -> list[dict]:
-    """Возраст и лимит сохранённой ленты действий (ключ времени — ``ts``)."""
-    cutoff = now - MAX_AGE_HOURS * 3600.0
-    kept = [
-        row
-        for row in rows
-        if isinstance(row, dict)
-        and _as_time(row.get("ts", row.get("at", 0)), 0.0) >= cutoff
-    ]
-    # Как в ``activity.merge_entries``: новые сверху, лишнее — самые старые.
-    kept.sort(
-        key=lambda row: (_as_time(row.get("ts", row.get("at", 0)), 0.0), _str(row.get("text"))),
-        reverse=True,
-    )
-    return kept[:MAX_ACTIVITY_ROWS]
 
 
 def _row_from_state(state: dict, moment: float) -> dict:
@@ -208,7 +228,7 @@ def append(
         and not health.get("stale")
     )
     with _LOCK:
-        old_rows, old_checks, old_activity = _read(root)
+        old_rows, old_checks, old_heals = _read(root)
         changed = not old_rows or signature(old_rows[-1]) != signature(row)
         kept = _trim([*old_rows, row] if changed else old_rows, moment)
         if not kept and not changed:
@@ -226,30 +246,38 @@ def append(
             else:
                 checks = [*checks, {"at": checked, "level": row["level"]}]
         checks = _trim(checks, moment)
-        # Лента действий живёт дольше короткого окна панели (2 ч / 60 записей):
-        # иначе лечение исчезает из суточной сводки после ротации guard.log.
+        # Восстановления сохраняем отдельно от обычных наблюдений и до лимита
+        # панели: heal может быть в guard.log, но не попасть в снимок, если его
+        # вытеснили 60 более новых записей. Ротация журнала тогда его не съест.
         incoming_activity = state.get("activity")
-        activity_rows = activity_mod.merge_entries(
-            old_activity,
-            incoming_activity if isinstance(incoming_activity, list) else [],
-            now=moment,
-            window=MAX_AGE_HOURS * 3600.0,
-            limit=MAX_ACTIVITY_ROWS,
+        incoming_heals = (
+            [item for item in incoming_activity if _is_heal_entry(item)]
+            if isinstance(incoming_activity, list)
+            else []
         )
-        activity_rows = _trim_activity(activity_rows, moment)
-        if (
-            kept != old_rows
-            or checks != old_checks
-            or activity_rows != old_activity
-        ):
+        source_heals: list[dict] = []
+        try:
+            journal = activity_mod.ActivityJournal(
+                root,
+                window=MAX_AGE_HOURS * 3600.0,
+                limit=MAX_HEAL_ROWS,
+            )
+            source_heals = [
+                item for item in journal.read_sources() if _is_heal_entry(item)
+            ]
+        except Exception:
+            # Журнал вспомогательный: его сбой не должен мешать истории.
+            source_heals = []
+        heals = _merge_heals([*old_heals, *incoming_heals, *source_heals], moment)
+        if kept != old_rows or checks != old_checks or heals != old_heals:
             save_json(
                 paths.history_path(root),
-                {"rows": kept, "checks": checks, "activity": activity_rows},
+                {"rows": kept, "checks": checks, "heals": heals},
             )
     state["history_summary"] = summary(
         rows=kept,
         checks=checks,
-        activity=activity_rows,
+        activity=heals,
         root=root,
         now=moment,
     )
@@ -298,62 +326,52 @@ def report(
     }
 
 
-def _activity_for_window(
+def _heals_for_window(
     activity: Any,
     *,
     root: str | os.PathLike[str] | None,
     hours: float,
     now: float,
 ) -> list[dict]:
-    """Лента действий за всё окно сводки, а не только короткая лента панели.
+    """Восстановления за всё окно сводки, а не только короткая лента панели.
 
     В ``state.json`` лежит ``activity`` с окном 2 часа и лимитом 60 записей —
     этого хватает панели, но суточный счётчик терял лечение, случившееся три
-    часа назад. Поэтому к снапшоту добавляются источники журнала, прочитанные
-    заново с окном сводки (``guard.log``, кэши, лента прошлого запуска).
-    ``root`` соблюдает песочницу ``OMAVPN_ROOT``.
+    часа назад. Поэтому к снапшоту добавляются сохранённые в ``history.json``
+    восстановления и источники журнала (``guard.log``, кэши, лента прошлого
+    запуска). Обычные наблюдения отбрасываются до применения лимита: они не
+    должны вытеснять heal из счётчика. ``root`` соблюдает песочницу.
     """
     rows: list[dict] = []
     if isinstance(activity, (list, tuple)):
         rows.extend(item for item in activity if isinstance(item, dict))
-    # Сохранённая в history.json лента переживает ротацию guard.log и короткое
-    # окно панели: суточный счётчик не зависит от того, что осталось в файле.
+    # Сохранённые восстановления переживают ротацию guard.log и короткое окно.
     rows.extend(_read(root)[2])
     window = max(1.0, float(hours) * 3600.0)
     try:
         journal = activity_mod.ActivityJournal(
-            root, window=window, limit=MAX_ACTIVITY_ROWS
+            root, window=window, limit=MAX_HEAL_ROWS
         )
         rows.extend(journal.read_sources())
     except Exception:  # журнал не должен ронять историю
         pass
     try:
-        return activity_mod.merge_entries(
-            [], rows, now=now, window=window, limit=MAX_ACTIVITY_ROWS
-        )
+        return _merge_heals(rows, now, window=window)
     except Exception:
-        return rows
+        return [row for row in rows if _is_heal_entry(row)]
 
 
 def _activity_heals(activity: Any, cutoff: float) -> int:
     if not isinstance(activity, list):
         return 0
-
     count = 0
     for entry in activity or []:
-        if not isinstance(entry, dict):
+        if not _is_heal_entry(entry):
             continue
         ts = _as_time(entry.get("ts", entry.get("at", 0)), 0.0)
         if ts < cutoff:
             continue
-        kind = _str(entry.get("kind")).lower()
-        text = _str(entry.get("text")).lower()
-        if any(marker in text for marker in activity_mod.NO_ACTION_MARKERS):
-            # Старая запись могла быть классифицирована как heal до исправления:
-            # прямой текст guard важнее сохранённого kind.
-            continue
-        if kind in _HEAL_KINDS or "перезапустил" in text or "вылеч" in text:
-            count += 1
+        count += 1
     return count
 
 
@@ -449,7 +467,7 @@ def summary(
         "failures": failures,
         "switches": switches,
         "heals": _activity_heals(
-            _activity_for_window(activity, root=root, hours=window, now=when), cutoff
+            _heals_for_window(activity, root=root, hours=window, now=when), cutoff
         ),
         "since": _as_time(samples[0].get("at"), 0.0) if samples else 0,
         "last_at": _as_time(samples[-1].get("at"), 0.0) if samples else 0,

@@ -359,3 +359,58 @@ def test_daily_summary_keeps_heal_after_guard_log_rotation(sandbox):
     # Двое суток спустя запись честно выпадает из хранения.
     later = history.report(activity=[], hours=24, now=moment + 49 * 3600)
     assert later["history_summary"]["heals"] == 0
+
+
+def test_append_saves_heal_that_panel_feed_already_dropped(sandbox):
+    moment = time.time()
+    old = moment - 3 * 3600
+    lines = [
+        time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(old))
+        + " перезапустил sing-box"
+    ]
+    for index in range(60):
+        stamp = time.strftime(
+            "%Y-%m-%d %H:%M:%S", time.localtime(moment - 60 + index)
+        )
+        lines.append(f"{stamp} наблюдение {index}")
+    _write_guard_log(sandbox, lines)
+
+    journal = activity.ActivityJournal(clock=lambda: moment)
+    panel = journal.collect()
+    assert not any("перезапустил" in row["text"] for row in panel)
+
+    snapshot = _snapshot()
+    snapshot["activity"] = panel
+    history.append(snapshot, now=moment, root=sandbox)
+
+    # Ротация guard.log после снимка: остаётся только сохранённое событие.
+    (paths.state_dir(sandbox).parent / "omavpn-guard" / "guard.log").unlink()
+    report = history.report(activity=[], hours=24, now=moment)
+
+    assert report["history_summary"]["heals"] == 1
+
+
+def test_ordinary_observations_do_not_evict_stored_heal(sandbox):
+    moment = time.time()
+    old = moment - 3 * 3600
+    snapshot = _snapshot()
+    snapshot["activity"] = [
+        {"ts": int(old), "kind": "heal", "text": "перезапустил sing-box"}
+    ]
+    history.append(snapshot, now=moment)
+
+    observations = [
+        {
+            "ts": int(moment - 1000 + index),
+            "kind": "guard",
+            "text": f"обычная проверка {index}",
+        }
+        for index in range(1000)
+    ]
+    noisy = _snapshot()
+    noisy["activity"] = observations
+    history.append(noisy, now=moment)
+
+    stored = json.loads(paths.history_path().read_text(encoding="utf-8"))
+    assert len(stored["heals"]) == 1
+    assert history.report(activity=[], hours=24, now=moment)["history_summary"]["heals"] == 1
