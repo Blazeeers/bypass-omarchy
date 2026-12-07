@@ -90,8 +90,12 @@ QtObject {
     if (name === "checks.run" || name === "wizard.test"
         || name === "route.audit_apply" || name === "refilter.update")
       return 320000
-    if (name === "wizard.quick_setup")
+    if (name === "wizard.vpn_setup")
       return 420000
+    if (name === "wizard.dpi_plan")
+      return 50000
+    if (name === "wizard.dpi_prepare")
+      return 180000
     if (name === "profile.apply" || name === "profile.remove"
         || name === "preset.apply" || name === "route.set"
         || name === "route.unset" || name === "telegram.mode"

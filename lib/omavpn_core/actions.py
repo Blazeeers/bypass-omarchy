@@ -22,6 +22,8 @@ tg-ws-proxy, быстрый тест мастера. Своей логики з�
 from __future__ import annotations
 
 import os
+import re
+import stat
 import subprocess
 import time
 from typing import Any, Sequence
@@ -379,6 +381,50 @@ def zapret(op: str) -> dict[str, Any]:
     result["action"] = op
     result["unit"] = unit
     return result
+
+
+def zapret_inventory() -> dict[str, dict[str, Any]]:
+    """Только чтение: оба системных юнита и владелец их файлов по базе pacman."""
+    inventory = {}
+    fields = ("LoadState", "ActiveState", "UnitFileState", "FragmentPath")
+    for unit in (ZAPRET_UNIT, ZAPRET2_UNIT):
+        info: dict[str, Any] = {"load": "unknown", "active": "unknown",
+                               "enabled": "unknown", "fragment": "",
+                               "owner": "unknown", "version": ""}
+        inventory[unit] = info
+        try:
+            res = _run_command(["systemctl", "--system", "show",
+                                "--property=" + ",".join(fields), unit], timeout=3)
+            props = dict(line.split("=", 1) for line in res.stdout.splitlines()
+                         if "=" in line)
+            if res.returncode and props.get("LoadState") != "not-found":
+                continue
+            info.update(load=props.get("LoadState") or "unknown",
+                        active=props.get("ActiveState") or "unknown",
+                        enabled=props.get("UnitFileState") or "unknown",
+                        fragment=props.get("FragmentPath") or "")
+            fragment = info["fragment"]
+            if not os.path.isabs(fragment):
+                continue
+            metadata = os.stat(fragment)
+            info["uid"] = metadata.st_uid
+            # Не передаём pacman устройства, сокеты, каталоги и т. п.
+            if not stat.S_ISREG(metadata.st_mode):
+                continue
+            res = _run_command(["pacman", "-Qoq", "--", fragment], timeout=3)
+            package = res.stdout.strip()
+            if res.returncode == 1 and not package:
+                info["owner"] = "unpackaged"
+            if res.returncode or not re.fullmatch(r"[a-zA-Z0-9@._+-]+", package):
+                continue
+            info["owner"] = package
+            res = _run_command(["pacman", "-Q", "--", package], timeout=3)
+            parts = res.stdout.split()
+            if not res.returncode and len(parts) == 2 and parts[0] == package:
+                info["version"] = parts[1]
+        except (OSError, subprocess.SubprocessError):
+            continue
+    return inventory
 
 
 def zapret_set(

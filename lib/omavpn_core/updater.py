@@ -27,6 +27,7 @@ import copy
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -89,6 +90,20 @@ TGWS_MANUAL_REASON = (
 )
 
 _GITHUB_LATEST = "https://api.github.com/repos/{repo}/releases/latest"
+_ZAPRET2_REPO = "bol-van/zapret2"
+_ZAPRET2_LATEST = _GITHUB_LATEST.format(repo=_ZAPRET2_REPO)
+_ZAPRET2_VERSION = r"[0-9]{1,8}(?:\.[0-9]{1,8}){1,3}"
+_ZAPRET2_TAG = rf"v{_ZAPRET2_VERSION}"
+_ZAPRET2_ASSET_URL = re.compile(
+    rf"https://github\.com/{_ZAPRET2_REPO}/releases/download/"
+    rf"(?P<tag>{_ZAPRET2_TAG})/zapret2-(?P=tag)\.tar\.gz"
+)
+# Сумма бюджетов сети: 12 + 90 с. Даже две локальные проверки (до 18 с
+# каждая) оставляют запас до дедлайна wizard.dpi_prepare (180 с).
+_ZAPRET2_JSON_TIMEOUT = 12.0
+_ZAPRET2_ARCHIVE_TIMEOUT = 90.0
+_ZAPRET2_JSON_MAX_BYTES = 1024 * 1024
+_ZAPRET2_MAX_REDIRECTS = 3
 _USER_AGENT = "omavpn-agent"
 _DEFAULT_HOURS = 24
 #: Сбой проверки (GitHub не ответил) держим в кэше 10 минут, а не сутки.
@@ -349,8 +364,73 @@ def _hours(value: Any) -> int:
     return max(0, number)
 
 
+def _zapret2_transfer(
+    url: str, dest: Path, *, max_bytes: int, timeout: float, metadata: bool = False,
+) -> None:
+    """Проверить каждый редирект *до* запроса. Дедлайн общий на всю цепочку."""
+    deadline = time.monotonic() + timeout
+    for hop in range(_ZAPRET2_MAX_REDIRECTS + 1):
+        if not url.isascii() or any(ord(c) <= 32 or ord(c) == 127 or c == "\\" for c in url):
+            raise UpdateError("Недопустимый URL запроса zapret2")
+        try:
+            target = urlsplit(url)
+        except ValueError:
+            raise UpdateError("Недопустимый URL запроса zapret2") from None
+        if metadata:
+            allowed = target.netloc == "api.github.com"
+        elif hop == 0:
+            allowed = _ZAPRET2_ASSET_URL.fullmatch(url) is not None
+        else:
+            allowed = target.netloc == "release-assets.githubusercontent.com"
+        if target.scheme != "https" or not allowed or target.fragment:
+            raise UpdateError("Недоверенный адрес перенаправления GitHub для zapret2")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.001:
+            raise UpdateError("Истёк срок загрузки zapret2")
+        # curl уже нужен установщику. -q первым отключает пользовательский
+        # curlrc; нет --location, URL следующего запроса проверяется здесь.
+        argv = ["curl", "-q", "--silent", "--globoff", "--proto", "=https",
+                "--max-time", f"{remaining:.3f}", "--max-filesize", str(max_bytes),
+                "--user-agent", _USER_AGENT, "--output", str(dest),
+                "--write-out", "%{http_code}\n%{redirect_url}", "--url", url]
+        if metadata:
+            argv.extend(["--header", "Accept: application/vnd.github+json"])
+        try:
+            res = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                 timeout=remaining, text=True, encoding="utf-8", errors="replace")
+        except subprocess.TimeoutExpired:
+            raise UpdateError("Истёк срок загрузки zapret2") from None
+        except OSError:
+            raise UpdateError("Не удалось запустить curl для проверки zapret2") from None
+        if time.monotonic() >= deadline or res.returncode == 28:
+            raise UpdateError("Истёк срок загрузки zapret2")
+        if res.returncode == 63 or (dest.exists() and dest.stat().st_size > max_bytes):
+            raise UpdateError("Ответ GitHub для zapret2 превышает лимит размера")
+        if res.returncode:
+            raise UpdateError("Не удалось получить ответ GitHub для zapret2")
+        code, _, redirect = res.stdout.partition("\n")
+        if code == "200":
+            return
+        if code not in {"301", "302", "303", "307", "308"} or not redirect:
+            code = code if re.fullmatch(r"[0-9]{3}", code) else "неизвестен"
+            raise UpdateError(f"GitHub не вернул файл zapret2 (HTTP {code})")
+        if hop == _ZAPRET2_MAX_REDIRECTS:
+            raise UpdateError("Слишком много перенаправлений GitHub для zapret2")
+        url = redirect
+
+
 def _fetch_json(url: str) -> Any:
     """Реальный запрос к GitHub API. Вызывается только при явной проверке."""
+    if url == _ZAPRET2_LATEST:
+        with tempfile.TemporaryDirectory(prefix="omavpn-zapret2-release-") as directory:
+            dest = Path(directory) / "release.json"
+            _zapret2_transfer(url, dest, max_bytes=_ZAPRET2_JSON_MAX_BYTES,
+                              timeout=_ZAPRET2_JSON_TIMEOUT, metadata=True)
+            with dest.open("rb") as handle:
+                data = handle.read(_ZAPRET2_JSON_MAX_BYTES + 1)
+            if len(data) > _ZAPRET2_JSON_MAX_BYTES:
+                raise UpdateError("Ответ GitHub для zapret2 превышает лимит размера")
+            return json.loads(data)
     request = urllib.request.Request(
         url,
         headers={"Accept": "application/vnd.github+json", "User-Agent": _USER_AGENT},
@@ -372,6 +452,65 @@ def _release_info(repo: str, fetch: Callable[[str], Any]) -> dict[str, str]:
         return {"tag": "", "url": "", "sha256": "", "error": "GitHub вернул пустой тег"}
     url, digest = _pick_asset(data.get("assets"))
     return {"tag": tag, "url": url, "sha256": digest, "error": ""}
+
+
+def zapret2_release() -> dict[str, str]:
+    """Свежий официальный Linux-архив; не использовать эвристики и кэш updater."""
+    repo = _ZAPRET2_REPO
+    try:
+        release = _fetch_json(_ZAPRET2_LATEST)
+    except UpdateError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise UpdateError("GitHub не ответил на проверку релиза zapret2") from exc
+    if (not isinstance(release, dict) or release.get("draft") is not False
+            or release.get("prerelease") is not False):
+        raise UpdateError("GitHub не вернул стабильный релиз zapret2")
+    tag = release.get("tag_name")
+    if not isinstance(tag, str) or not re.fullmatch(_ZAPRET2_TAG, tag):
+        raise UpdateError("Неожиданный тег релиза zapret2")
+    page = f"https://github.com/{repo}/releases/tag/{tag}"
+    name = f"zapret2-{tag}.tar.gz"
+    url = f"https://github.com/{repo}/releases/download/{tag}/{name}"
+    assets = release.get("assets")
+    if not isinstance(assets, list):
+        raise UpdateError("GitHub не вернул файлы релиза zapret2")
+    matches = [a for a in assets if isinstance(a, dict) and a.get("name") == name]
+    if (len(matches) != 1 or matches[0].get("browser_download_url") != url
+            or matches[0].get("state") != "uploaded"):
+        raise UpdateError("Не найден официальный Linux-архив zapret2")
+    digest = matches[0].get("digest")
+    if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-fA-F]{64}", digest):
+        raise UpdateError("Нет проверяемого SHA-256 Linux-архива zapret2")
+    return {"tag": tag, "name": name, "url": url, "page": page,
+            "sha256": digest[7:].lower(), "source": repo}
+
+
+def prepare_zapret2_archive(release: dict[str, str]) -> Path:
+    """Скачать как обычный пользователь, сверить хеш. Не распаковывать и не запускать."""
+    if os.geteuid() == 0:
+        raise UpdateError("Подготовка архива запрещена от root")
+    directory = Path(tempfile.mkdtemp(prefix="omavpn-zapret2-"))
+    dest = directory / release["name"]
+    try:
+        _default_download(release["url"], dest)
+        if _sha256_file(dest) != release["sha256"]:
+            raise UpdateError("SHA-256 архива zapret2 не совпал; файл не сохранён")
+    except Exception:
+        shutil.rmtree(directory, ignore_errors=True)
+        raise
+    return dest
+
+
+def zapret2_freshness(package_version: str, tag: str) -> str:
+    """Сравнить upstream-часть версии pacman, не угадывая по VCS-суффиксам."""
+    installed = re.fullmatch(
+        rf"(?:[0-9]+:)?v?({_ZAPRET2_VERSION})(?:-[0-9]+(?:\.[0-9]+)*)?",
+        package_version,
+    )
+    if not installed or not re.fullmatch(_ZAPRET2_TAG, tag):
+        return "unknown"
+    return "outdated" if _is_outdated(installed[1], tag) else "current"
 
 
 #: Расширения/типы, которые считаем готовыми архивами для распаковки.
@@ -573,7 +712,6 @@ def _detail(value: Any) -> str:
 
 def _default_download(url: str, dest: Path) -> Path:
     dest.parent.mkdir(parents=True, exist_ok=True)
-    request = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT})
 
     def too_big(size: int) -> UpdateError:
         return UpdateError(
@@ -582,6 +720,11 @@ def _default_download(url: str, dest: Path) -> Path:
         )
 
     try:
+        if _ZAPRET2_ASSET_URL.fullmatch(url):
+            _zapret2_transfer(url, dest, max_bytes=_DOWNLOAD_MAX_BYTES,
+                              timeout=_ZAPRET2_ARCHIVE_TIMEOUT)
+            return dest
+        request = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT})
         with urllib.request.urlopen(request, timeout=_DOWNLOAD_TIMEOUT) as response:
             declared = response.headers.get("Content-Length") if response.headers else None
             if declared is not None:

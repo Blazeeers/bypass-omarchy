@@ -107,6 +107,7 @@ WIZARD_METHODS = frozenset(
         "wizard.finish",
         "wizard.reset",
         "wizard.quick_setup",
+        "wizard.vpn_setup",
     }
 )
 
@@ -404,7 +405,7 @@ class Api:
         перезапуск агента не откатывал шаг.
         """
         current = state.load_state(self.root)
-        if method == "wizard.quick_setup":
+        if method in ("wizard.quick_setup", "wizard.vpn_setup"):
             return self._wizard_quick_setup(params)
         if method == "wizard.status":
             return wizard.status(current)
@@ -434,12 +435,11 @@ class Api:
         return result
 
     def _wizard_quick_setup(self, params: dict[str, Any]) -> dict[str, Any]:
-        """Мастер «в один клик»: подписка → пресет → VPN → zapret → автостарт.
+        """Настройка VPN: подписка → пресет → VPN → автостарт.
 
-        Шаги независимы и терпимы к сбоям: что не вышло — пишем в отчёт, но
-        мастер всё равно закрываем, чтобы пользователь не застрял. Права на
-        системы (zapret) агенту могут быть недоступны — это отражается, но не
-        рвёт настройку VPN/маршрутов.
+        Не запускаем VPN со старой подпиской, если пользователь ввёл новую,
+        а её сохранение не удалось. Системные службы DPI и Telegram этот
+        сценарий не меняет.
         """
         steps: list[dict[str, Any]] = []
 
@@ -450,11 +450,16 @@ class Api:
         sub = params.get("subscription")
         if isinstance(sub, str) and sub.strip():
             try:
-                res = vpn.subscription_set(sub.strip(), root=self.root)
-                note("subscription", bool(res.get("ok")),
-                     res.get("error") or ("сохранена" if res.get("ok") else ""))
-            except Exception as exc:  # noqa: BLE001
-                note("subscription", False, f"{type(exc).__name__}: {exc}")
+                submitted = sub.strip()
+                res = vpn.subscription_set(submitted, root=self.root)
+                ok = bool(res.get("ok"))
+                detail = str(res.get("error") or ("сохранена" if ok else "Не удалось сохранить подписку"))
+                note("subscription", ok, detail.replace(submitted, "[скрыто]"))
+            except Exception:  # noqa: BLE001
+                note("subscription", False, "Не удалось сохранить подписку")
+            if not steps[-1]["ok"]:
+                return {"ok": False, "steps": steps,
+                        "wizard": wizard.status(state.load_state(self.root))}
 
         # 2. Сценарий (пресет) — sane defaults для маршрутов.
         preset_id = params.get("preset")
@@ -478,15 +483,7 @@ class Api:
         except Exception as exc:  # noqa: BLE001
             note("vpn", False, f"{type(exc).__name__}: {exc}")
 
-        # 4. Обход DPI (нужны права; сбой не фатален для настройки).
-        try:
-            res = actions.zapret("start")
-            note("zapret", bool(res.get("ok")),
-                 str(res.get("error") or res.get("reason") or ""))
-        except Exception as exc:  # noqa: BLE001
-            note("zapret", False, f"{type(exc).__name__}: {exc}")
-
-        # 5. Автозапуск при входе.
+        # 4. Автозапуск при входе.
         try:
             with config.settings_lock(self.root):
                 settings = config.load_settings(self.root).data
@@ -496,7 +493,7 @@ class Api:
         except Exception as exc:  # noqa: BLE001
             note("autoconnect", False, f"{type(exc).__name__}: {exc}")
 
-        # 6. Закрыть мастер.
+        # 5. Закрыть мастер.
         current = state.load_state(self.root)
         report = wizard.finish(current)
         state.save_state(current, self.root)
@@ -504,6 +501,107 @@ class Api:
         critical = {"preset", "vpn", "autoconnect"}
         ok = all(s["ok"] for s in steps if s["id"] in critical)
         return {"ok": ok, "steps": steps, "wizard": report}
+
+    @staticmethod
+    def _wizard_dpi_local() -> dict[str, Any]:
+        units = actions.zapret_inventory()
+        old, new = units[actions.ZAPRET_UNIT], units[actions.ZAPRET2_UNIT]
+
+        def absent(unit: dict[str, Any]) -> bool:
+            return (unit["load"] == "not-found" and unit["active"] == "inactive"
+                    and unit["enabled"] == "unknown" and not unit["fragment"])
+
+        plan: dict[str, Any] = {"units": units, "status": "blocked"}
+        if not (absent(old) or
+                (old["load"] in ("loaded", "masked")
+                 and old["active"] in ("inactive", "failed")
+                 and old["enabled"] in ("disabled", "masked", "masked-runtime"))):
+            plan.update(status="migration",
+                        detail="zapret1 активен, включён или его состояние неясно. "
+                               "Мастер его не тронет. Сначала вручную проверьте "
+                               "и мигрируйте службу либо продолжите без настройки DPI.")
+            return plan
+        if absent(new) and os.path.lexists("/opt/zapret2"):
+            plan["detail"] = ("Найден /opt/zapret2 без системного юнита. "
+                              "Проверьте существующую установку вручную.")
+            return plan
+        if not absent(new) and new["load"] not in ("loaded", "masked"):
+            plan["detail"] = "Нельзя подтвердить состояние zapret2.service."
+            return plan
+        if not absent(new):
+            plan.update(status="existing", freshness="unknown",
+                        detail="zapret2 уже установлен. Мастер не будет менять, "
+                               "запускать или перезапускать эту службу.")
+        else:
+            plan.update(status="manual",
+                        detail="Автоустановки нет. По согласию мастер только скачает "
+                               "архив и сверит SHA-256. Системную установку выполняет "
+                               "администратор через доверенный источник пакетов.")
+        return plan
+
+    @staticmethod
+    def _wizard_dpi_existing(
+        plan: dict[str, Any], release: dict[str, str] | None = None, error: str = "",
+    ) -> None:
+        if release is not None:
+            new = plan["units"][actions.ZAPRET2_UNIT]
+            plan["release"] = release
+            plan["freshness"] = updater.zapret2_freshness(new["version"], release["tag"])
+        plan["detail"] += {
+            "unknown": " Актуальность неизвестна.",
+            "current": " Версия пакета не старее стабильного релиза.",
+            "outdated": " Версия пакета старее стабильного релиза.",
+        }[plan["freshness"]]
+        if error:
+            plan["detail"] += f" {error}"
+
+    def _wizard_dpi_plan(self) -> dict[str, Any]:
+        plan = self._wizard_dpi_local()
+        if plan["status"] not in ("manual", "existing"):
+            return plan
+        try:
+            release = updater.zapret2_release()
+        except updater.UpdateError as exc:
+            if plan["status"] == "existing":
+                self._wizard_dpi_existing(plan, error=str(exc))
+            else:
+                plan.update(status="blocked", detail=str(exc))
+        else:
+            if plan["status"] == "existing":
+                self._wizard_dpi_existing(plan, release)
+            else:
+                plan["release"] = release
+        return plan
+
+    def _wizard_dpi_prepare(self, params: dict[str, Any]) -> dict[str, Any]:
+        tag, digest = params.get("tag"), params.get("sha256")
+        if (params.get("confirm") is not True or not isinstance(tag, str) or not tag
+                or not isinstance(digest, str) or not digest):
+            raise RpcError(ERROR_CODES["invalid_params"],
+                           "Нужно согласие на скачивание показанного релиза и SHA-256")
+        plan = self._wizard_dpi_plan()
+        if plan["status"] != "manual":
+            return {"ok": False, "detail": plan["detail"], "plan": plan}
+        release = plan["release"]
+        if tag != release["tag"] or digest != release["sha256"]:
+            return {"ok": False, "detail": "Релиз изменился. Проверьте новый план.",
+                    "plan": plan}
+        # GitHub мог отвечать дольше, чем заняло включение или установка юнита.
+        # Повторяем только локальные проверки, не открывая ещё одно окно сети.
+        plan = self._wizard_dpi_local()
+        if plan["status"] != "manual":
+            if plan["status"] == "existing":
+                self._wizard_dpi_existing(plan, release)
+            return {"ok": False, "detail": plan["detail"], "plan": plan}
+        plan["release"] = release
+        try:
+            archive = updater.prepare_zapret2_archive(release)
+        except updater.UpdateError as exc:
+            return {"ok": False, "detail": str(exc), "plan": plan}
+        except Exception:  # noqa: BLE001
+            return {"ok": False, "detail": "Не удалось скачать или сохранить архив.",
+                    "plan": plan}
+        return {"ok": True, "archive": str(archive), "plan": plan}
 
     # --- службы, маршруты и мастер (Ф8) -----------------------------------
     @staticmethod
@@ -1213,6 +1311,11 @@ class Api:
                     with config.settings_lock(self.root):
                         return self._transfer_call(method, params)
                 return self._transfer_call(method, params)
+        # Чтение системы, GitHub и загрузка артефакта не держат блокировку настроек.
+        if method == "wizard.dpi_plan":
+            return self._wizard_dpi_plan()
+        if method == "wizard.dpi_prepare":
+            return self._wizard_dpi_prepare(params)
         if method in WIZARD_METHODS:
             with self._settings_lock:
                 return self._wizard_call(method, params)

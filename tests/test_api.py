@@ -712,20 +712,21 @@ def test_uninstall_validates_with_settings(agent):
     assert bad["error"]["code"] == -32602
 
 
-def test_wizard_quick_setup_runs_and_tolerates_zapret_failure(tmp_path, monkeypatch):
+@pytest.mark.parametrize("method", ["wizard.quick_setup", "wizard.vpn_setup"])
+def test_wizard_vpn_setup_leaves_zapret_alone(tmp_path, monkeypatch, method):
     from omavpn_core import actions as actions_mod, vpn as vpn_mod
 
     monkeypatch.setattr(vpn_mod, "on", lambda **k: {"ok": True})
-    monkeypatch.setattr(actions_mod, "zapret", lambda op: {"ok": False, "error": "needs_privileges"})
+    monkeypatch.setattr(actions_mod, "zapret", lambda op: pytest.fail(f"unexpected zapret {op}"))
 
     inst = Api(root=tmp_path)
-    res = inst._wizard_quick_setup({"preset": "just"})
+    res = inst.call(method, {"preset": "just"})
 
     by_id = {s["id"]: s for s in res["steps"]}
     assert by_id["preset"]["ok"] is True
     assert by_id["vpn"]["ok"] is True
     assert by_id["autoconnect"]["ok"] is True
-    assert by_id["zapret"]["ok"] is False          # права недоступны — не фатально
+    assert "zapret" not in by_id
     assert res["ok"] is True
     assert res["wizard"]["needed"] is False         # мастер закрыт
 

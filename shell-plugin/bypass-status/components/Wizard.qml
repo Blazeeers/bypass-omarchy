@@ -1,8 +1,5 @@
-// Мастер «Быстрая настройка»: один экран, который реально настраивает систему
-// для нового пользователя — подписка → сценарий → VPN → обход DPI → автостарт.
-//
-// Вся работа — в бэкенде (api.wizard.quick_setup), здесь только ввод и показ
-// отчёта. Это надёжнее, чем цепочка вызовов в QML, и тестируется в Python.
+// Мастер VPN и необязательная подготовка архива zapret2. Системные службы
+// DPI не запускаются из мастера; локальную проверку и загрузку делает агент.
 import QtQuick
 import qs.Commons
 import qs.Commons as Commons
@@ -29,6 +26,10 @@ Item {
   property bool done: false
   property string report: ""
   property bool reportOk: false
+  property var dpiPlan: null
+  property string dpiStatus: ""
+  property string dpiArchive: ""
+  property int dpiRequest: 0
 
   readonly property var presetsList: [
     { id: "just", t: "Просто работает" },
@@ -47,7 +48,55 @@ Item {
       root.done = false
       root.report = ""
       root.busy = false
+      root.dpiRequest++
+      root.dpiPlan = null
+      root.dpiStatus = ""
+      root.dpiArchive = ""
     }
+  }
+
+  function checkDpi(prepare) {
+    if (root.busy || root.done || root.preview) return
+    var method = prepare ? "wizard.dpi_prepare" : "wizard.dpi_plan"
+    var args = prepare ? {confirm: true, tag: root.dpiPlan.release.tag,
+                          sha256: root.dpiPlan.release.sha256} : {}
+    var request = ++root.dpiRequest
+    root.busy = true
+    root.dpiStatus = prepare ? "Скачиваю архив и проверяю SHA-256…" : "Проверяю службы и релиз…"
+    root.dpiArchive = ""
+    Backend.invoke(method, args, function(result, error) {
+      if (request !== root.dpiRequest) return
+      root.busy = false
+      if (error || !result) {
+        root.dpiPlan = null
+        root.dpiStatus = "Проверка DPI не удалась: " + (error || "пустой ответ")
+        return
+      }
+      root.dpiPlan = prepare ? result.plan : result
+      root.dpiStatus = prepare ? (result.ok ? "Архив проверен. Система не изменена."
+                                            : result.detail) : root.dpiPlan.detail
+      if (prepare && result.ok) root.dpiArchive = result.archive
+    })
+  }
+
+  function dpiSummary() {
+    if (!root.dpiPlan) return ""
+    var lines = []
+    var units = root.dpiPlan.units
+    for (var name in units) {
+      var u = units[name]
+      var owner = u.owner === "unpackaged" ? "вне базы pacman"
+                                          : (u.owner === "unknown" ? "неизвестен" : u.owner)
+      lines.push(name + ": " + u.load + ", " + u.active + ", " + u.enabled
+                 + (u.fragment ? "\n" + u.fragment + " — владелец: " + owner
+                   + (u.uid !== undefined ? " (UID " + u.uid + ")" : "")
+                   + ", версия пакета: " + (u.version || "неизвестна") : ""))
+    }
+    var rel = root.dpiPlan.release
+    if (rel) lines.push("Стабильный релиз: " + rel.source + " " + rel.tag
+                        + "\n" + rel.page + "\nSHA-256: " + rel.sha256)
+    if (root.dpiArchive) lines.push("Проверенный архив: " + root.dpiArchive)
+    return lines.join("\n")
   }
 
   // Запуск автоматической настройки (или демо-заглушка в preview).
@@ -61,7 +110,8 @@ Item {
     }
     root.busy = true
     root.report = ""
-    Backend.invoke("wizard.quick_setup",
+    // Новое имя не вызовет старый quick_setup с запуском zapret на старом агенте.
+    Backend.invoke("wizard.vpn_setup",
                    { subscription: root.subUrl, preset: root.presetId },
                    function(result, error) {
       root.busy = false
@@ -87,7 +137,6 @@ Item {
     if (id === "subscription") return "Подписка"
     if (id === "preset") return "Сценарий маршрутов"
     if (id === "vpn") return "Подключение VPN"
-    if (id === "zapret") return "Обход DPI"
     if (id === "autoconnect") return "Автозапуск"
     return String(id)
   }
@@ -128,9 +177,9 @@ Item {
                font.family: root.fontFamily; font.pixelSize: Style.font.title }
         Text {
           width: parent.width
-          text: "Вставь ссылку подписки, выбери сценарий и нажми «Настроить». "
-              + "Мастер сам подключит VPN, включит обход и автозапуск. "
-              + "Всё можно потом поменять во вкладке «Настройки»."
+          text: "Мастер настроит подписку, маршруты, VPN и автозапуск. "
+              + "Системный zapret2 настраивается вручную. Xray и sing-box ставятся "
+              + "через install.sh, Telegram-мост — отдельно через tgwsproxy/install.sh."
           color: root.dim; wrapMode: Text.WordWrap
           font.family: root.fontFamily; font.pixelSize: Style.font.caption
         }
@@ -190,6 +239,51 @@ Item {
           }
         }
 
+        Text {
+          width: parent.width
+          visible: !root.done && root.dpiStatus !== ""
+          text: root.dpiStatus; textFormat: Text.PlainText
+          color: root.fg; wrapMode: Text.Wrap
+          font.family: root.fontFamily; font.pixelSize: Style.font.caption
+        }
+        TextEdit {
+          width: parent.width
+          visible: !root.done && root.dpiPlan !== null
+          text: root.dpiSummary(); textFormat: TextEdit.PlainText
+          readOnly: true; selectByMouse: true
+          color: root.fg; wrapMode: TextEdit.Wrap
+          font.family: root.fontFamily; font.pixelSize: Style.font.caption
+        }
+        Rectangle {
+          visible: !root.done && !root.preview
+          width: parent.width; height: Style.space(36)
+          radius: Style.cornerRadius > 0 ? Style.space(8) : 0
+          color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.06)
+          border.width: 1; border.color: root.hairline
+          Text {
+            anchors.centerIn: parent
+            text: root.dpiPlan ? "Проверить заново" : "Проверить системный zapret2"
+            color: root.fg; font.family: root.fontFamily; font.pixelSize: Style.font.caption
+          }
+          MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                      enabled: !root.busy; onClicked: root.checkDpi(false) }
+        }
+        Rectangle {
+          visible: !root.done && root.dpiPlan !== null && root.dpiPlan.status === "manual"
+                   && root.dpiArchive === ""
+          width: parent.width; height: Style.space(36)
+          radius: Style.cornerRadius > 0 ? Style.space(8) : 0
+          color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.06)
+          border.width: 1; border.color: root.hairline
+          Text {
+            anchors.centerIn: parent
+            text: "Согласен скачать и проверить архив"
+            color: root.fg; font.family: root.fontFamily; font.pixelSize: Style.font.caption
+          }
+          MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                      enabled: !root.busy; onClicked: root.checkDpi(true) }
+        }
+
         // Отчёт
         Rectangle {
           visible: root.done && root.report !== ""
@@ -214,16 +308,19 @@ Item {
         Row {
           width: parent.width; spacing: Style.space(8)
           Rectangle {
-            height: Style.space(40); width: (col.width - Style.space(8)) / 2
+            height: Style.space(40); width: root.done ? col.width
+                                                     : (col.width - Style.space(8)) * 0.72
             radius: Style.cornerRadius > 0 ? Style.space(9) : 0
             color: root.busy ? Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.10)
                              : root.accent
             opacity: root.busy ? 0.7 : 1
             Text {
               anchors.centerIn: parent
-              text: root.busy ? "Настраиваю…"
+              width: parent.width
+              horizontalAlignment: Text.AlignHCenter; wrapMode: Text.WordWrap
+              text: root.busy ? "Подожди…"
                   : (root.done ? (root.reportOk ? "Готово" : "Закрыть")
-                               : "Настроить автоматически")
+                               : "Продолжить без настройки DPI")
               color: root.bg; font.bold: true
               font.family: root.fontFamily; font.pixelSize: Style.font.bodySmall
             }
@@ -234,7 +331,7 @@ Item {
             }
           }
           Rectangle {
-            height: Style.space(40); width: (col.width - Style.space(8)) / 2
+            height: Style.space(40); width: (col.width - Style.space(8)) * 0.28
             visible: !root.done
             radius: Style.cornerRadius > 0 ? Style.space(9) : 0
             color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.06)

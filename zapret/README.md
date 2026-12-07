@@ -25,14 +25,14 @@
 | `zapret-hostlist.sh` | `sudo bash` | режим hostlist + списки Discord/YouTube |
 | `zapret-strategy.sh` | `sudo bash` | ручное переключение/перебор пресетов |
 
-## Порядок установки
+## Системная установка
 
-```bash
-yay -S zapret-git            # или установка zapret2 (bol-van/zapret2)
-sudo bash zapret-setup.sh
-sudo bash zapret-hostlist.sh
-sudo bash zapret-autotune-install.sh   # (по желанию) watchdog zapret1-эпохи
-```
+Для новой установки используйте только [zapret2](https://github.com/bol-van/zapret2).
+[Мастер](../README.md#установка) проверяет официальный релиз и архив, но
+не выполняет системную установку. Это отдельный шаг администратора через
+доверенный пакетный источник. Если `zapret.service` активен или включён,
+сначала вручную мигрируйте его настройки; не включайте оба юнита одновременно.
+Совместимость скриптов ниже с zapret1 предназначена только для старых установок.
 
 Автоподбор стратегии **zapret2** (blockcheck2 → `NFQWS2_OPT`, кэш по сети,
 таймер + NM-хук) ставится сам из `zapret-setup.sh` для версии 2; отключается
