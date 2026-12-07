@@ -692,16 +692,33 @@ POLKIT_DEST=/etc/polkit-1/rules.d/49-omavpn.rules
 POLKIT_RENDERED="$(mktemp)"
 sed -e "s|{{USER}}|$(id -un)|g" "$HERE/system/49-omavpn.rules" >"$POLKIT_RENDERED"
 HOOK_OK=0
-HOOK_CMD=(sh -c "install -d -o root -g root -m 0755 '$SYS_BIN' \
-  && install -o root -g root -m 0755 '$LOCAL_BIN/omavpn' '$SYS_BIN/omavpn' \
-  && install -o root -g root -m 0755 '$BIN_DIR/xray' '$SYS_BIN/xray' \
-  && install -o root -g root -m 0755 '$BIN_DIR/sing-box' '$SYS_BIN/sing-box' \
-  && setcap cap_net_admin,cap_net_raw+ep '$SYS_BIN/sing-box' \
-  && (setcap -r '$BIN_DIR/sing-box' 2>/dev/null || true) \
-  && install -o root -g root -m 0755 '$HOOK_RENDERED' '$HOOK_NM' \
-  && install -o root -g root -m 0755 '$HERE/system/omavpn-net-sleep' '$HOOK_SLEEP' \
-  && install -D -o root -g root -m 0644 '$POLKIT_RENDERED' '$POLKIT_DEST' \
-  && (systemctl try-restart polkit >/dev/null 2>&1 || true)")
+# Код root-части — фиксированный, пути передаются отдельными аргументами.
+# Строка с подстановкой $HOME раньше собиралась в sh -c: путь с кавычкой или
+# shell-синтаксисом исполнялся привилегированной оболочкой. Теперь код не
+# зависит от значений, а "$1"…"$9" приходят как данные.
+HOOK_CMD=(sh -c '
+set -e
+sys_bin=$1
+local_bin=$2
+bin_dir=$3
+hook_rendered=$4
+here=$5
+polkit_rendered=$6
+hook_nm=$7
+hook_sleep=$8
+polkit_dest=$9
+install -d -o root -g root -m 0755 "$sys_bin"
+install -o root -g root -m 0755 "$local_bin/omavpn" "$sys_bin/omavpn"
+install -o root -g root -m 0755 "$bin_dir/xray" "$sys_bin/xray"
+install -o root -g root -m 0755 "$bin_dir/sing-box" "$sys_bin/sing-box"
+setcap cap_net_admin,cap_net_raw+ep "$sys_bin/sing-box"
+setcap -r "$bin_dir/sing-box" 2>/dev/null || true
+install -o root -g root -m 0755 "$hook_rendered" "$hook_nm"
+install -o root -g root -m 0755 "$here/system/omavpn-net-sleep" "$hook_sleep"
+install -D -o root -g root -m 0644 "$polkit_rendered" "$polkit_dest"
+systemctl try-restart polkit >/dev/null 2>&1 || true
+' sh "$SYS_BIN" "$LOCAL_BIN" "$BIN_DIR" "$HOOK_RENDERED" "$HERE" \
+  "$POLKIT_RENDERED" "$HOOK_NM" "$HOOK_SLEEP" "$POLKIT_DEST")
 if sudo -n "${HOOK_CMD[@]}" 2>/dev/null; then
   HOOK_OK=1
 elif [ -t 0 ] && [ -t 1 ] && sudo "${HOOK_CMD[@]}"; then
@@ -726,9 +743,10 @@ else
   warn "Не удалось выполнить root-часть (нет root)."
   warn "Без неё не будет root-owned бинарников, caps, хуков и polkit-правила."
   warn "Туннель будет восстанавливаться по таймеру guard, а не сразу после сна."
-  warn "Поставить вручную: sudo install -o root -g root -m 0755 system/95-omavpn-net $HOOK_NM"
-  warn "                   sudo install -o root -g root -m 0755 system/omavpn-net-sleep $HOOK_SLEEP"
-  warn "Polkit от 4 запросов: sudo install -D -m 0644 system/49-omavpn.rules $POLKIT_DEST"
+  warn "Поставить вручную:"
+  warn "  sed -e 's|@USER@|$(id -un)|g' -e 's|@UID@|$(id -u)|g' system/95-omavpn-net | sudo tee $HOOK_NM >/dev/null && sudo chmod 0755 $HOOK_NM"
+  warn "  sudo install -o root -g root -m 0755 system/omavpn-net-sleep $HOOK_SLEEP"
+  warn "  sed 's|{{USER}}|$(id -un)|g' system/49-omavpn.rules | sudo tee $POLKIT_DEST >/dev/null && sudo chmod 0644 $POLKIT_DEST"
   warn "Caps: sudo setcap cap_net_admin,cap_net_raw+ep $SYS_BIN/sing-box"
 fi
 
@@ -1294,8 +1312,9 @@ Root-часть НЕ выполнена: нет root-owned бинарников 
 нет caps на системном sing-box, нет хуков NetworkManager/sleep и polkit-правила.
 Без caps TUN-туннель не поднимется — VPN работать не будет.
 
-Повторить установку с root (одна команда):
-  cd $HERE && sudo ./install.sh
+Повторить установку (root-пароль установщик спросит сам):
+  cd $HERE && ./install.sh
+Запуск через sudo запрещён: пользовательская часть уедет в /root.
 Если sudo недоступен, тот же ./install.sh из терминала сам попробует pkexec.
 EOF
   fi

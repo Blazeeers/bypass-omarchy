@@ -160,7 +160,10 @@ def test_root_denied_blocks_autostart_and_success(tmp_path, root_fail, rc, autos
     if rc != 0:
         assert "Готово" not in proc.stdout + proc.stderr, "нельзя писать «Готово»"
         assert "root-owned" in proc.stderr and "caps" in proc.stderr
-        assert "sudo ./install.sh" in proc.stderr, "нужна точная команда повтора"
+        assert "./install.sh" in proc.stderr, "нужна точная команда повтора"
+        assert (
+            "sudo ./install.sh" not in proc.stderr
+        ), "запуск через sudo запрещён: пользовательская часть уедет в /root"
         assert "VPN работать не будет" in proc.stderr
     else:
         assert "Готово" not in proc.stdout + proc.stderr

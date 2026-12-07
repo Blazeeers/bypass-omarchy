@@ -266,7 +266,7 @@ def test_agent_unit_keeps_vpn_on_restart():
 def test_installer_ships_root_owned_binaries_and_uses_them_in_hook():
     install = (REPO / "install.sh").read_text(encoding="utf-8")
     assert "/usr/local/libexec/omavpn" in install
-    assert "setcap cap_net_admin,cap_net_raw+ep '$SYS_BIN/sing-box'" in install
+    assert 'setcap cap_net_admin,cap_net_raw+ep "$sys_bin/sing-box"' in install
     assert "omavpn-net-rebuild" in install
     hook = (REPO / "system" / "95-omavpn-net").read_text(encoding="utf-8")
     assert "omavpn-net-rebuild.service" in hook

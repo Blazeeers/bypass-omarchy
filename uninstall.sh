@@ -3,7 +3,27 @@
 set -euo pipefail
 
 HOME_DIR="${HOME:?}"
-PURGE="${1:-}"
+
+usage() {
+  cat <<'EOF'
+Удаление omavpn.
+
+  ./uninstall.sh            удалить программу, сохранить настройки
+  ./uninstall.sh --purge    удалить программу и настройки
+  ./uninstall.sh --help     показать эту справку
+EOF
+}
+
+case "${1:-}" in
+  "") PURGE="" ;;
+  --purge) PURGE="--purge" ;;
+  -h|--help) usage; exit 0 ;;
+  *)
+    printf 'Неизвестный аргумент: %s\n\n' "$1" >&2
+    usage >&2
+    exit 2
+    ;;
+esac
 
 abort_cleanup() {
   printf '%s\nПользовательские файлы не удалены.\n' "$1" >&2
