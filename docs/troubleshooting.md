@@ -60,6 +60,10 @@ VPN (`omavpn on`, смени профиль).
 
 ## zapret не обходит
 
+С 4.0.2 обход ставится пакетом `zapret2-bin` из AUR, а zapret1 переводится на
+него автоматически. Состояние миграции: `bypass-status | jq .zapret2`; где
+бэкап, как откатиться и что делать без AUR-хелпера — `docs/zapret2.md`.
+
 ```bash
 systemctl status zapret.service
 journalctl -u zapret.service -n 50

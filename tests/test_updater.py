@@ -6,7 +6,7 @@ import hashlib
 
 import pytest
 
-from omavpn_core import updater
+from omavpn_core import paths, updater
 
 COMPS = list(updater.COMPONENTS)
 
@@ -198,3 +198,106 @@ def test_download_stops_when_stream_exceeds_limit(tmp_path, monkeypatch):
         updater._default_download("https://example/artifact", dest)
 
     assert not dest.exists(), "частичный файл должен быть удалён"
+
+
+# --- zapret2 в результате обновления программы -------------------------------
+
+def _zapret2_state(root, phase: str, **values: str) -> None:
+    directory = paths.root(root) / "etc" / "omavpn"
+    directory.mkdir(parents=True, exist_ok=True)
+    lines = [f"phase={phase}\n"] + [f"{key}={value}\n" for key, value in values.items()]
+    (directory / "zapret2.install-state").write_text("".join(lines), encoding="utf-8")
+
+
+def _program_mocks(tmp_path, payload: bytes):
+    """Downloader/backup/verify для program и счётчик установок."""
+    calls: list[str] = []
+
+    def downloader(url, dest):
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(payload)
+        return dest
+
+    def backup(name, root):
+        return tmp_path / "backup"
+
+    def installer(name, path, root):
+        calls.append(name)
+        return {"ok": True}
+
+    def verify(name, root):
+        return {"ok": True}
+
+    return {"downloader": downloader, "backup": backup,
+            "installer": installer, "verify": verify, "calls": calls}
+
+
+def test_program_update_survives_zapret2_failure(tmp_path):
+    """Провал zapret2 не делает обновление программы неуспешным."""
+    payload = b"program-package"
+    digest = hashlib.sha256(payload).hexdigest()
+    _zapret2_state(tmp_path, "failed", reason="setup failed",
+                   backup="/var/backups/omavpn/zapret1-20260101-000000",
+                   rollback="ok")
+    mocks = _program_mocks(tmp_path, payload)
+
+    result = updater.update_component(
+        "program", root=tmp_path, url="https://example/omavpn.tar.gz",
+        sha256=digest, downloader=mocks["downloader"], backup=mocks["backup"],
+        installer=mocks["installer"], verify=mocks["verify"],
+    )
+
+    assert result["ok"] is True, result
+    assert result["failed"] == []
+    assert result["updated"] == ["program"]
+    assert result["zapret2"]["phase"] == "failed"
+    assert result["notes"] and "провал" in result["notes"][0]
+    assert mocks["calls"] == ["program"], \
+        "статус zapret2 только читается: второй заход установщика не нужен"
+
+
+def test_program_update_without_zapret2_failure_has_no_notes(tmp_path):
+    payload = b"program-package"
+    digest = hashlib.sha256(payload).hexdigest()
+    _zapret2_state(tmp_path, "adopted", version="1:1.0.8-1")
+    mocks = _program_mocks(tmp_path, payload)
+
+    result = updater.update_component(
+        "program", root=tmp_path, url="https://example/omavpn.tar.gz",
+        sha256=digest, downloader=mocks["downloader"], backup=mocks["backup"],
+        installer=mocks["installer"], verify=mocks["verify"],
+    )
+
+    assert result["ok"] is True
+    assert result["zapret2"]["phase"] == "adopted"
+    assert "notes" not in result
+
+
+def test_update_all_attaches_zapret2_when_program_updated(tmp_path, monkeypatch):
+    payload = b"program-package"
+    digest = hashlib.sha256(payload).hexdigest()
+    _zapret2_state(tmp_path, "failed", reason="setup failed")
+    cache = paths.state_dir(tmp_path) / "updates.json"
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    cache.write_text(
+        '{"checked":0,"outdated":[],"components":{},'
+        '"program":{"url":"https://example/omavpn.tar.gz",'
+        f'"sha256":"{digest}"}},"error":""}}',
+        encoding="utf-8")
+
+    # check() в update_all не должен ходить в сеть: только «программа устарела».
+    monkeypatch.setattr(updater, "check", lambda **kwargs: {
+        "outdated": [], "program": {"outdated": True}})
+    mocks = _program_mocks(tmp_path, payload)
+
+    result = updater.update_all(
+        root=tmp_path, downloader=mocks["downloader"], backup=mocks["backup"],
+        installer=mocks["installer"], verify=mocks["verify"],
+    )
+
+    assert result["ok"] is True, result
+    assert result["failed"] == []
+    assert "program" in result["updated"]
+    assert result["zapret2"]["phase"] == "failed"
+    assert result["notes"] and "провал" in result["notes"][0]
+    assert mocks["calls"] == ["program"]

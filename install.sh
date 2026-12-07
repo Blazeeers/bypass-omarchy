@@ -36,6 +36,8 @@ usage() {
   ./install.sh --plugin-only  только QML-панель в $PLUGIN_DIR.
                               Без root (sudo/pkexec/setcap), без бинарей, агента,
                               CLI, lib, хуков, юнитов и таймеров. Алиас: --no-root.
+  ./install.sh --no-zapret2   не ставить zapret2-bin и не мигрировать zapret1.
+                              Всё остальное устанавливается как обычно.
   ./install.sh --help         эта справка.
 EOF
 }
@@ -43,9 +45,11 @@ EOF
 # Режим выбирается до любых проверок зависимостей и записей: --plugin-only не
 # должен требовать curl/jq и тем более трогать VPN-часть.
 PLUGIN_ONLY=0
+SKIP_ZAPRET2=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --plugin-only|--no-root) PLUGIN_ONLY=1 ;;
+    --no-zapret2) SKIP_ZAPRET2=1 ;;
     -h|--help) usage; exit 0 ;;
     *) printf 'Неизвестный аргумент: %s\n\n' "$1" >&2; usage >&2; exit 2 ;;
   esac
@@ -214,6 +218,20 @@ write_unit() { # $1 — путь юнита, stdin — новое содержи
   rm -f "$new"
 }
 
+# Скрипт из бандла в установленную раскладку. Режим — по shebang: с `#!` это
+# команда (0755), без него — source-only (0644). Равное содержимое не
+# перезаписываем: повторный install.sh не должен дёргать mtime и плодить копии.
+write_script() { # $1 — источник, $2 — цель
+  local src="$1" dest="$2" mode=0644
+  if head -n 1 "$src" 2>/dev/null | grep -q '^#!'; then
+    mode=0755
+  fi
+  if [ -f "$dest" ] && cmp -s "$src" "$dest"; then
+    return 0
+  fi
+  install -m "$mode" "$src" "$dest"
+}
+
 verify_sha256() { # $1 — файл, $2 — ожидаемый sha256, $3 — имя
   if [ -z "$2" ]; then
     echo "Нет sha256 для $3. Задай XRAY_SHA256/SB_SHA256 для своей версии и повтори."
@@ -319,6 +337,26 @@ warn "Без root установка продолжится: CLI и виджет
 # --- CLI --------------------------------------------------------------------
 say "Ставлю CLI в $LOCAL_BIN/omavpn"
 install -m 0755 "$HERE/bin/omavpn" "$LOCAL_BIN/omavpn"
+
+# --- zapret-скрипты ---------------------------------------------------------
+# omavpn-zapret2-install ищет соседей рядом с собой (бандл — bin/../zapret) или
+# в установленной раскладке ~/.local/share/omavpn/zapret. Без этих файлов
+# установщик не найдёт ни zapret-env.sh, ни мигратор, и обновление компонента
+# «zapret» из панели останется без shell-части.
+if [ -f "$HERE/bin/omavpn-zapret2-install" ]; then
+  install -m 0755 "$HERE/bin/omavpn-zapret2-install" "$LOCAL_BIN/omavpn-zapret2-install"
+fi
+if [ -d "$HERE/zapret" ]; then
+  say "Ставлю zapret-скрипты в $SHARE/zapret…"
+  mkdir -p "$SHARE/zapret"
+  for name in zapret2-state.sh zapret2-migrate.sh zapret2-wan.sh \
+              zapret-setup.sh zapret2-strategy.sh zapret2-strategy-install.sh \
+              zapret-env.sh; do
+    if [ -f "$HERE/zapret/$name" ]; then
+      write_script "$HERE/zapret/$name" "$SHARE/zapret/$name"
+    fi
+  done
+fi
 
 # --- Пересборка TUN после сети/сна: user-юнит ------------------------------
 # Root-хук только стартует этот юнит; вся логика (пробы, restart) выполняется
@@ -1103,6 +1141,38 @@ if command -v systemctl >/dev/null 2>&1 \
   fi
 fi
 
+# --- zapret2: пакет и миграция с zapret1 ------------------------------------
+# Вызов стоит в самом конце: runtime и CLI уже разложены, root-часть отработала.
+# Без --no-zapret2 установщик сам поставит zapret2-bin (только готовые бинарники)
+# и мигрирует zapret1. Результат — отдельная строка ZAPRET2_NOTE: неудача
+# zapret2 не делает установку неуспешной, RUNTIME_OK и итоговый код от неё не
+# зависят (пакетный менеджер и мигратор отвечают только за zapret2).
+ZAPRET2_NOTE=""
+ZAPRET2_INSTALLER="${OMAVPN_ZAPRET2_INSTALL:-$HERE/bin/omavpn-zapret2-install}"
+install_zapret2() {
+  local out="" rc=0
+  if [ "$PLUGIN_ONLY" = 1 ]; then
+    ZAPRET2_NOTE="zapret2: пропущен — режим --plugin-only"
+    return 0
+  fi
+  if [ "$SKIP_ZAPRET2" = 1 ]; then
+    ZAPRET2_NOTE="zapret2: пропущен — --no-zapret2"
+    return 0
+  fi
+  if [ ! -f "$ZAPRET2_INSTALLER" ]; then
+    ZAPRET2_NOTE="zapret2: пропущен — нет $ZAPRET2_INSTALLER"
+    return 0
+  fi
+  out="$(bash "$ZAPRET2_INSTALLER" --quiet 2>/dev/null)" || rc=$?
+  if [ -n "$out" ]; then
+    ZAPRET2_NOTE="$(printf '%s\n' "$out" | tail -n1)"
+  else
+    ZAPRET2_NOTE="zapret2: не установлен (код $rc)"
+  fi
+  return 0
+}
+install_zapret2
+
 # --- Итог -------------------------------------------------------------------
 # «Готово» без работающего агента — ровно та ошибка, из-за которой панель на
 # чистой установке оставалась без данных. Отсутствие root-части тоже провал:
@@ -1132,6 +1202,8 @@ EOF
 VPN-таймеры (guard, route-audit, refilter, updates) включены: $TIMERS_OK (1 — да).
 Автозапуск агента: $AUTOSTART_ENABLED (1 — включён).
 
+$ZAPRET2_NOTE
+
 Проверить: systemctl --user status $AGENT_UNIT_NAME
            journalctl --user -u $AGENT_UNIT_NAME -n 50
 
@@ -1148,6 +1220,8 @@ fi
 cat <<EOF
 
 Готово.
+
+  $ZAPRET2_NOTE
 
   Подключить:      omavpn on
   Отключить:       omavpn off

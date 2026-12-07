@@ -59,6 +59,7 @@ from . import (
     updater,
     vpn,
     wizard,
+    zapret2,
 )
 from .events import EventBus, state_event
 from .jobs import JobManager
@@ -134,6 +135,12 @@ SERVICE_METHODS = frozenset(
         "wizard.test",
     }
 )
+
+#: Пакеты legacy zapret1 — те же, что в ``z2_legacy_package`` (zapret2-state.sh).
+_LEGACY_ZAPRET_PACKAGES = ("zapret-git", "zapret")
+#: Коды ``bin/omavpn-zapret2-install``, когда попытка не провалена: готово,
+#: отложено до терминала, нужен пользователь. Код 5 — провал миграции.
+_DPI_INSTALL_OK_CODES = (0, 3, 4)
 
 
 def default_socket_path(root: str | os.PathLike[str] | None = None) -> Path:
@@ -502,41 +509,123 @@ class Api:
         ok = all(s["ok"] for s in steps if s["id"] in critical)
         return {"ok": ok, "steps": steps, "wizard": report}
 
-    @staticmethod
-    def _wizard_dpi_local() -> dict[str, Any]:
+    def _wizard_dpi_local(self) -> dict[str, Any]:
+        """Локальный план DPI без сети: что найдено и какой шаг дальше.
+
+        ``status`` — старые значения для совместимости с панелью
+        (``migration``/``blocked``/``existing``/``manual``). ``state`` —
+        машинный статус этапа 3b: ``installable`` (ничего нет),
+        ``migratable`` (найден zapret1), ``pending`` (пакет поставлен или
+        установка отложена, ждём WAN/пароль), ``foreign`` (чужой
+        /opt/zapret2), ``adopted``/``migrated`` (уже управляем),
+        ``blocked`` (состояние или права не подтверждаются).
+        ``next_action``: ``install|migrate|wait|none|manual``.
+        """
         units = actions.zapret_inventory()
         old, new = units[actions.ZAPRET_UNIT], units[actions.ZAPRET2_UNIT]
+        z2 = zapret2.status(self.root)
+        phase = str(z2.get("phase") or "")
+        # Пути установок — из резолверов zapret2: override и песочница
+        # учитываются, настоящий /opt в тестах не читается.
+        legacy_path = str(zapret2.legacy_dir(self.root))
+        zapret2_path = str(zapret2.dir(self.root))
 
         def absent(unit: dict[str, Any]) -> bool:
             return (unit["load"] == "not-found" and unit["active"] == "inactive"
                     and unit["enabled"] == "unknown" and not unit["fragment"])
 
-        plan: dict[str, Any] = {"units": units, "status": "blocked"}
-        if not (absent(old) or
-                (old["load"] in ("loaded", "masked")
-                 and old["active"] in ("inactive", "failed")
-                 and old["enabled"] in ("disabled", "masked", "masked-runtime"))):
-            plan.update(status="migration",
-                        detail="zapret1 активен, включён или его состояние неясно. "
-                               "Мастер его не тронет. Сначала вручную проверьте "
-                               "и мигрируйте службу либо продолжите без настройки DPI.")
+        def legacy(unit: dict[str, Any]) -> bool:
+            # Юнит, пакет-владелец юнита или каталог /opt/zapret — любой след
+            # zapret1, как z2_legacy_any в zapret2-state.sh. Процесс nfqws не
+            # проверяем: pgrep в API не запускается.
+            return (not absent(unit) or unit.get("owner") in _LEGACY_ZAPRET_PACKAGES
+                    or os.path.lexists(legacy_path))
+
+        plan: dict[str, Any] = {"units": units, "status": "blocked",
+                                "state": "blocked", "next_action": "manual"}
+        # systemd не подтвердил состояние юнита (``unknown`` — нет ответа,
+        # ``error``/``bad-setting`` и подобное). Тогда ни marker, ни фаза не
+        # дают права считать установку нашей: ничего не скачиваем и не ставим,
+        # пока состояние не подтвердится.
+        if new["load"] not in ("loaded", "masked", "not-found"):
+            plan["detail"] = ("Не удалось подтвердить состояние zapret2.service. "
+                              "Мастер ничего не скачивает и не меняет — "
+                              "повторите проверку позже.")
             return plan
-        if absent(new) and os.path.lexists("/opt/zapret2"):
-            plan["detail"] = ("Найден /opt/zapret2 без системного юнита. "
-                              "Проверьте существующую установку вручную.")
-            return plan
-        if not absent(new) and new["load"] not in ("loaded", "masked"):
-            plan["detail"] = "Нельзя подтвердить состояние zapret2.service."
-            return plan
-        if not absent(new):
-            plan.update(status="existing", freshness="unknown",
+
+        marked = os.path.lexists(str(zapret2.marker_path(self.root)))
+        managed = marked or phase in zapret2.ACTIVE_PHASES
+        # «Наш» zapret2 — marker принятого конфига или фаза adopted/migrated
+        # при подтверждённом юните, либо живой юнит zapret2 (активен или
+        # включён) без признаков незавершённой установки. Проверяем это раньше
+        # остатков zapret1: неактивный юнит, пакет-владелец или /opt/zapret
+        # после миграции остаются на диске и не должны возвращать план в
+        # migration, если zapret2 уже принят.
+        ours = (
+            managed and new["load"] in ("loaded", "masked", "not-found")
+        ) or (
+            new["load"] == "loaded"
+            and (new["active"] == "active" or new["enabled"] == "enabled")
+            and phase not in ("pending", "installed", "foreign", "failed"))
+
+        if ours:
+            state = "migrated" if phase == "migrated" else "adopted"
+            if absent(new):
+                plan.update(status="existing", state=state, next_action="none",
+                            detail="zapret2 уже под управлением omavpn, но системный "
+                                   "юнит не найден. Мастер ничего не меняет — "
+                                   "проверьте установку вручную.")
+                return plan
+            if new["load"] not in ("loaded", "masked"):
+                plan["detail"] = "Нельзя подтвердить состояние zapret2.service."
+                return plan
+            plan.update(status="existing", freshness="unknown", next_action="none",
+                        state=state,
                         detail="zapret2 уже установлен. Мастер не будет менять, "
                                "запускать или перезапускать эту службу.")
-        else:
-            plan.update(status="manual",
-                        detail="Автоустановки нет. По согласию мастер только скачает "
-                               "архив и сверит SHA-256. Системную установку выполняет "
-                               "администратор через доверенный источник пакетов.")
+            return plan
+
+        if legacy(old):
+            plan.update(status="migration", state="migratable", next_action="migrate",
+                        detail="Найден zapret1 (служба, пакет или /opt/zapret). "
+                               "По согласию мастер поставит zapret2 и переведёт "
+                               "конфигурацию с бэкапом; без согласия не трогает.")
+            return plan
+
+        if phase == "foreign" or (
+                os.path.lexists(zapret2_path) and not managed
+                and phase not in ("pending", "installed", "failed")):
+            plan.update(state="foreign",
+                        detail="Найден /opt/zapret2 без метки omavpn. "
+                               "Чужую установку мастер не меняет — проверьте вручную.")
+            return plan
+
+        if phase in ("pending", "installed"):
+            if not absent(new):
+                plan.update(status="existing", state="pending", next_action="wait",
+                            detail="Пакет zapret2 поставлен, установка не завершена: "
+                                   "ждём WAN или действие пользователя.")
+            else:
+                plan.update(status="manual", state="pending", next_action="wait",
+                            detail="Установка zapret2 отложена — ждём WAN, пароль или "
+                                   "терминал. Повторный запуск продолжит с этого места.")
+            return plan
+
+        if os.path.lexists(zapret2_path):
+            # Каталог не наш (иначе выше — foreign), но системного юнита нет.
+            if phase == "failed":
+                plan.update(state="blocked", detail=zapret2.describe(z2))
+            else:
+                plan.update(state="adopted",
+                            detail="Найден /opt/zapret2 без системного юнита. "
+                                   "Проверьте существующую установку вручную.")
+            return plan
+        if phase == "failed":
+            plan.update(state="blocked", detail=zapret2.describe(z2))
+            return plan
+        plan.update(status="manual", state="installable", next_action="install",
+                    detail="zapret2 и zapret1 не найдены. По согласию мастер поставит "
+                           "zapret2-bin и примет установку под управление omavpn.")
         return plan
 
     @staticmethod
@@ -557,7 +646,10 @@ class Api:
 
     def _wizard_dpi_plan(self) -> dict[str, Any]:
         plan = self._wizard_dpi_local()
-        if plan["status"] not in ("manual", "existing"):
+        # Сеть нужна только для «ничего нет» и «уже стоит». Отложенная
+        # установка, чужой /opt/zapret2, провал и миграция решаются локально.
+        if plan["status"] not in ("manual", "existing") or plan["state"] in (
+                "pending", "foreign", "blocked", "migratable"):
             return plan
         try:
             release = updater.zapret2_release()
@@ -565,7 +657,8 @@ class Api:
             if plan["status"] == "existing":
                 self._wizard_dpi_existing(plan, error=str(exc))
             else:
-                plan.update(status="blocked", detail=str(exc))
+                plan.update(status="blocked", state="blocked",
+                            next_action="manual", detail=str(exc))
         else:
             if plan["status"] == "existing":
                 self._wizard_dpi_existing(plan, release)
@@ -590,7 +683,7 @@ class Api:
         # Повторяем только локальные проверки, не открывая ещё одно окно сети.
         plan = self._wizard_dpi_local()
         if plan["status"] != "manual":
-            if plan["status"] == "existing":
+            if plan["status"] == "existing" and plan["state"] != "pending":
                 self._wizard_dpi_existing(plan, release)
             return {"ok": False, "detail": plan["detail"], "plan": plan}
         plan["release"] = release
@@ -602,6 +695,71 @@ class Api:
             return {"ok": False, "detail": "Не удалось скачать или сохранить архив.",
                     "plan": plan}
         return {"ok": True, "archive": str(archive), "plan": plan}
+
+    @staticmethod
+    def _zapret2_installer() -> Path:
+        """Путь к ``bin/omavpn-zapret2-install``: бандл, копия или override.
+
+        Порядок: ``OMAVPN_ZAPRET2_INSTALL`` (тесты и нестандартная установка),
+        скрипт рядом с репозиторием, затем копия, которую кладёт ``install.sh``
+        в ``~/.local/bin``.
+        """
+        override = os.environ.get("OMAVPN_ZAPRET2_INSTALL", "").strip()
+        if override:
+            return Path(override).expanduser()
+        bundle = Path(__file__).resolve().parents[2] / "bin" / "omavpn-zapret2-install"
+        if bundle.is_file():
+            return bundle
+        return Path.home() / ".local" / "bin" / "omavpn-zapret2-install"
+
+    @staticmethod
+    def _installer_note(code: int, output: str = "") -> str:
+        """Короткая строка для панели по коду ``omavpn-zapret2-install``."""
+        lines = [line.strip() for line in (output or "").splitlines() if line.strip()]
+        if code == 0:
+            return "zapret2 установлен или уже под управлением omavpn."
+        if code == 3:
+            return "Установка отложена: продолжите её в открытом терминале."
+        if code == 4:
+            return ("Нужен AUR-хелпер (paru/yay) или права root — "
+                    "поставьте пакет вручную или запустите install.sh.")
+        if code == 5:
+            backup = next((line for line in reversed(lines) if "бэкап" in line), "")
+            return "Провал установки" + (f": {backup}" if backup
+                                         else "; бэкап — см. вывод установщика.")
+        return f"Установщик завершился с кодом {code}."
+
+    def _wizard_dpi_install(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Согласие → запуск установщика zapret2 без shell.
+
+        Уже принятую или чужую установку мастер не трогает: установщик не
+        зовётся, ответ объясняет почему. В остальных случаях запускается
+        ``omavpn-zapret2-install --quiet``; установка может ждать пароль и
+        открывать терминал, поэтому ответ собирается по коду выхода.
+        """
+        if params.get("confirm") is not True:
+            raise RpcError(ERROR_CODES["invalid_params"],
+                           "Нужно явное согласие на установку zapret2")
+        plan = self._wizard_dpi_local()
+        if plan["state"] in ("foreign", "adopted", "migrated", "blocked"):
+            return {"ok": False, "code": None, "note": plan["detail"], "plan": plan}
+        installer = self._zapret2_installer()
+        if not installer.is_file():
+            return {"ok": False, "code": None,
+                    "note": f"Не найден установщик: {installer}", "plan": plan}
+        try:
+            proc = subprocess.run(
+                [str(installer), "--quiet"],
+                capture_output=True, text=True, timeout=900, check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return {"ok": False, "code": None,
+                    "note": f"Установщик не запустился: {exc}", "plan": plan}
+        code = int(proc.returncode)
+        output = "\n".join(part for part in (proc.stdout, proc.stderr) if part)
+        return {"ok": code in _DPI_INSTALL_OK_CODES, "code": code,
+                "note": self._installer_note(code, output),
+                "plan": self._wizard_dpi_local()}
 
     # --- службы, маршруты и мастер (Ф8) -----------------------------------
     @staticmethod
@@ -1316,6 +1474,8 @@ class Api:
             return self._wizard_dpi_plan()
         if method == "wizard.dpi_prepare":
             return self._wizard_dpi_prepare(params)
+        if method == "wizard.dpi_install":
+            return self._wizard_dpi_install(params)
         if method in WIZARD_METHODS:
             with self._settings_lock:
                 return self._wizard_call(method, params)

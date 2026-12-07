@@ -47,7 +47,7 @@ except ImportError:  # pragma: no cover - Windows/нестандартная с�
     fcntl = None
 
 from . import __version__ as APP_VERSION
-from . import config, paths, store
+from . import config, paths, store, zapret2
 
 __all__ = [
     "COMPONENTS",
@@ -717,6 +717,40 @@ def _work_dir(root: str | os.PathLike[str] | None) -> Path:
     return paths.ensure_dir(paths.cache_dir(root) / "updates")
 
 
+#: С версии 4.0.2 «zapret» — это zapret2 из AUR (пакет ``zapret2-bin``).
+#: Распаковывать tarball upstream поверх ``/opt/zapret2`` нельзя: файлами
+#: владеет пакет, а конфиг и юниты ведёт мигратор. Обновление — через
+#: pacman/панель, поэтому установщик честно отказывается (manual), а не пишет
+#: смесь версий. Без zapret2 прежний путь (share/omavpn/zapret) не меняется.
+_ZAPRET2_MANUAL_REASON = (
+    "zapret2 управляется пакетом: обновление через pacman/панель "
+    "(распаковка релиза поверх /opt/zapret2 отключена)"
+)
+
+
+def _zapret2_dir(root: str | os.PathLike[str] | None = None) -> Path | None:
+    """Каталог zapret2, если он есть.
+
+    Путь берём из :func:`omavpn_core.zapret2.dir`: он учитывает
+    ``ZAPRET2_DIR_OVERRIDE`` и песочницу, поэтому настоящий ``/opt`` не читается.
+    """
+    path = zapret2.dir(root)
+    return path if path.exists() else None
+
+
+def _zapret2_installed(root: str | os.PathLike[str] | None = None) -> bool:
+    """Стоит ли zapret2 — без процессов: каталог, marker или state."""
+    if _zapret2_dir(root) is not None:
+        return True
+    try:
+        state = zapret2.status(root)
+    except Exception:  # noqa: BLE001 — состояние не должно ломать обновление
+        return False
+    if state.get("phase") in zapret2.ACTIVE_PHASES + ("pending",):
+        return True
+    return zapret2.marker_path(root).is_file()
+
+
 def _ok(value: Any) -> bool:
     """Результат callback: словарь с ``ok``, ``None`` (успех) или bool."""
     if isinstance(value, dict):
@@ -909,6 +943,10 @@ def _default_installer(
             shutil.rmtree(staging, ignore_errors=True)
         return {"ok": True, "version": ""}
     if name == "zapret":
+        if _zapret2_installed(root):
+            # Прямой вызов установщика тоже не должен писать поверх пакетного
+            # /opt/zapret2: это дало бы смесь версий и ложный «успех».
+            return {"ok": False, "manual": True, "error": _ZAPRET2_MANUAL_REASON}
         target = share / "zapret"
         target.parent.mkdir(parents=True, exist_ok=True)
         staging = Path(tempfile.mkdtemp(prefix="omavpn-zapret-", dir=str(_work_dir(root))))
@@ -1268,6 +1306,21 @@ def _default_restore(
     return ok
 
 
+def _attach_zapret2(
+    result: dict[str, Any],
+    root: str | os.PathLike[str] | None,
+) -> dict[str, Any]:
+    """Добавить снимок zapret2 к результату обновления (ok/failed не меняем)."""
+    try:
+        state = zapret2.status(root)
+    except Exception:  # noqa: BLE001 — чтение состояния не должно ронять обновление
+        return result
+    result["zapret2"] = state
+    if state.get("phase") == "failed":
+        result.setdefault("notes", []).append(zapret2.describe(state))
+    return result
+
+
 def _failure(
     name: str,
     reason: str,
@@ -1395,6 +1448,11 @@ def _update_component_locked(
                 manual=True,
             )
 
+    if name == "zapret" and _zapret2_installed(root):
+        # До скачивания и бэкапа: zapret2 живёт пакетом, а не tarball'ом.
+        # install.sh зовёт наш установщик сам, агент второй раз его не зовёт.
+        return _failure(name, _ZAPRET2_MANUAL_REASON, manual=True)
+
     if url is None or sha256 is None:
         snapshot = cached(root)
         source = snapshot.get("components", {}).get(name)
@@ -1471,13 +1529,20 @@ def _update_component_locked(
             name, _detail(alive) or "новая версия не прошла проверку запуска", backup_path, root, restore
         )
 
-    return {
+    result = {
         "ok": True,
         "updated": [name],
         "failed": [],
         "rolled_back": [],
         "errors": {},
     }
+    if name == "program":
+        # install.sh уже зовёт zapret2-установщик; агент второй раз его не
+        # запускает, только читает состояние. Провал zapret2 не делает
+        # обновление программы неуспешным — иначе панель откатывала бы
+        # рабочую программу из-за пакетного менеджера.
+        _attach_zapret2(result, root)
+    return result
 
 
 def _rollback(
@@ -1611,5 +1676,11 @@ def _update_all_locked(
             # Занятый компонент — не успех и не «нечего обновлять»: второй
             # прогон должен увидеть явный отказ, а не ok=true без изменений.
             result["busy"] = True
+    if "program" in result["updated"]:
+        # update_component прикладывает снимок zapret2 только к своему
+        # результату; в общий словарь он не попадает. Без этого «обновить всё»
+        # теряло фазу zapret2, и панель показывала старую. Установщик здесь не
+        # зовём — его уже вызвал install.sh, ok/failed от статуса не зависят.
+        _attach_zapret2(result, root)
     result["ok"] = not result["failed"] and not result.get("busy")
     return result

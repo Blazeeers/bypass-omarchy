@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -43,6 +44,19 @@ APP_CANDIDATES = ("omavpn", "wowvpn")
 PROXY_PROTOCOLS = {"vless", "vmess", "trojan", "shadowsocks", "hysteria2", "wireguard"}
 
 ZAPRET_REPOS = ("bol-van/zapret",)
+# С 4.0.2 «zapret» — это zapret2 из AUR (пакет zapret2-bin), а исходники живут
+# в bol-van/zapret2. Ветки не смешиваются: наличие /opt/zapret2 решает, чью
+# версию предлагать панели и как обновлять.
+ZAPRET2_REPO = "bol-van/zapret2"
+ZAPRET2_DIR = "/opt/zapret2"
+ZAPRET2_PKG = "zapret2-bin"
+#: Фолбэк-пакеты: zapret2 (сборка из исходников) и zapret2-git — установку
+#: показываем, но ставим всегда bin-пакет (см. Z2_ALT_PKGS установщика).
+ZAPRET2_PKGS = (ZAPRET2_PKG, "zapret2", "zapret2-git")
+ZAPRET2_PHASES = ("pending", "installed", "adopted", "migrated", "failed", "foreign")
+#: Фазы, в которых zapret2 — наш и рабочий; остальные показываем нейтрально.
+ZAPRET2_ACTIVE_PHASES = ("installed", "adopted", "migrated")
+ZAPRET2_STATE_KEYS = ("phase", "reason", "package", "version", "ts", "backup", "rollback")
 TGWS_REPO = "Flowseal/tg-ws-proxy"
 TGWS_VERSION_FILE = os.path.join(HOME, ".local", "share", "tgwsproxy", "version")
 # Юнит автозапуска tg-ws-proxy, который systemd-xdg-autostart-generator делает
@@ -644,7 +658,7 @@ def zapret_status(iface: str) -> dict:
     mode = _read_text(os.path.join(AUTOTUNE_DIR, f"{key}.strategy")).strip()
     strategy_service = run(["systemctl", "is-active", "zapret2-strategy.service"]) or "unknown"
     st = {
-        "service": run(["systemctl", "is-active", ("zapret2.service" if os.path.isdir("/opt/zapret2") else "zapret.service")]) or "unknown",
+        "service": run(["systemctl", "is-active", ("zapret2.service" if zapret2_present() else "zapret.service")]) or "unknown",
         "autotune": run(["systemctl", "is-active", "zapret-autotune.service"]) or "unknown",
         "timer": run(["systemctl", "is-active", "zapret-autotune.timer"]) or "unknown",
         # Автоподбор zapret2 (blockcheck2): oneshot-юнит + flock-файл. Пока он
@@ -1352,6 +1366,19 @@ def health_items(app: str, cli: str) -> tuple[list, dict]:
         mode = z.get("mode") or "?"
         items.append({"id": "zapret", "name": "zapret", "state": "ok",
                       "detail": "стратегия #" + str(mode) + " · служба активна"})
+
+    # --- zapret2: фаза миграции с zapret1 ------------------------------------
+    # Состояние этой строки НИКОГДА не warn/bad. Провал миграции мигратор уже
+    # откатил, обход продолжает работать на zapret1; но warn дал бы
+    # verdict=warn → degraded, и супервизор начал бы лечить VPN из-за
+    # пакетного менеджера. Что случилось и что делать — в detail.
+    z2 = zapret2_status()
+    data["zapret2"] = z2
+    items.append({
+        "id": "zapret2", "name": "zapret2",
+        "state": "ok" if z2["phase"] in ZAPRET2_ACTIVE_PHASES else "idle",
+        "detail": z2["detail"],
+    })
 
     # --- YouTube: страница + видео (троттлинг) ------------------------------
     yt = youtube_status(check_video=True)
@@ -2836,10 +2863,158 @@ def _ver_tuple(value: str):
     return tuple(int(p) for p in parts[:4]) if parts else ()
 
 
+def zapret2_dir() -> str:
+    """Каталог zapret2 или "" — в песочнице настоящий /opt не читаем.
+
+    ``ZAPRET2_DIR_OVERRIDE`` — тот же override, что у ``zapret2-state.sh``:
+    им пользуются установщик, мигратор и тесты.
+    """
+    override = os.environ.get("ZAPRET2_DIR_OVERRIDE", "").strip()
+    if override:
+        return os.path.expanduser(override)
+    if os.environ.get("OMAVPN_ROOT", "").strip():
+        return ""
+    return ZAPRET2_DIR
+
+
+def zapret2_present() -> bool:
+    """Есть ли zapret2 (каталог установки). Пакет мог остаться и без каталога."""
+    path = zapret2_dir()
+    return bool(path) and os.path.isdir(path)
+
+
+def _zapret2_state_file() -> str:
+    """Системный файл фазы миграции (пишут мигратор и установщик под root)."""
+    override = os.environ.get("ZAPRET2_STATE_DIR", "").strip()
+    if override:
+        return os.path.join(os.path.expanduser(override), "zapret2.install-state")
+    if os.environ.get("OMAVPN_ROOT", "").strip():
+        return os.path.join(HOME, "etc", "omavpn", "zapret2.install-state")
+    return "/etc/omavpn/zapret2.install-state"
+
+
+def _zapret2_cache_file() -> str:
+    """Пользовательский кэш попыток. Каталог фиксирован: ``.cache/omavpn``."""
+    if os.environ.get("OMAVPN_ROOT", "").strip():
+        base = os.path.join(HOME, ".cache")
+    else:
+        base = os.path.expanduser(os.environ.get("XDG_CACHE_HOME", "").strip()
+                                  or os.path.join(HOME, ".cache"))
+    return os.path.join(base, "omavpn", "zapret2-install.json")
+
+
+#: Причины из shell-части — по-русски, без машинных имён в панели.
+_ZAPRET2_HINTS = {
+    "no_helper": "нужен AUR-хелпер (paru/yay)",
+    "needs-root-migration": "нужен root: запусти install.sh из терминала",
+    "package-installed": "пакет установлен, миграция не завершена",
+    "unmanaged-zapret2": "чужая установка: не управляется omavpn",
+    "already-managed": "уже под управлением omavpn",
+    "fresh-install-adopted": "свежая установка принята",
+    "migrated-from-zapret1": "zapret1 переведён на zapret2",
+    "manual-rollback": "выполнен ручной откат",
+    "manual-rollback-failed": "ручной откат не удался",
+}
+
+
+def _zapret2_hint(reason: str) -> str:
+    if reason in _ZAPRET2_HINTS:
+        return _ZAPRET2_HINTS[reason]
+    for prefix in ("deferred-aur-", "no-terminal-aur-"):
+        if reason.startswith(prefix):
+            return "нужен пароль: установка через AUR-хелпер"
+    for prefix in ("deferred-repo-", "no-terminal-repo-"):
+        if reason.startswith(prefix):
+            return "нужен пароль: установка пакета из репозитория"
+    return reason
+
+
+def _short_version(value: str) -> str:
+    """``1:1.0.8-1`` → ``1.0.8``: панели нужна версия, а не pkgver."""
+    text = str(value or "").split(":", 1)[-1]
+    return text.rsplit("-", 1)[0] if text.count("-") else text
+
+
+def zapret2_detail(state: dict) -> str:
+    """Строка для health: фаза, причина, бэкап и что сделать."""
+    phase = str(state.get("phase") or "")
+    version = _short_version(str(state.get("version") or ""))
+    with_version = ", " + version if version else ""
+    if phase == "adopted":
+        return "принят под управление omavpn" + with_version
+    if phase == "migrated":
+        return "zapret1 переведён на zapret2" + with_version
+    if phase == "installed":
+        return ("пакет установлен" + with_version
+                + ", миграция не завершена — запусти install.sh из терминала")
+    if phase == "pending":
+        hint = _zapret2_hint(str(state.get("reason") or ""))
+        return ("отложено" + (": " + hint if hint else "")
+                + " — запусти install.sh из терминала")
+    if phase == "failed":
+        backup = str(state.get("backup") or "")
+        text = "провал миграции"
+        if str(state.get("rollback") or "") == "failed":
+            text += ", откат не удался"
+        if backup:
+            text += "; бэкап " + backup
+        return text + " — повтори install.sh из терминала"
+    if phase == "foreign":
+        return "чужой zapret2 без метки omavpn — не управляется, миграция не предлагается"
+    if zapret2_present():
+        return "пакет есть, состояние неизвестно — запусти install.sh из терминала"
+    if state.get("deferred") or state.get("needs_user"):
+        return "не установлен, установка отложена"
+    return "не установлен: zapret1 продолжает работать"
+
+
+def zapret2_status() -> dict:
+    """Фаза миграции zapret2: системный state + пользовательский кэш.
+
+    Читаем сами, без ``omavpn_core``: скрипт ставится одним файлом и не тянет
+    пакет. Битый или отсутствующий файл — пустое состояние, не исключение.
+    """
+    state: dict[str, str] = {}
+    for line in _read_text(_zapret2_state_file()).splitlines():
+        key, sep, value = line.partition("=")
+        if sep and key.strip() in ZAPRET2_STATE_KEYS:
+            state[key.strip()] = value.strip()
+    phase = state.get("phase", "")
+    if phase not in ZAPRET2_PHASES:
+        phase = ""
+    cache = _read_json(_zapret2_cache_file())
+    cache = cache if isinstance(cache, dict) else {}
+    result = {
+        "phase": phase,
+        "reason": state.get("reason", "") if phase else "",
+        "package": state.get("package", ""),
+        "version": state.get("version", ""),
+        "backup": state.get("backup", ""),
+        "rollback": state.get("rollback", ""),
+        "deferred": bool(cache.get("deferred")),
+        "needs_user": bool(cache.get("needs_user")),
+        "upstream_version": str(cache.get("upstream_version") or ""),
+        "upstream_status": str(cache.get("upstream_status") or ""),
+    }
+    result["detail"] = zapret2_detail(result)
+    return result
+
+
+def installed_zapret_name() -> str:
+    """Имя установленного пакета zapret: zapret2-* или legacy zapret(-git)."""
+    packages = ZAPRET2_PKGS if zapret2_present() else ("zapret-git", "zapret")
+    for pkg in packages:
+        if run(["pacman", "-Q", pkg]).split()[:1] == [pkg]:
+            return pkg
+    return ""
+
+
 def installed_zapret_version() -> str:
-    out = run(["pacman", "-Q", "zapret-git"]) or run(["pacman", "-Q", "zapret"])
-    fields = out.split()
-    return fields[1] if len(fields) > 1 else ""
+    pkg = installed_zapret_name()
+    if not pkg:
+        return ""
+    fields = run(["pacman", "-Q", pkg]).split()
+    return fields[1] if len(fields) > 1 and fields[0] == pkg else ""
 
 
 def installed_tgws_version() -> str:
@@ -2869,8 +3044,16 @@ def check_updates() -> dict:
         return bool(installed and latest and _ver_tuple(latest) > _ver_tuple(installed))
 
     zap_installed = installed_zapret_version()
-    zap_aur = _aur_version("zapret-git")
-    zap_gh = _gh_latest_tag(ZAPRET_REPOS[0])
+    if zapret2_present():
+        # zapret2: пакет из AUR и исходники bol-van/zapret2. legacy-пакеты
+        # (zapret-git, bol-van/zapret) не предлагаем — это другая установка,
+        # и «обновление» поставило бы её второй поверх /opt/zapret2.
+        # Версию сверяем по имени установленного пакета: у zapret2-git свой AUR.
+        zap_aur = _aur_version(installed_zapret_name() or ZAPRET2_PKG)
+        zap_gh = _gh_latest_tag(ZAPRET2_REPO)
+    else:
+        zap_aur = _aur_version("zapret-git")
+        zap_gh = _gh_latest_tag(ZAPRET_REPOS[0])
     zap_latest = _max_ver(zap_aur, zap_gh)
     tg_installed = installed_tgws_version()
     tg_latest = _gh_latest_tag(TGWS_REPO)
@@ -3020,10 +3203,35 @@ def update_tgwsproxy() -> dict:
     return {"ok": True, "version": version, "restarted": was_running}
 
 
+def aur_helper() -> str:
+    """Первый AUR-хелпер из PATH: paru, потом yay — как find_helper установщика."""
+    for name in ("paru", "yay"):
+        path = shutil.which(name)
+        if path:
+            return path
+    return ""
+
+
 def update_zapret() -> dict:
-    """zapret — системный пакет: repo через pkexec, AUR/фолбэк через yay в терминале."""
-    pkg = "zapret-git" if run(["pacman", "-Q", "zapret-git"]) else "zapret"
-    term_cmd = f"yay -S --noconfirm --needed {pkg}; echo; read -rp 'Готово, нажми Enter…'"
+    """zapret — установленный пакет zapret2-*: repo через pkexec, AUR через терминал.
+
+    Без zapret2 обновление не запускается: перенос zapret1 на zapret2 делает
+    ``omavpn-zapret2-install`` из мастера, с бэкапом и явным подтверждением.
+    Молчаливая миграция по клику «Обновить» недопустима.
+    """
+    if not zapret2_present():
+        return {"ok": False, "manual": True, "component": "zapret",
+                "error": "перенос на zapret2 — только через мастер с подтверждением"}
+
+    # У пользователя может стоять zapret2-git: обновляем тот пакет, что есть,
+    # а не навязываем bin-сборку (пакеты конфликтуют файлами).
+    pkg = installed_zapret_name() or ZAPRET2_PKG
+    helper = aur_helper()
+    term_cmd = ""
+    if helper:
+        term_cmd = (f"{shlex.quote(helper)} -S --noconfirm --needed "
+                    f"{shlex.quote(pkg)}; echo; read -rp 'Готово, нажми Enter…'")
+    manual_hint = f"{shlex.quote(helper) if helper else 'paru/yay'} -S {shlex.quote(pkg)}"
     if run(["pacman", "-Si", pkg]):
         # Сначала passwordless sudo: у пользователя может быть NOPASSWD ALL,
         # а pkexec идёт через polkit и всё равно спрашивает пароль.
@@ -3038,14 +3246,77 @@ def update_zapret() -> dict:
             rc, _ = run_rc([pkexec, "pacman", "-S", "--noconfirm", "--needed", pkg], timeout=1800)
             if rc == 0:
                 return {"ok": True, "package": pkg}
-        if _launch_in_terminal(term_cmd):
+        if term_cmd and _launch_in_terminal(term_cmd):
             return {"ok": True, "deferred": True, "package": pkg,
                     "message": f"обновление {pkg} открыто в терминале — введи пароль"}
-        return {"ok": False, "error": f"обнови {pkg} вручную: yay -S {pkg}"}
-    if _launch_in_terminal(term_cmd):
+        return {"ok": False, "error": f"обнови {pkg} вручную: {manual_hint}"}
+    if term_cmd and _launch_in_terminal(term_cmd):
         return {"ok": True, "deferred": True, "package": pkg,
                 "message": f"обновление {pkg} открыто в терминале — введи пароль"}
-    return {"ok": False, "error": f"обнови {pkg} вручную: yay -S {pkg}"}
+    return {"ok": False, "error": f"обнови {pkg} вручную: {manual_hint}"}
+
+
+def zapret2_migrate_script() -> str:
+    """Мигратор: ``bin/../zapret`` (репозиторий) или ``~/.local/share/omavpn/zapret``."""
+    override = os.environ.get("OMAVPN_ZAPRET2_MIGRATE", "").strip()
+    if override:
+        return os.path.expanduser(override)
+    here = os.path.dirname(os.path.abspath(__file__))
+    candidates = (
+        os.path.normpath(os.path.join(here, "..", "zapret", "zapret2-migrate.sh")),
+        os.path.join(HOME, ".local", "share", "omavpn", "zapret", "zapret2-migrate.sh"),
+    )
+    for path in candidates:
+        if os.path.isfile(path):
+            return path
+    return ""
+
+
+def zapret2_migrate(execute: bool = False) -> dict:
+    """План (без root) или выполнение перехода zapret1 → zapret2.
+
+    Вывод — как у остального CLI: один JSON, признак ``ok`` внутри.
+    """
+    script = zapret2_migrate_script()
+    if not script:
+        return {"ok": False,
+                "error": "нет zapret2-migrate.sh: запусти install.sh из репозитория"}
+    if not execute:
+        rc, out = run_rc(["bash", script, "--plan"], timeout=60)
+        try:
+            plan = json.loads(out)
+        except ValueError:
+            return {"ok": False, "error": "мигратор вернул не JSON: "
+                    + (out[:200] or f"код {rc}")}
+        result = {"ok": rc == 0, "plan": plan}
+        if rc != 0:
+            result["error"] = f"zapret2-migrate.sh --plan завершился с кодом {rc}"
+        return result
+
+    sudo = shutil.which("sudo")
+    pkexec = shutil.which("pkexec")
+    via_sudo = False
+    if os.geteuid() == 0:
+        cmd = ["bash", script, "--migrate"]
+    elif sudo:
+        cmd = [sudo, "-n", "bash", script, "--migrate"]
+        via_sudo = True
+    elif pkexec:
+        cmd = [pkexec, "bash", script, "--migrate"]
+    else:
+        return {"ok": False, "error": "нужен root: запусти install.sh из терминала"}
+    rc, out = run_rc(cmd, timeout=1800)
+    if rc != 0 and via_sudo and pkexec:
+        # sudo без NOPASSWD молча отказал — дальше polkit (спросит пароль).
+        rc, out = run_rc([pkexec, "bash", script, "--migrate"], timeout=1800)
+    state = zapret2_status()
+    lines = [line.strip() for line in out.splitlines() if line.strip()]
+    message = lines[-1] if lines else ""
+    result = {"ok": rc == 0, "phase": state["phase"], "detail": state["detail"],
+              "message": message}
+    if rc != 0:
+        result["error"] = message or f"zapret2-migrate.sh завершился с кодом {rc}"
+    return result
 
 
 def update_components(app: str) -> dict:
@@ -3140,6 +3411,10 @@ def main() -> int:
     ap.add_argument("--updates", action="store_true", help="проверить обновления zapret/tg-ws-proxy")
     ap.add_argument("--update-components", action="store_true",
                     help="скачать и установить доступные обновления (zapret/tg-ws-proxy)")
+    ap.add_argument("--zapret2-migrate", action="store_true",
+                    help="переход zapret1 → zapret2: план (JSON); с --migrate — выполнить")
+    ap.add_argument("--migrate", action="store_true",
+                    help="с --zapret2-migrate: выполнить переход (нужен root/pkexec)")
     ap.add_argument("--yt", action="store_true", help="проверить YouTube (страница + видео с googlevideo)")
     ap.add_argument("--rescan-request", action="store_true", help="запросить перебор стратегий zapret")
     ap.add_argument("--vpn-test", action="store_true",
@@ -3170,6 +3445,9 @@ def main() -> int:
     if args.update_components:
         app, _ = resolve_cli()
         print(json.dumps(update_components(app), ensure_ascii=False))
+        return 0
+    if args.zapret2_migrate:
+        print(json.dumps(zapret2_migrate(args.migrate), ensure_ascii=False))
         return 0
     if args.yt:
         app, _ = resolve_cli()

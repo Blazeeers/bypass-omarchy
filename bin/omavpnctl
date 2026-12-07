@@ -59,6 +59,7 @@ _METHOD_TIMEOUTS = {
     "wizard.vpn_setup": 420.0,
     "wizard.dpi_plan": 50.0,
     "wizard.dpi_prepare": 180.0,
+    "wizard.dpi_install": 960.0,
     "updates.check": 120.0,
     "updates.auto": 120.0,
     "updates.update_all": 960.0,

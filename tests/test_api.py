@@ -13,7 +13,8 @@ from pathlib import Path
 import pytest
 
 from omavpn_core import checks, config, history, paths, profiles, state as state_mod, vpn
-from omavpn_core.api import STUB_METHODS, Api, JsonRpcServer
+from omavpn_core import actions, zapret2
+from omavpn_core.api import STUB_METHODS, Api, JsonRpcServer, RpcError
 from omavpn_core.events import EventBus
 from omavpn_core.jobs import JobManager
 
@@ -828,3 +829,195 @@ def test_telegram_config_keeps_secret_masked(tmp_path):
     assert "secret" not in res
     assert secret not in json.dumps(res)
     assert secret[:2] in res["tg_url"]  # узнаваемая голова ключа, не весь ключ
+
+
+# --- wizard.dpi_plan / wizard.dpi_install -----------------------------------
+
+def _dpi_unit(load="not-found", active="inactive", enabled="unknown", fragment=""):
+    return {"load": load, "active": active, "enabled": enabled, "fragment": fragment,
+            "owner": "unknown", "version": ""}
+
+
+def _dpi_inventory(monkeypatch, old=None, new=None):
+    units = {actions.ZAPRET_UNIT: old or _dpi_unit(),
+             actions.ZAPRET2_UNIT: new or _dpi_unit()}
+    monkeypatch.setattr(actions, "zapret_inventory", lambda: units)
+    return units
+
+
+def _only_lexists(monkeypatch, *allowed):
+    """lexists только для перечисленных путей: остальное — не существует."""
+    paths_allowed = {str(path) for path in allowed}
+    monkeypatch.setattr("omavpn_core.api.os.path.lexists",
+                        lambda path: str(path) in paths_allowed)
+
+
+def _dpi_phase(root: Path, phase: str) -> None:
+    state_file = zapret2.state_path(str(root))
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    state_file.write_text(f"phase={phase}\n", encoding="utf-8")
+
+
+def test_dpi_local_legacy_is_migratable(monkeypatch):
+    _dpi_inventory(monkeypatch, old=_dpi_unit("loaded", "inactive", "disabled"))
+    _only_lexists(monkeypatch)
+
+    plan = Api().call("wizard.dpi_plan")
+
+    assert plan["state"] == "migratable"
+    assert plan["status"] == "migration"
+    assert plan["next_action"] == "migrate"
+
+
+def test_dpi_local_empty_system_is_installable(monkeypatch):
+    _dpi_inventory(monkeypatch)
+    _only_lexists(monkeypatch)
+
+    plan = Api()._wizard_dpi_local()
+
+    assert (plan["state"], plan["status"], plan["next_action"]) == (
+        "installable", "manual", "install")
+
+
+def test_dpi_local_foreign_zapret2_is_untouched(monkeypatch, sandbox):
+    _dpi_inventory(monkeypatch)
+    # Путь — из резолвера: в песочнице это <root>/opt/zapret2, не настоящий /opt.
+    _only_lexists(monkeypatch, zapret2.dir(sandbox))
+
+    plan = Api()._wizard_dpi_local()
+
+    assert plan["state"] == "foreign"
+    assert "Чужую установку" in plan["detail"]
+
+
+def test_dpi_local_pending_install_waits(monkeypatch, sandbox):
+    _dpi_inventory(monkeypatch)
+    _only_lexists(monkeypatch)
+    _dpi_phase(sandbox, "pending")
+
+    plan = Api()._wizard_dpi_local()
+
+    assert (plan["state"], plan["next_action"]) == ("pending", "wait")
+
+
+@pytest.mark.parametrize("phase", ["adopted", "migrated"])
+def test_dpi_local_managed_zapret2_wins_over_legacy(monkeypatch, sandbox, phase):
+    """Остатки zapret1 после миграции не возвращают план в migration."""
+    _dpi_inventory(
+        monkeypatch,
+        old=_dpi_unit("loaded", "inactive", "disabled"),
+        new=_dpi_unit("loaded", "active", "enabled"),
+    )
+    marker = zapret2.marker_path(str(sandbox))
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text("", encoding="utf-8")
+    _only_lexists(monkeypatch, marker, zapret2.legacy_dir(sandbox))
+    _dpi_phase(sandbox, phase)
+
+    plan = Api()._wizard_dpi_local()
+
+    assert plan["status"] == "existing"
+    assert plan["state"] == phase
+    assert plan["next_action"] == "none"
+
+
+@pytest.mark.parametrize("confirm", [None, False, "true", 1])
+def test_dpi_install_requires_boolean_consent(monkeypatch, confirm):
+    _dpi_inventory(monkeypatch)
+    _only_lexists(monkeypatch)
+    monkeypatch.setattr("omavpn_core.api.subprocess.run",
+                        lambda *a, **k: pytest.fail("установщик не должен вызываться"))
+
+    with pytest.raises(RpcError) as caught:
+        Api().call("wizard.dpi_install", {"confirm": confirm})
+
+    assert caught.value.code == -32602
+
+
+@pytest.mark.parametrize(("legacy", "state"), [(False, "installable"),
+                                               (True, "migratable")])
+@pytest.mark.parametrize(("code", "ok"), [(0, True), (3, True), (4, True), (5, False)])
+def test_dpi_install_runs_quiet_installer(monkeypatch, legacy, state, code, ok):
+    _dpi_inventory(
+        monkeypatch,
+        old=_dpi_unit("loaded", "inactive", "disabled") if legacy else None,
+    )
+    _only_lexists(monkeypatch)
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append((argv, kwargs))
+        stdout = ("zapret2: провал миграции, откат выполнен; "
+                  "бэкап: /var/backups/omavpn/zapret2-test\n" if code == 5 else "")
+        return types.SimpleNamespace(returncode=code, stdout=stdout, stderr="")
+
+    monkeypatch.setattr("omavpn_core.api.subprocess.run", run)
+
+    res = Api().call("wizard.dpi_install", {"confirm": True})
+
+    assert len(calls) == 1
+    argv, kwargs = calls[0]
+    assert argv[-1] == "--quiet" and Path(argv[0]).name == "omavpn-zapret2-install"
+    assert kwargs["timeout"] == 900
+    assert kwargs.get("shell") is None
+    assert res["ok"] is ok and res["code"] == code
+    assert res["plan"]["state"] == state
+    if code == 5:
+        assert "бэкап" in res["note"]
+    else:
+        assert "код" not in res["note"]
+
+
+@pytest.mark.parametrize("state", ["foreign", "adopted", "migrated", "blocked"])
+def test_dpi_install_leaves_existing_installations_alone(monkeypatch, sandbox, state):
+    if state == "foreign":
+        _dpi_inventory(monkeypatch)
+        _only_lexists(monkeypatch, zapret2.dir(sandbox))
+    elif state == "blocked":
+        _dpi_inventory(monkeypatch)
+        _only_lexists(monkeypatch)
+        _dpi_phase(sandbox, "failed")
+    else:
+        _dpi_inventory(monkeypatch, new=_dpi_unit("loaded", "active", "enabled"))
+        marker = zapret2.marker_path(str(sandbox))
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text("", encoding="utf-8")
+        _only_lexists(monkeypatch, marker)
+        _dpi_phase(sandbox, state)
+    monkeypatch.setattr("omavpn_core.api.subprocess.run",
+                        lambda *a, **k: pytest.fail("установщик не должен вызываться"))
+
+    res = Api().call("wizard.dpi_install", {"confirm": True})
+
+    assert res["ok"] is False and res["code"] is None
+    assert res["note"] == res["plan"]["detail"]
+
+
+def test_dpi_installer_prefers_bundle(monkeypatch):
+    monkeypatch.delenv("OMAVPN_ZAPRET2_INSTALL", raising=False)
+
+    expected = Path(__file__).resolve().parents[1] / "bin" / "omavpn-zapret2-install"
+
+    assert Api._zapret2_installer() == expected
+
+
+def test_dpi_installer_falls_back_to_local_bin(monkeypatch, tmp_path):
+    monkeypatch.delenv("OMAVPN_ZAPRET2_INSTALL", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    fake_module = tmp_path / "lib" / "omavpn_core" / "api.py"
+    fake_module.parent.mkdir(parents=True)
+    fake_module.write_text("", encoding="utf-8")
+    monkeypatch.setattr("omavpn_core.api.__file__", str(fake_module))
+    expected = tmp_path / ".local" / "bin" / "omavpn-zapret2-install"
+    expected.parent.mkdir(parents=True)
+    expected.write_text("", encoding="utf-8")
+
+    assert Api._zapret2_installer() == expected
+
+
+def test_dpi_installer_env_override(monkeypatch, tmp_path):
+    override = tmp_path / "custom-zapret2-install"
+    override.write_text("", encoding="utf-8")
+    monkeypatch.setenv("OMAVPN_ZAPRET2_INSTALL", str(override))
+
+    assert Api._zapret2_installer() == override

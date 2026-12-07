@@ -96,6 +96,8 @@ QtObject {
       return 50000
     if (name === "wizard.dpi_prepare")
       return 180000
+    if (name === "wizard.dpi_install")
+      return 960000
     if (name === "profile.apply" || name === "profile.remove"
         || name === "preset.apply" || name === "route.set"
         || name === "route.unset" || name === "telegram.mode"

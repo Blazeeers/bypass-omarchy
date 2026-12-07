@@ -292,6 +292,7 @@
       "zapret.restart",
       "zapret.set",
       "zapret.rescan",
+      "wizard.dpi_install",
       "refilter.on",
       "refilter.off",
       "refilter.update",
@@ -580,6 +581,10 @@
       "zapret.rescan": {
         "level": "needs_confirmation",
         "note": "перебирает стратегии zapret, служба кратко останавливается"
+      },
+      "wizard.dpi_install": {
+        "level": "needs_confirmation",
+        "note": "запускает omavpn-zapret2-install --quiet: ставит zapret2-bin и переводит zapret1 с бэкапом; только после явного согласия, принятую или чужую установку не трогает"
       },
       "refilter.on": {
         "level": "needs_confirmation",

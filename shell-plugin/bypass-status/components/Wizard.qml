@@ -30,6 +30,13 @@ Item {
   property string dpiStatus: ""
   property string dpiArchive: ""
   property int dpiRequest: 0
+  // Авто-путь этапа 4: мастер по согласию сам ставит zapret2-bin и переносит
+  // zapret1. Значения: "" (нет подтверждения), "install", "migrate".
+  property string dpiConfirm: ""
+  readonly property string dpiState: root.dpiPlan ? String(root.dpiPlan.state || "") : ""
+  // installable/migratable — кнопка авто-пути заменяет ручное скачивание.
+  readonly property bool dpiAuto: root.dpiState === "installable"
+                                   || root.dpiState === "migratable"
 
   readonly property var presetsList: [
     { id: "just", t: "Просто работает" },
@@ -52,11 +59,13 @@ Item {
       root.dpiPlan = null
       root.dpiStatus = ""
       root.dpiArchive = ""
+      root.dpiConfirm = ""
     }
   }
 
   function checkDpi(prepare) {
     if (root.busy || root.done || root.preview) return
+    root.dpiConfirm = ""
     var method = prepare ? "wizard.dpi_prepare" : "wizard.dpi_plan"
     var args = prepare ? {confirm: true, tag: root.dpiPlan.release.tag,
                           sha256: root.dpiPlan.release.sha256} : {}
@@ -76,6 +85,43 @@ Item {
       root.dpiStatus = prepare ? (result.ok ? "Архив проверен. Система не изменена."
                                             : result.detail) : root.dpiPlan.detail
       if (prepare && result.ok) root.dpiArchive = result.archive
+    })
+  }
+
+  // Авто-установка: согласие уже дано в подтверждении, мастер зовёт
+  // wizard.dpi_install. Установщик может ждать пароль и открывать терминал,
+  // поэтому статус держим текстом, а результат показываем note от агента.
+  function installDpi(action) {
+    if (root.busy || root.done || root.preview) return
+    if (action !== "install" && action !== "migrate") return
+    root.dpiConfirm = ""
+    root.dpiArchive = ""
+    root.busy = true
+    root.dpiStatus = action === "migrate" ? "Переношу на zapret2…" : "Ставлю zapret2…"
+    var request = ++root.dpiRequest
+    Backend.invoke("wizard.dpi_install", { confirm: true }, function(result, error) {
+      if (request !== root.dpiRequest) return
+      if (error || !result) {
+        root.busy = false
+        root.dpiStatus = "Установка zapret2 не удалась: " + (error || "пустой ответ")
+        return
+      }
+      if (result.plan) root.dpiPlan = result.plan
+      var note = String(result.note || (result.ok ? "Готово." : "Установка не завершена."))
+      // План перечитываем отдельным запросом: установка могла изменить фазу,
+      // а нам нужен уже подтверждённый state, а не снимок до установки.
+      root.refreshDpiPlan(note)
+    })
+  }
+
+  // Тихое обновление плана после установки: текст note остаётся на экране.
+  function refreshDpiPlan(note) {
+    var request = ++root.dpiRequest
+    Backend.invoke("wizard.dpi_plan", {}, function(result, error) {
+      if (request !== root.dpiRequest) return
+      root.busy = false
+      if (!error && result) root.dpiPlan = result
+      root.dpiStatus = note
     })
   }
 
@@ -178,8 +224,9 @@ Item {
         Text {
           width: parent.width
           text: "Мастер настроит подписку, маршруты, VPN и автозапуск. "
-              + "Системный zapret2 настраивается вручную. Xray и sing-box ставятся "
-              + "через install.sh, Telegram-мост — отдельно через tgwsproxy/install.sh."
+              + "Системный zapret2 мастер может поставить сам и перевести с zapret1 — "
+              + "только по согласию. Xray и sing-box ставятся через install.sh, "
+              + "Telegram-мост — отдельно через tgwsproxy/install.sh."
           color: root.dim; wrapMode: Text.WordWrap
           font.family: root.fontFamily; font.pixelSize: Style.font.caption
         }
@@ -255,29 +302,113 @@ Item {
           font.family: root.fontFamily; font.pixelSize: Style.font.caption
         }
         Rectangle {
+          // foreign/blocked — только текст состояния, без действий.
           visible: !root.done && !root.preview
+                   && root.dpiState !== "foreign" && root.dpiState !== "blocked"
           width: parent.width; height: Style.space(36)
           radius: Style.cornerRadius > 0 ? Style.space(8) : 0
           color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.06)
           border.width: 1; border.color: root.hairline
           Text {
             anchors.centerIn: parent
-            text: root.dpiPlan ? "Проверить заново" : "Проверить системный zapret2"
+            text: root.dpiState === "pending" ? "Проверить снова"
+                : (root.dpiPlan ? "Проверить заново" : "Проверить системный zapret2")
             color: root.fg; font.family: root.fontFamily; font.pixelSize: Style.font.caption
           }
           MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor
                       enabled: !root.busy; onClicked: root.checkDpi(false) }
         }
+        // Авто-путь: установка zapret2-bin или перенос zapret1. Показываем
+        // вместо ручного скачивания архива; согласие — отдельным блоком ниже.
         Rectangle {
+          visible: !root.done && !root.preview && root.dpiAuto && root.dpiConfirm === ""
+          width: parent.width; height: Style.space(36)
+          radius: Style.cornerRadius > 0 ? Style.space(8) : 0
+          color: Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.18)
+          border.width: 1; border.color: root.accent
+          Text {
+            anchors.centerIn: parent
+            text: root.dpiState === "migratable" ? "Перенести на zapret2"
+                                                : "Установить zapret2"
+            color: root.accent; font.bold: true
+            font.family: root.fontFamily; font.pixelSize: Style.font.caption
+          }
+          MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                      enabled: !root.busy
+                      onClicked: root.dpiConfirm = (root.dpiState === "migratable"
+                                                    ? "migrate" : "install") }
+        }
+        // Подтверждение авто-пути: без него установщик не зовётся.
+        Rectangle {
+          visible: !root.done && !root.preview && root.dpiConfirm !== ""
+          width: parent.width
+          height: confirmCol.implicitHeight + Style.space(16)
+          radius: Style.cornerRadius > 0 ? Style.space(8) : 0
+          color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.04)
+          border.width: 1; border.color: root.hairline
+          Column {
+            id: confirmCol
+            anchors.left: parent.left; anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.margins: Style.space(10)
+            spacing: Style.space(8)
+            Text {
+              width: parent.width; textFormat: Text.PlainText
+              wrapMode: Text.WordWrap
+              text: root.dpiConfirm === "migrate"
+                  ? "Поставится пакет zapret2-bin из AUR. zapret1 будет отключён "
+                    + "с бэкапом в /var/backups/omavpn/. Откат: "
+                    + "sudo bash zapret/zapret2-migrate.sh --rollback <каталог бэкапа>."
+                  : "Поставится пакет zapret2-bin из AUR, установка будет принята "
+                    + "под управление omavpn. Без AUR-хелпера или прав установка "
+                    + "отложится — тогда поможет install.sh из терминала."
+              color: root.fg; font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+            }
+            Row {
+              spacing: Style.space(8)
+              Rectangle {
+                height: Style.space(30)
+                width: yesText.implicitWidth + Style.space(20)
+                radius: Style.cornerRadius > 0 ? Style.space(8) : 0
+                color: Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.18)
+                border.width: 1; border.color: root.accent
+                Text { id: yesText; anchors.centerIn: parent
+                       text: root.dpiConfirm === "migrate" ? "Да, перенести"
+                                                           : "Да, установить"
+                       color: root.accent; font.family: root.fontFamily
+                       font.pixelSize: Style.font.caption }
+                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                            enabled: !root.busy
+                            onClicked: root.installDpi(root.dpiConfirm) }
+              }
+              Rectangle {
+                height: Style.space(30)
+                width: noText.implicitWidth + Style.space(20)
+                radius: Style.cornerRadius > 0 ? Style.space(8) : 0
+                color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.06)
+                border.width: 1; border.color: root.hairline
+                Text { id: noText; anchors.centerIn: parent; text: "Отмена"
+                       color: root.dim; font.family: root.fontFamily
+                       font.pixelSize: Style.font.caption }
+                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                            enabled: !root.busy
+                            onClicked: root.dpiConfirm = "" }
+              }
+            }
+          }
+        }
+        Rectangle {
+          // Ручной фолбэк: только когда авто-путь недоступен.
           visible: !root.done && root.dpiPlan !== null && root.dpiPlan.status === "manual"
-                   && root.dpiArchive === ""
+                   && !root.dpiAuto && root.dpiArchive === ""
           width: parent.width; height: Style.space(36)
           radius: Style.cornerRadius > 0 ? Style.space(8) : 0
           color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.06)
           border.width: 1; border.color: root.hairline
           Text {
             anchors.centerIn: parent
-            text: "Согласен скачать и проверить архив"
+            text: "Скачать архив вручную: согласен скачать и проверить"
             color: root.fg; font.family: root.fontFamily; font.pixelSize: Style.font.caption
           }
           MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor

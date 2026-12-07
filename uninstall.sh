@@ -113,6 +113,11 @@ systemctl --user daemon-reload >/dev/null 2>&1 || true
 rm -f "$HOME_DIR/.local/bin/bypass-status"
 rm -f "$HOME_DIR/.local/bin/omavpn-updater"
 
+# zapret2: наш установщик и его shell-скрипты. Пакетный /opt/zapret2 не
+# трогаем: он принадлежит zapret2-bin и удаляется через pacman, а не нами.
+rm -f "$HOME_DIR/.local/bin/omavpn-zapret2-install"
+rm -rf "$HOME_DIR/.local/share/omavpn/zapret"
+
 # Re:filter: юнит обновления списков. Сам кэш наборов (0,6 МБ состояния) — это
 # данные, а не мусор установки: в обычном режиме оставляем (как прочие каталоги
 # состояния), удаляем только с --purge — иначе сообщение «данные сохранены»
