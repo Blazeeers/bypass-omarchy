@@ -294,3 +294,50 @@ def test_daily_summary_keeps_heal_older_than_panel_feed(sandbox):
     report = history.report(activity=short_feed, hours=24, now=moment)
     assert report["history_summary"]["heals"] == 1
     assert history.summary(activity=short_feed, hours=24, now=moment)["heals"] == 1
+
+
+def _write_guard_log(root, lines: list[str]) -> None:
+    guard_dir = paths.state_dir(root).parent / "omavpn-guard"
+    guard_dir.mkdir(parents=True, exist_ok=True)
+    (guard_dir / "guard.log").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def test_report_uses_explicit_root_instead_of_env(sandbox):
+    moment = time.time()
+    root_a = sandbox / "root-a"
+    _write_guard_log(
+        root_a,
+        [
+            time.strftime(
+                "%Y-%m-%d %H:%M:%S", time.localtime(moment - 3 * 3600)
+            )
+            + " перезапустил sing-box"
+        ],
+    )
+
+    assert history.summary(root=root_a, hours=24, now=moment)["heals"] == 1
+    report = history.report(root=root_a, hours=24, now=moment)
+    assert report["history_summary"]["heals"] == 1
+
+    # Песочница (OMAVPN_ROOT) пуста — чужое восстановление ей не приписывается.
+    assert history.summary(hours=24, now=moment)["heals"] == 0
+    assert history.report(hours=24, now=moment)["history_summary"]["heals"] == 0
+
+
+def test_daily_summary_reads_past_four_hundred_newer_lines(sandbox):
+    moment = time.time()
+    old = moment - 3 * 3600
+    lines = [
+        time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(old))
+        + " перезапустил sing-box"
+    ]
+    for index in range(400):
+        stamp = time.strftime(
+            "%Y-%m-%d %H:%M:%S", time.localtime(moment - 2 * 3600 + index)
+        )
+        lines.append(f"{stamp} обычная проверка {index}")
+    _write_guard_log(sandbox, lines)
+
+    report = history.report(hours=24, now=moment)
+
+    assert report["history_summary"]["heals"] == 1

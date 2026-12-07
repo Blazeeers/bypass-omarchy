@@ -318,7 +318,9 @@ def import_settings(
     reasons: dict[str, str] = {}
     dropped: list[str] = []
     subscriptions: list[tuple[str, str]] = []
-    now_secret = bool(data.get("secrets_included"))
+    # Согласие на секреты — только литерал JSON ``true``. Строка "false",
+    # число или любой другой truthy-объект не должны открывать запись подписки.
+    now_secret = data.get("secrets_included") is True
 
     for key, value in section.items():
         name = str(key)

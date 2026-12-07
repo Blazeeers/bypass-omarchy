@@ -277,3 +277,23 @@ def test_import_does_not_apply_unmarked_secrets(sandbox):
     assert report["applied"] == []
     assert report["skipped_reasons"]["subscription_url"] == "секрет не включён в файл"
     assert target.read_bytes() == before
+
+
+def test_import_requires_json_true_for_secrets(sandbox):
+    _saved({})
+
+    for flag in ("false", "true", 1, [True]):
+        report = transfer.import_settings(
+            config.load_settings().data,
+            {
+                "version": 1,
+                "app": "omavpn",
+                "secrets_included": flag,
+                "settings": {"subscription_url": "https://example.invalid/demo"},
+            },
+        )
+        assert report["ok"] is True
+        assert report["applied"] == []
+        assert report["secrets_included"] is False
+        assert "subscription_url" in report["skipped"]
+        assert not paths.subscription_path().exists()

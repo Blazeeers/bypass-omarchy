@@ -228,7 +228,13 @@ def report(
     cutoff = when - window * 3600.0
     with _LOCK:
         transitions, checks = _read(root)
-    args = {"rows": transitions, "checks": checks, "activity": activity, "now": when}
+    args = {
+        "rows": transitions,
+        "checks": checks,
+        "activity": activity,
+        "root": root,
+        "now": when,
+    }
     daily = summary(**args)
     return {
         "rows": [row for row in transitions if cutoff <= _as_time(row.get("at"), 0.0) <= when],
