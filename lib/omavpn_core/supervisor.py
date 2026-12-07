@@ -676,12 +676,23 @@ class Supervisor:
             error = f"нет callback для действия {kind}"
         else:
             error = ""
+            result: Any = None
             try:
-                ok = action_ok(callback())
+                result = callback()
+                ok = action_ok(result)
             except Exception as exc:  # действие не должно ронять цикл
                 ok = False
                 error = f"{type(exc).__name__}: {exc}"
                 log.exception("действие %s упало", kind)
+            # Действие может вернуть {"ok": False, "error": "..."} без
+            # исключения: раньше текст терялся, и в state/json оставалось
+            # пустое «ошибка ()». Берём первую непустую строку-объяснение.
+            if not ok and not error and isinstance(result, dict):
+                for key in ("error", "last_error", "message"):
+                    value = result.get(key)
+                    if isinstance(value, str) and value.strip():
+                        error = value.strip()
+                        break
         finished = self.fsm.now()
         self.fsm.action_result(kind, ok, now=finished)
         record: dict[str, Any] = {

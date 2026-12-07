@@ -482,3 +482,30 @@ def test_ok_resets_bad_series(tmp_path):
 
 
 
+
+
+def test_failed_action_keeps_error_text(tmp_path, caplog):
+    """Действие вернуло {"ok": false, "error": ...} без исключения — текст в записи."""
+    import logging
+
+    caplog.set_level(logging.INFO, logger="omavpn.supervisor")
+    _seed(tmp_path)
+    sup = _sup(tmp_path, dry_run=False,
+               actions={"heal": lambda: {"ok": False, "error": "boom"}})
+
+    record = sup._run_action("heal", NOW)
+
+    assert record["ok"] is False
+    assert record["error"] == "boom"
+    assert "boom" in caplog.text
+
+
+def test_failed_action_without_text_does_not_crash(tmp_path):
+    """{"ok": false} без объяснения — запись без error, цикл не падает."""
+    _seed(tmp_path)
+    sup = _sup(tmp_path, dry_run=False, actions={"heal": lambda: {"ok": False}})
+
+    record = sup._run_action("heal", NOW)
+
+    assert record["ok"] is False
+    assert "error" not in record

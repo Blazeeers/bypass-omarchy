@@ -82,6 +82,34 @@ def _preferred_bin(name: str) -> Path:
 
 XRAY_BIN = _preferred_bin("xray")
 SB_BIN = _preferred_bin("sing-box")
+
+
+def _xray_asset_dir() -> Path | None:
+    """Каталог с geosite.dat/geoip.dat для Xray.
+
+    Xray ищет гео-базы рядом со своим executable, поэтому root-копия в
+    SYSTEM_BIN без dat падает на `geosite:category-ru`. Ищем первый каталог из
+    приоритетных, где база действительно есть: сначала рядом с выбранным
+    бинарником, затем пользовательский BIN, затем системный.
+    """
+    for directory in (XRAY_BIN.parent, BIN, SYSTEM_BIN):
+        if (directory / "geosite.dat").is_file() or (directory / "geoip.dat").is_file():
+            return directory
+    return None
+
+
+def _xray_env() -> dict | None:
+    """Окружение для Xray с XRAY_LOCATION_ASSET, если каталог с базами найден.
+
+    Явно заданный пользователем XRAY_LOCATION_ASSET не переопределяем: его
+    выбор важнее нашей эвристики.
+    """
+    if os.environ.get("XRAY_LOCATION_ASSET"):
+        return None
+    directory = _xray_asset_dir()
+    if directory is None:
+        return None
+    return dict(os.environ, XRAY_LOCATION_ASSET=str(directory))
 SETTINGS = CONF / "settings.json"
 SUBFILE = CACHE / "sub.json"
 XRAY_CFG = STATE / "xray.json"
@@ -3658,14 +3686,17 @@ def build_singbox(profile_index: int, strict: bool, stack: str | None = None,
     }
 
 
-def validate(cmd: list, path: Path, timeout: float = 30.0) -> str:
+def validate(cmd: list, path: Path, timeout: float = 30.0,
+             env: dict | None = None) -> str:
     """Проверка конфига; `timeout` урезается, когда прогон ограничен бюджетом.
 
     `heal` считает общий дедлайн, и жёсткие 30 с на проверку конфига были
     главным источником перерасхода: ноды перебирались уже «за дедлайном».
+    `env` — переменные окружения процесса (для Xray — XRAY_LOCATION_ASSET).
     """
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=max(1.0, timeout))
+        p = subprocess.run(cmd, capture_output=True, text=True,
+                           timeout=max(1.0, timeout), env=env)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return str(exc)
     if p.returncode != 0:
@@ -3744,7 +3775,8 @@ def trim_log(path: Path, max_bytes: int = LOG_MAX_BYTES,
         warn(f"не удалось обрезать {path}: {exc}")
 
 
-def spawn(cmd: list, logfile: Path, pidfile: Path) -> subprocess.Popen:
+def spawn(cmd: list, logfile: Path, pidfile: Path,
+          env: dict | None = None) -> subprocess.Popen:
     """Запускает процесс и возвращает `Popen` — по нему видно, жив ли он.
 
     Раньше возвращался только pid, и `on` считал VPN поднятым по открытому порту.
@@ -3765,6 +3797,7 @@ def spawn(cmd: list, logfile: Path, pidfile: Path) -> subprocess.Popen:
         stderr=log,
         cwd=str(STATE),
         start_new_session=True,
+        env=env,
     )
     # У ребёнка свой дубликат fd: в родителе файл больше не нужен, закрываем.
     log.close()
@@ -4175,7 +4208,8 @@ def _cmd_on(profile_index: int | None, node_index: int | None, mode: str | None,
 
     xray_cfg = build_xray(profile_index, node_index)
     save_json(XRAY_CFG, xray_cfg)
-    err = validate([str(XRAY_BIN), "run", "-c", str(XRAY_CFG), "-test"], XRAY_CFG)
+    err = validate([str(XRAY_BIN), "run", "-c", str(XRAY_CFG), "-test"], XRAY_CFG,
+                   env=_xray_env())
     if err:
         raise RuntimeError(f"конфиг Xray отклонён: {err}")
 
@@ -4214,7 +4248,8 @@ def _cmd_on(profile_index: int | None, node_index: int | None, mode: str | None,
 
     last_error = ""
     try:
-        xray_proc = spawn([str(XRAY_BIN), "run", "-c", str(XRAY_CFG)], XRAY_LOG, XRAY_PID)
+        xray_proc = spawn([str(XRAY_BIN), "run", "-c", str(XRAY_CFG)], XRAY_LOG, XRAY_PID,
+                          env=_xray_env())
         if not wait_port(SOCKS_PORT, 6, xray_proc):
             # порт мог занять чужой процесс (старый xray, другой клиент) — тогда
             # «Xray не открыл порт» вводит в заблуждение, добавляем подсказку
@@ -4360,7 +4395,8 @@ def _validate_choice(profile_index: int, node_index: int, mode: str, strict: boo
         err = ""
         try:
             save_json(path, build_xray(profile_index, node_index))
-            err = validate([str(XRAY_BIN), "run", "-c", str(path), "-test"], path)
+            err = validate([str(XRAY_BIN), "run", "-c", str(path), "-test"], path,
+                           env=_xray_env())
         finally:
             path.unlink(missing_ok=True)
         if err:
@@ -4922,7 +4958,7 @@ def _probe_node_in(profile_index: int, node_index: int, probes: int, url: str,
         return result
 
     err = validate([str(XRAY_BIN), "run", "-c", str(cfg_path), "-test"], cfg_path,
-                   timeout=min(30.0, left()))
+                   timeout=min(30.0, left()), env=_xray_env())
     if err:
         result["note"] = "конфиг отклонён: " + (err.splitlines() or [""])[0][:140]
         result["secs"] = round(time.time() - started, 1)
@@ -4938,7 +4974,8 @@ def _probe_node_in(profile_index: int, node_index: int, probes: int, url: str,
 
     proc = subprocess.Popen([str(XRAY_BIN), "run", "-c", str(cfg_path)],
                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL, start_new_session=True)
+                            stderr=subprocess.DEVNULL, start_new_session=True,
+                            env=_xray_env())
     try:
         if not _port_up(port, min(8.0, left()), proc):
             result["note"] = "Xray не поднялся с этой нодой"

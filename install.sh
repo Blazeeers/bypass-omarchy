@@ -328,27 +328,76 @@ else
 import sys, zipfile, os, shutil, tempfile
 zf = zipfile.ZipFile(sys.argv[1])
 dest = sys.argv[2]
-for name in zf.namelist():
-    if os.path.basename(name) == "xray":
-        out = os.path.join(dest, "xray")
-        # Работающий xray занят ядром: запись поверх даёт ETXTBSY («Text file
-        # busy»), и установка падает. Пишем во временный файл рядом и подменяем
-        # атомарным rename — он поверх занятого файла проходит.
-        fd, tmp = tempfile.mkstemp(prefix=".xray.", dir=dest)
+
+def install_member(member, base, mode):
+    """Работающий файл занят ядром (ETXTBSY): пишем рядом и подменяем rename."""
+    out = os.path.join(dest, base)
+    fd, tmp = tempfile.mkstemp(prefix="." + base + ".", dir=dest)
+    try:
+        with os.fdopen(fd, "wb") as dst, zf.open(member) as src:
+            shutil.copyfileobj(src, dst)
+        os.chmod(tmp, mode)
+        os.replace(tmp, out)
+    except BaseException:
         try:
-            with os.fdopen(fd, "wb") as dst, zf.open(name) as src:
-                shutil.copyfileobj(src, dst)
-            os.chmod(tmp, 0o755)
-            os.replace(tmp, out)
-        except BaseException:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
-        break
-else:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+# Xray ищет geosite.dat/geoip.dat рядом со своим executable; без них
+# правила geosite:category-ru валят проверку конфига. Достаём и базы.
+assets = {"geosite.dat", "geoip.dat"}
+seen = set()
+for name in zf.namelist():
+    base = os.path.basename(name)
+    if base == "xray":
+        install_member(name, base, 0o755)
+        seen.add(base)
+    elif base in assets:
+        install_member(name, base, 0o644)
+        seen.add(base)
+if "xray" not in seen:
     sys.exit("xray не найден в архиве")
+for missing in sorted(assets - seen):
+    print(f"[!] {missing} нет в архиве Xray — гео-правила могут не работать",
+          file=sys.stderr)
+PY
+  rm -rf "$TMP"
+fi
+
+# Xray уже стоял, но без гео-баз (старый установщик распаковывал только сам
+# бинарник). Докачиваем архив, чтобы достать недостающие dat, не трогая
+# работающий xray и не переустанавливая его.
+if [ -x "$BIN_DIR/xray" ] \
+   && { [ ! -f "$BIN_DIR/geosite.dat" ] || [ ! -f "$BIN_DIR/geoip.dat" ]; }; then
+  say "Докачиваю гео-базы Xray (geosite.dat/geoip.dat)…"
+  TMP="$(mktemp -d)"
+  curl -fL --retry 3 -o "$TMP/xray.zip" "$XRAY_URL"
+  verify_sha256 "$TMP/xray.zip" "$XRAY_SHA256" "Xray-linux-64.zip"
+  python3 - "$TMP/xray.zip" "$BIN_DIR" <<'PY'
+import sys, zipfile, os, shutil, tempfile
+zf = zipfile.ZipFile(sys.argv[1])
+dest = sys.argv[2]
+for name in zf.namelist():
+    base = os.path.basename(name)
+    if base not in ("geosite.dat", "geoip.dat"):
+        continue
+    out = os.path.join(dest, base)
+    if os.path.exists(out):
+        continue
+    fd, tmp = tempfile.mkstemp(prefix="." + base + ".", dir=dest)
+    try:
+        with os.fdopen(fd, "wb") as dst, zf.open(name) as src:
+            shutil.copyfileobj(src, dst)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, out)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 PY
   rm -rf "$TMP"
 fi
@@ -723,6 +772,11 @@ install -d -o root -g root -m 0755 "$sys_bin"
 install -o root -g root -m 0755 "$local_bin/omavpn" "$sys_bin/omavpn"
 install -o root -g root -m 0755 "$bin_dir/xray" "$sys_bin/xray"
 install -o root -g root -m 0755 "$bin_dir/sing-box" "$sys_bin/sing-box"
+# Xray ищет гео-базы рядом со своим executable. Без них правила geosite/
+# geoip валят конфиг. Файла может не быть (старая установка) — не роняем всю
+# root-часть, runtime-фолбэк всё равно подскажет BIN.
+( [ -f "$bin_dir/geosite.dat" ] && install -o root -g root -m 0644 "$bin_dir/geosite.dat" "$sys_bin/geosite.dat" || true )
+( [ -f "$bin_dir/geoip.dat" ] && install -o root -g root -m 0644 "$bin_dir/geoip.dat" "$sys_bin/geoip.dat" || true )
 setcap cap_net_admin,cap_net_raw+ep "$sys_bin/sing-box"
 setcap -r "$bin_dir/sing-box" 2>/dev/null || true
 install -o root -g root -m 0755 "$hook_rendered" "$hook_nm"

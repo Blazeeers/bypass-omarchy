@@ -28,7 +28,7 @@ def vpn(sandbox, monkeypatch):
         "node_outbounds": lambda cfg: [{}],
         "nodes": lambda profile: [{}],
         "build_xray": lambda *a: {},
-        "validate": lambda *a: "",
+        "validate": lambda *a, **k: "",
         "server_endpoints": lambda profile: ([], []),
         "telegram_outbound": lambda: {"outbound": "direct"},
         "refilter_rules": lambda: ([], []),
@@ -38,7 +38,7 @@ def vpn(sandbox, monkeypatch):
         "save_singbox_config": lambda cfg: "",
         "wait_default_route": lambda: True,
         "stop_proc": lambda *a: None,
-        "spawn": lambda *a: object(),
+        "spawn": lambda *a, **k: object(),
         "wait_port": lambda *a: True,
         "wait_iface": lambda *a: True,
         "_proxy_ok": lambda: True,
@@ -70,7 +70,7 @@ def test_session_boundary_at_spawn(vpn, monkeypatch, command, fails, state_at_sp
     old = vpn._session_read()
     seen = []
 
-    def spawn(*args):
+    def spawn(*args, **_kwargs):
         seen.append(vpn._session_read()["state"])
         if fails:
             raise RuntimeError("mock launch failure")
