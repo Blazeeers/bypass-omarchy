@@ -284,14 +284,43 @@ def probe_https(target: str, *, timeout: float = DEFAULT_TIMEOUT,
 
 def probe_tcp(target: str, *, timeout: float = DEFAULT_TIMEOUT,
               route: str = "auto") -> dict:
-    """TCP-connect до ``host:port``. ``route`` пока не влияет (только прямой)."""
+    """TCP-connect до ``host:port``.
+
+    ``route="proxy"`` идёт через локальный HTTP-прокси (``CONNECT host:port``),
+    то есть тем же путём, что и HTTPS-проба: проверка «через VPN» действительно
+    проверяет туннель. ``auto``/``direct`` подключаются напрямую.
+    """
     import time
+    from urllib.parse import urlsplit
 
     started = time.monotonic()
     host, _, port_text = target.rpartition(":")
     try:
-        with socket.create_connection((host, int(port_text)), timeout=timeout):
-            pass
+        port = int(port_text)
+        if route == "proxy":
+            proxy = urlsplit(_PROXY_URL)
+            conn = socket.create_connection(
+                (proxy.hostname or "127.0.0.1", proxy.port or 80), timeout=timeout
+            )
+            try:
+                conn.sendall(
+                    f"CONNECT {host}:{port} HTTP/1.1\r\n"
+                    f"Host: {host}:{port}\r\n\r\n".encode("ascii", "replace")
+                )
+                head = b""
+                while b"\r\n\r\n" not in head and len(head) < 8192:
+                    chunk = conn.recv(1024)
+                    if not chunk:
+                        break
+                    head += chunk
+                status = head.split(b"\r\n", 1)[0].decode("latin-1", "replace")
+                if " 200" not in status:
+                    raise OSError(f"прокси ответил: {status[:80]}")
+            finally:
+                conn.close()
+        else:
+            with socket.create_connection((host, port), timeout=timeout):
+                pass
     except Exception as exc:  # noqa: BLE001
         return {
             "status": None,

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import types
+
 import pytest
 
 from omavpn_core import checks
@@ -209,3 +211,71 @@ def test_level_degrades_on_problem():
     assert checks.level([{"state": "warn"}]) == "degraded"
     assert checks.level([{"state": "bad"}]) == "degraded"
     assert checks.level([{"state": "unknown"}]) == "degraded"
+
+
+class _FakeConn:
+    """Соединение-заглушка: копит отправленное, отдаёт заранее готовые ответы."""
+
+    def __init__(self, replies: list[bytes], seen: dict) -> None:
+        self.replies = replies
+        self.seen = seen
+
+    def sendall(self, data: bytes) -> None:
+        self.seen["sent"] += data
+
+    def recv(self, size: int) -> bytes:
+        return self.replies.pop(0) if self.replies else b""
+
+    def close(self) -> None:
+        self.seen["closed"] = True
+
+    def __enter__(self) -> "_FakeConn":
+        return self
+
+    def __exit__(self, *exc: object) -> bool:
+        self.close()
+        return False
+
+
+def _fake_socket(*replies: bytes) -> tuple[types.SimpleNamespace, dict]:
+    seen: dict = {"address": None, "sent": b"", "closed": False}
+
+    def create_connection(address, timeout=None):
+        seen["address"] = address
+        return _FakeConn(list(replies), seen)
+
+    return types.SimpleNamespace(create_connection=create_connection), seen
+
+
+def test_probe_tcp_proxy_uses_http_connect(monkeypatch):
+    fake_module, seen = _fake_socket(b"HTTP/1.1 200 Connection established\r\n\r\n")
+    monkeypatch.setattr(checks, "socket", fake_module)
+
+    result = checks.probe_tcp("example.com:443", route="proxy", timeout=0.1)
+
+    assert seen["address"] == ("127.0.0.1", 10809)
+    assert b"CONNECT example.com:443 HTTP/1.1" in seen["sent"]
+    assert result["error"] == ""
+    assert result["status"] is None
+    assert isinstance(result["ms"], (int, float))
+
+
+def test_probe_tcp_proxy_reports_non_200(monkeypatch):
+    fake_module, _ = _fake_socket(b"HTTP/1.1 403 Forbidden\r\n\r\n")
+    monkeypatch.setattr(checks, "socket", fake_module)
+
+    result = checks.probe_tcp("example.com:443", route="proxy", timeout=0.1)
+
+    assert result["error"] != ""
+    assert "403" in result["error"] or "прокси" in result["error"]
+
+
+@pytest.mark.parametrize("route", ["direct", "auto"])
+def test_probe_tcp_direct_connects_target(monkeypatch, route):
+    fake_module, seen = _fake_socket()
+    monkeypatch.setattr(checks, "socket", fake_module)
+
+    result = checks.probe_tcp("example.com:443", route=route, timeout=0.1)
+
+    assert seen["address"] == ("example.com", 443)
+    assert result["error"] == ""
