@@ -9,6 +9,18 @@ import pytest
 GUARD = Path(__file__).resolve().parents[1] / "bin" / "omavpn-guard"
 
 
+def _env(home: Path) -> dict[str, str]:
+    """Окружение guard-харнесса с заданным HOME.
+
+    Autouse-фикстура ``sandbox`` выставляет ``OMAVPN_ROOT``; эти тесты готовят
+    файлы в своём ``HOME`` и проверяют именно его, поэтому песочницу корня
+    убираем — иначе guard читал бы ``OMAVPN_ROOT`` вместо ``HOME``.
+    """
+    return {key: value for key, value in os.environ.items() if key != "OMAVPN_ROOT"} | {
+        "HOME": str(home),
+    }
+
+
 @pytest.mark.skipif(not shutil.which("jq"), reason="guard requires jq")
 @pytest.mark.parametrize("second_network,second_ok,expected", [
     ("network-a", True, "network-a"),
@@ -52,7 +64,7 @@ vpn_alive() { return 1; }
 yt_maybe_return
 ''')
     done = subprocess.run(["bash", str(harness)], capture_output=True, text=True,
-                          env={**os.environ, "HOME": str(home)}, timeout=10)
+                          env=_env(home), timeout=10)
     assert done.returncode == 0, done.stdout + done.stderr
     assert (home / "second-probe").exists(), "cached first result must not count twice"
     confirmed = home / "confirmed"
@@ -97,7 +109,7 @@ chmod +x "$OMAVPN"
 cmd_check
 ''')
     done = subprocess.run(["bash", str(harness)], capture_output=True, text=True,
-                          env={**os.environ, "HOME": str(tmp_path)}, timeout=10)
+                          env=_env(tmp_path), timeout=10)
     assert done.returncode == 0, done.stdout + done.stderr
     assert (tmp_path / "reapplied").exists(), (
         "route list now says proxy, but living sing-box still has the old direct rule")
@@ -138,7 +150,7 @@ chmod +x "$OMAVPN"
 cmd_check
 ''')
     done = subprocess.run(["bash", str(harness)], capture_output=True, text=True,
-                          env={**os.environ, "HOME": str(tmp_path)}, timeout=10)
+                          env=_env(tmp_path), timeout=10)
     assert done.returncode == 1, done.stdout + done.stderr
     assert (tmp_path / "reapplied").exists()
     guard_state = tmp_path / ".local" / "state" / "omavpn-guard"

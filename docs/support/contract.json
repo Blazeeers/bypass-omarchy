@@ -259,7 +259,8 @@
       "preset.state",
       "vpn.profiles",
       "vpn.nodes",
-      "wizard.status"
+      "wizard.status",
+      "wizard.dpi_plan"
     ],
     "mutate": [
       "vpn.on",
@@ -287,12 +288,14 @@
       "telegram.secret",
       "tgws.start",
       "tgws.restart",
+      "tgws.stop",
       "zapret.start",
       "zapret.stop",
       "zapret.restart",
       "zapret.set",
       "zapret.rescan",
       "wizard.dpi_install",
+      "wizard.dpi_prepare",
       "refilter.on",
       "refilter.off",
       "refilter.update",
@@ -307,6 +310,7 @@
       "wizard.reset",
       "wizard.quick_setup",
       "wizard.test",
+      "wizard.vpn_setup",
       "transfer.export",
       "transfer.import",
       "updates.check",
@@ -466,6 +470,10 @@
         "level": "read_only",
         "note": "шаг мастера"
       },
+      "wizard.dpi_plan": {
+        "level": "read_only",
+        "note": "план установки zapret2 без скачивания; может сходить в GitHub за версией"
+      },
       "telegram.config": {
         "level": "read_only",
         "note": "готовый конфиг прокси; секрет маскирует API"
@@ -562,6 +570,10 @@
         "level": "needs_confirmation",
         "note": "перезапускает tg-ws-proxy; текущие Telegram-соединения прервутся"
       },
+      "tgws.stop": {
+        "level": "needs_confirmation",
+        "note": "останавливает tg-ws-proxy, соединения Telegram через мост прервутся"
+      },
       "zapret.start": {
         "level": "needs_confirmation",
         "note": "включает обход DPI"
@@ -585,6 +597,14 @@
       "wizard.dpi_install": {
         "level": "needs_confirmation",
         "note": "запускает omavpn-zapret2-install --quiet: ставит zapret2-bin и переводит zapret1 с бэкапом; только после явного согласия, принятую или чужую установку не трогает"
+      },
+      "wizard.dpi_prepare": {
+        "level": "needs_confirmation",
+        "note": "скачивает архив zapret2 по подтверждённым тегу и SHA-256 в кэш; систему не меняет"
+      },
+      "wizard.vpn_setup": {
+        "level": "needs_confirmation",
+        "note": "мастер подписка → сценарий → VPN → автостарт; меняет settings.json и поднимает VPN"
       },
       "refilter.on": {
         "level": "needs_confirmation",

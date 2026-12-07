@@ -529,6 +529,9 @@ scan_and_apply() { # $1 netkey
 run() { # $1 = force|normal
   local force="${1:-normal}" key cache_opt age status
   need_root "run"
+  # Проверка видео в verify_direct идёт через yt-dlp: без него автоподбор не
+  # может подтвердить стратегию реальным потоком YouTube. Ставит пакет человек.
+  command -v yt-dlp >/dev/null 2>&1 || die "не найден yt-dlp: без него нельзя проверить видео YouTube; установите: sudo pacman -S yt-dlp"
   if zapret2_managed "$CFG"; then
     # Старый код оставлял признак только в config. Дозаписываем marker-файл:
     # иначе следующее обновление пакета сотрёт метку и конфиг станет «чужим».

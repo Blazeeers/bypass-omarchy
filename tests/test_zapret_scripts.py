@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 import stat
@@ -713,7 +714,19 @@ def _prepare_first_update(world: dict, installed: bytes) -> Path:
 def test_strategy_install_first_update_accepts_known_release(tmp_path: Path):
     """Без отпечатка точная копия выпуска обновляется, а не считается правкой."""
     world = _strategy_install_world(tmp_path)
-    log = _prepare_first_update(world, (ZDIR / "zapret2-strategy.sh").read_bytes())
+    installed = (ZDIR / "zapret2-strategy.sh").read_bytes()
+    # Рабочий файл — ещё не выпущенная версия, её хэша нет в историческом
+    # KNOWN_RELEASE_SHA256. Для сценария «первое обновление без отпечатка»
+    # объявляем именно эти байты известным выпуском в копии установщика.
+    known = hashlib.sha256(installed).hexdigest()
+    script = world["script"]
+    text = script.read_text(encoding="utf-8")
+    marker = 'KNOWN_RELEASE_SHA256="'
+    assert marker in text
+    script.write_text(
+        text.replace(marker, marker + known + " ", 1), encoding="utf-8"
+    )
+    log = _prepare_first_update(world, installed)
 
     done = _run_strategy_install(world, "--update")
     assert done.returncode == 0, done.stdout + done.stderr

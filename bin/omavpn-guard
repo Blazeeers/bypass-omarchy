@@ -26,7 +26,7 @@ set -uo pipefail
 ZAPRET_SERVICE=zapret.service
 [ -d /opt/zapret2 ] && ZAPRET_SERVICE=zapret2.service
 
-HOME_DIR="${HOME:?}"
+HOME_DIR="${OMAVPN_ROOT:-${HOME:?}}"
 OMAVPN="$HOME_DIR/.local/bin/omavpn"
 STATE_DIR="$HOME_DIR/.local/state/omavpn-guard"
 LOG="$STATE_DIR/guard.log"
