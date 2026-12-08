@@ -358,26 +358,74 @@ missing = [base for base in required if base not in members]
 if missing:
     sys.exit("в архиве Xray нет полного комплекта: нет " + ", ".join(missing))
 
-def install_member(member, base, mode):
-    """Работающий файл занят ядром (ETXTBSY): пишем рядом и подменяем rename."""
-    out = os.path.join(dest, base)
-    fd, tmp = tempfile.mkstemp(prefix="." + base + ".", dir=dest)
+os.makedirs(dest, exist_ok=True)
+
+
+def stage(member, base, mode):
+    """Распаковать член во временный файл рядом с целью, ничего не публикуя."""
+    fd, tmp = tempfile.mkstemp(prefix="." + base + ".stage-", dir=dest)
     try:
         with os.fdopen(fd, "wb") as dst, zf.open(member) as src:
             shutil.copyfileobj(src, dst)
         os.chmod(tmp, mode)
-        os.replace(tmp, out)
     except BaseException:
         try:
             os.unlink(tmp)
         except OSError:
             pass
         raise
+    return tmp
 
-# Xray ищет geosite.dat/geoip.dat рядом со своим executable; без них
-# правила geosite:category-ru валят проверку конфига. Ставим комплект целиком.
-for base, mode in (("xray", 0o755), ("geosite.dat", 0o644), ("geoip.dat", 0o644)):
-    install_member(members[base], base, mode)
+
+# Готовим ВСЕ три файла до замены: ошибка чтения/нехватка места при копировании
+# базы не должна оставить новый xray со старыми dat (или наоборот).
+staged = []
+try:
+    for base, mode in (("xray", 0o755), ("geosite.dat", 0o644), ("geoip.dat", 0o644)):
+        staged.append((base, stage(members[base], base, mode)))
+
+    # Публикация с откатом: старые файлы откладываются рядом, новые ставятся
+    # поверх. Сбой на любом шаге возвращает прежний комплект целиком.
+    backups = {}
+    published = []
+    try:
+        for base, _tmp in staged:
+            out = os.path.join(dest, base)
+            if os.path.lexists(out):
+                bak = out + ".omavpn-old"
+                try:
+                    os.unlink(bak)
+                except OSError:
+                    pass
+                os.replace(out, bak)
+                backups[base] = bak
+        for base, tmp in staged:
+            os.replace(tmp, os.path.join(dest, base))
+            published.append(base)
+    except BaseException:
+        for base in published:
+            try:
+                os.unlink(os.path.join(dest, base))
+            except OSError:
+                pass
+        for base, bak in backups.items():
+            try:
+                os.replace(bak, os.path.join(dest, base))
+            except OSError:
+                pass
+        raise
+    for bak in backups.values():
+        try:
+            os.unlink(bak)
+        except OSError:
+            pass
+finally:
+    for _base, tmp in staged:
+        if os.path.exists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 PY
   rm -rf "$TMP"
 fi
@@ -1390,39 +1438,95 @@ say "Загружаю списки Re:filter (заблокированные в 
 if command -v systemctl >/dev/null 2>&1 \
    && systemctl --user cat tg-ws-proxy.service >/dev/null 2>&1; then
   TG_UNIT_DIR="$HOME_DIR/.config/systemd/user/tg-ws-proxy.service.d"
-  TG_OVERRIDE="$TG_UNIT_DIR/override.conf"
+  # Свой drop-in с уникальным именем: общий override.conf — файл пользователя,
+  # и трогать его (тем более удалять целиком) установщик не вправе.
+  TG_DROPIN="$TG_UNIT_DIR/10-omavpn-exec.conf"
+  # Файл, который писали прежние версии установщика. Удаляем его только при
+  # точном совпадении с нашим шаблоном: иначе это чужая настройка.
+  TG_LEGACY="$TG_UNIT_DIR/override.conf"
   TG_BIN="$HOME_DIR/.local/bin/tg-ws-proxy"
+
+  remove_legacy_override() {
+    [ -f "$TG_LEGACY" ] || return 0
+    local legacy_ok=0
+    if [ "$(grep -c '^ExecStart=' "$TG_LEGACY" 2>/dev/null || true)" = 1 ] \
+       && grep -qxE '^\[Service\]$' "$TG_LEGACY" \
+       && grep -qxE '^ExecStart=%h/\.local/bin/tg-ws-proxy$' "$TG_LEGACY" \
+       && [ "$(grep -cvE '^\[Service\]$|^ExecStart=%h/\.local/bin/tg-ws-proxy$|^$' "$TG_LEGACY")" = 0 ]; then
+      legacy_ok=1
+    fi
+    if [ "$legacy_ok" = 1 ]; then
+      rm -f "$TG_LEGACY"
+      rmdir "$TG_UNIT_DIR" 2>/dev/null || true
+      return 0
+    fi
+    warn "tg-ws-proxy: $TG_LEGACY содержит чужие настройки — оставляю его как есть"
+    return 1
+  }
+
   if [ ! -x "$TG_BIN" ]; then
     # Установщик не ставит бинарь tg-ws-proxy. Безусловный drop-in на
     # несуществующий путь ломает следующий запуск старого /usr/bin/tg-ws-proxy.
-    # Если такой drop-in уже есть — убираем его и оставляем рабочий юнит.
-    if [ -f "$TG_OVERRIDE" ] && grep -q 'tg-ws-proxy' "$TG_OVERRIDE"; then
-      cp -a "$TG_OVERRIDE" "$TG_OVERRIDE.bak" 2>/dev/null || true
-      rm -f "$TG_OVERRIDE"
-      rmdir "$TG_UNIT_DIR" 2>/dev/null || true
-      systemctl --user daemon-reload >/dev/null 2>&1 || true
-      warn "tg-ws-proxy: нет $TG_BIN — drop-in удалён, оставлен существующий ExecStart"
-    else
-      warn "tg-ws-proxy: нет $TG_BIN — оставляю существующий ExecStart без drop-in"
+    # Убираем только собственные файлы проекта.
+    if [ -f "$TG_DROPIN" ]; then
+      rm -f "$TG_DROPIN"
+      warn "tg-ws-proxy: нет $TG_BIN — собственный drop-in удалён"
     fi
+    remove_legacy_override || true
+    systemctl --user daemon-reload >/dev/null 2>&1 \
+      || warn "tg-ws-proxy: daemon-reload не выполнен"
+    rmdir "$TG_UNIT_DIR" 2>/dev/null || true
   else
+    # Старый override.conf, если он целиком наш, убираем ДО нового drop-in:
+    # иначе два ExecStart всплывут на проверке systemd-analyze.
+    remove_legacy_override || true
+    # Аргументы (--port, --secret, --no-secure) берём из базового юнита, чтобы
+    # не потерять настройку. Меняем только путь к исполняемому файлу.
+    TG_BASE_EXEC="$(systemctl --user cat tg-ws-proxy.service 2>/dev/null \
+      | grep -m1 '^ExecStart=' || true)"
+    TG_CMD="${TG_BASE_EXEC#ExecStart=}"
+    case "$TG_CMD" in
+      *" "*) TG_ARGS="${TG_CMD#* }" ;;
+      *) TG_ARGS="" ;;
+    esac
     mkdir -p "$TG_UNIT_DIR"
-    if [ -f "$TG_OVERRIDE" ]; then
-      # Сохраняем аргументы (--secret и пр.), меняем только путь.
-      sed -i 's|^ExecStart=/usr/bin/tg-ws-proxy|ExecStart=%h/.local/bin/tg-ws-proxy|' "$TG_OVERRIDE"
-      grep -q '^ExecStart=' "$TG_OVERRIDE" \
-        || printf '[Service]\nExecStart=%%h/.local/bin/tg-ws-proxy\n' >>"$TG_OVERRIDE"
+    {
+      printf '[Service]\n'
+      # Пустой ExecStart= сбрасывает команду базовой службы. Без него
+      # Type=simple получает две команды и юнит отказывается загружаться
+      # («Service has more than one ExecStart= setting … Refusing»).
+      printf 'ExecStart=\n'
+      if [ -n "$TG_ARGS" ]; then
+        printf 'ExecStart=%%h/.local/bin/tg-ws-proxy %s\n' "$TG_ARGS"
+      else
+        printf 'ExecStart=%%h/.local/bin/tg-ws-proxy\n'
+      fi
+    } >"$TG_DROPIN"
+    if ! systemctl --user daemon-reload; then
+      rm -f "$TG_DROPIN"
+      warn "tg-ws-proxy: daemon-reload не выполнен — drop-in отменён"
+      systemctl --user daemon-reload >/dev/null 2>&1 || true
     else
-      printf '[Service]\nExecStart=%%h/.local/bin/tg-ws-proxy\n' >"$TG_OVERRIDE"
+      # Проверяем, что юнит действительно разбирается, а не просто «файл есть».
+      if ! command -v systemd-analyze >/dev/null 2>&1; then
+        say "tg-ws-proxy: drop-in на $TG_BIN установлен (systemd-analyze недоступен)"
+      elif systemd-analyze --user verify tg-ws-proxy.service >/dev/null 2>&1; then
+        say "tg-ws-proxy: drop-in на $TG_BIN проверен systemd-analyze"
+      else
+        rm -f "$TG_DROPIN"
+        systemctl --user daemon-reload >/dev/null 2>&1 || true
+        warn "tg-ws-proxy: systemd-analyze отверг drop-in — оставлен прежний ExecStart"
+      fi
+      systemctl --user enable tg-ws-proxy.service >/dev/null 2>&1 \
+        || warn "tg-ws-proxy: не удалось включить автозапуск юнита"
     fi
-    systemctl --user daemon-reload >/dev/null 2>&1 || true
-    systemctl --user enable tg-ws-proxy.service >/dev/null 2>&1 || true
     # Прокси мог остаться запущенным вне systemd после обновления компонента:
     # переводим его под юнит, чтобы автозапуск и проверки работали.
     if pgrep -x tg-ws-proxy >/dev/null 2>&1 \
        && ! systemctl --user is-active --quiet tg-ws-proxy.service; then
       say "Перевожу tg-ws-proxy под systemd (иначе не будет автозапуска)…"
-      systemctl --user restart tg-ws-proxy.service >/dev/null 2>&1 || true
+      systemctl --user restart tg-ws-proxy.service >/dev/null 2>&1 \
+        || warn "tg-ws-proxy: не удалось перезапустить юнит"
     fi
   fi
 fi

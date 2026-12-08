@@ -87,6 +87,11 @@ QtObject {
       return 960000
     if (name === "updates.check" || name === "updates.auto")
       return 120000
+    // «Отключить всё» внутри зовёт vpn.off (до 120 с), затем юнит моста,
+    // zapret (systemctl до 30 с) и пробу. Дефолтные 10 с давали ложный
+    // «агент не ответил», пока агент продолжал выключение.
+    if (name === "panic.disable_all")
+      return 200000
     if (name === "checks.run" || name === "wizard.test"
         || name === "route.audit_apply" || name === "refilter.update")
       return 320000

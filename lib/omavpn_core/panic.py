@@ -25,12 +25,14 @@ tg-ws-proxy, zapret, снятие автоподключения и быстро
 from __future__ import annotations
 
 import os
+import signal
 import subprocess
+import time
 import urllib.error
 import urllib.request
 from typing import Any, Callable
 
-from . import config
+from . import config, paths
 
 __all__ = [
     "PROBE_URL",
@@ -62,11 +64,116 @@ def _systemctl_user_stop(unit: str) -> dict[str, Any]:
     return {"ok": False, "reason": detail or f"systemctl: код {done.returncode}"}
 
 
+#: Сколько ждать добровольного выхода моста после SIGTERM, прежде чем SIGKILL.
+_TGWS_STOP_GRACE = 5.0
+
+#: Интерпретаторы, с которыми мост может быть запущен как скрипт с shebang.
+_TGWS_INTERPRETERS = {"bash", "sh", "dash", "zsh", "env"}
+
+
+def _tgws_binary(root: str | os.PathLike[str] | None) -> str:
+    """Рабочий путь моста: ровно тот, что ставит ``tgwsproxy/install.sh``."""
+    return str(paths.root(root) / ".local" / "bin" / "tg-ws-proxy")
+
+
+def _tgws_pids(binary: str) -> list[int]:
+    """PID наших экземпляров моста — по точному пути executable.
+
+    Имя процесса ``tg-ws-proxy`` может носить и чужой бинарник из дистрибутива;
+    гасить его «Отключить всё» не вправе. Поэтому сравниваем /proc/<pid>/exe и
+    argv[0]/argv[1] с путём из домашнего каталога, а не имя из ``pgrep``.
+
+    Второй путь нужен для установок, где ``tg-ws-proxy`` — скрипт с shebang:
+    тогда ``exe`` указывает на интерпретатор, а настоящий путь лежит в
+    ``cmdline`` (``/usr/bin/python3 /path/tg-ws-proxy …``).
+    """
+    wanted = os.path.realpath(binary)
+    pids: list[int] = []
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return pids
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        if pid == os.getpid():
+            continue
+        try:
+            exe = os.readlink(f"/proc/{pid}/exe")
+        except OSError:
+            exe = ""
+        # « (deleted)» — бинарь обновили, процесс ещё жив под старым inode.
+        if exe == wanted or exe == wanted + " (deleted)":
+            pids.append(pid)
+            continue
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as handle:
+                raw = handle.read()
+        except OSError:
+            continue
+        argv = [part.decode("utf-8", "replace") for part in raw.split(b"\0") if part]
+        if len(argv) < 2:
+            continue
+        # Скрипт с shebang: argv[0] — интерпретатор, argv[1] — наш файл.
+        # Сравниваем только эту позицию: путь в произвольном аргументе
+        # (например, файл, открытый редактором) процессом моста не делает.
+        runner = os.path.basename(argv[0])
+        if not (runner.startswith("python") or runner in _TGWS_INTERPRETERS):
+            continue
+        if os.path.realpath(argv[1]) == wanted:
+            pids.append(pid)
+    return pids
+
+
+def _stop_tgws(root: str | os.PathLike[str] | None) -> dict[str, Any]:
+    """Остановить Telegram-мост любым штатным способом запуска.
+
+    Мост поднимают двое: юнит ``tg-ws-proxy.service`` (``install.sh``) и
+    XDG-автозапуск через ``setsid`` (``tgwsproxy/install.sh``). Раньше паника
+    знала только юнит: на установке без юнита шаг падал, а процесс оставался.
+    """
+    unit = _systemctl_user_stop("tg-ws-proxy.service")
+    binary = _tgws_binary(root)
+    pids = _tgws_pids(binary)
+    had_pids = bool(pids)
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    deadline = time.monotonic() + _TGWS_STOP_GRACE
+    while pids and time.monotonic() < deadline:
+        pids = [pid for pid in pids if os.path.isdir(f"/proc/{pid}")]
+        if pids:
+            time.sleep(0.1)
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    if pids:
+        # Дать ядру снять процесс, чтобы следующий шаг не увидел его живым.
+        time.sleep(0.2)
+    still = _tgws_pids(binary)
+    if still:
+        return {"ok": False,
+                "reason": "не удалось остановить tg-ws-proxy (pid "
+                          + ", ".join(str(pid) for pid in still) + ")"}
+    if unit.get("ok"):
+        return unit
+    if had_pids:
+        return {"ok": True, "reason": "tg-ws-proxy остановлен (вне systemd)"}
+    # Юнита нет и процесс не запущен — это не сбой, а уже выключенное состояние.
+    return {"ok": True, "reason": "tg-ws-proxy не запущен"}
+
+
 def default_actions(root: str | os.PathLike[str] | None = None) -> dict[str, Callable[[], Any]]:
     """Реальные обработчики для аварийного выключения.
 
     ``vpn_stop`` зовёт ``omavpn off`` (он останавливает sing-box/xray, а TUN
-    снимается вместе с процессом). ``tgws_stop`` гасит пользовательский юнит.
+    снимается вместе с процессом). ``tgws_stop`` гасит юнит и — если мост
+    поднят XDG-автозапуском — сам процесс по точному пути бинарника.
     ``zapret_stop`` пытается остановить системную службу через
     :func:`omavpn_core.actions.zapret`; pkexec и пароль из кода по-прежнему
     не используются — отказ polkit приходит как ``skipped`` с причиной.
@@ -78,7 +185,7 @@ def default_actions(root: str | os.PathLike[str] | None = None) -> dict[str, Cal
         return vpn.off()
 
     def tgws_stop() -> Any:
-        return _systemctl_user_stop("tg-ws-proxy.service")
+        return _stop_tgws(root)
 
     def zapret_stop() -> Any:
         # Импорт внутри функции: actions тянет vpn/status/config, на импорте

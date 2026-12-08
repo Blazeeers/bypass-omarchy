@@ -95,7 +95,7 @@ updates, jobs, net, fsm, netmap, degraded`. Секреты (ссылки `vless:
 | Метод | Назначение |
 |---|---|
 | `checks.list/add/update/delete/run` | свои https/tcp-проверки (≤10) |
-| `updates.check {force}`, `updates.update_all`, `updates.update_component {name}` | обновления (SHA256, откат, G5) |
+| `updates.check {force}`, `updates.update_all`, `updates.update_component {name}` | обновления (SHA256, откат, G5). Ответ проверки содержит `partial=true`, если ответил не каждый источник; причина лежит в `components.<name>.error`, а такой кэш живёт 10 минут, не сутки |
 | `panic.disable_all` | «Отключить всё» с отчётом по шагам |
 | `app.uninstall_plan {with_settings}` | план удаления (только чтение) |
 | `app.uninstall {with_settings}` | снять артефакты v4 под root (`omavpn-agent`, `omavpnctl`, unit `omavpn-agent.service`); чужой файл без маркера v4 остаётся, боевой v3-плагин не трогается. Ответ `{ok, removed, skipped, errors}` |

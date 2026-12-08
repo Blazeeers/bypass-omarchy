@@ -33,10 +33,12 @@ def _between(text: str, start: str, end: str) -> str:
 
 
 def test_xray_extracted_through_rename() -> None:
-    """Xray пишется во временный файл рядом и подменяется os.replace."""
+    """Xray готовится во временных файлах и подменяется os.replace после всех."""
     block = _between(INSTALL.read_text(encoding="utf-8"), "# --- Xray ---", "# --- sing-box ---")
 
-    assert "os.replace(tmp, out)" in block, block
+    assert "def stage(" in block, block
+    assert "os.replace(tmp, os.path.join(dest, base))" in block, block
+    assert "os.replace(out, bak)" in block, "нет отката при ошибке публикации"
     assert "tempfile.mkstemp(" in block, "временный файл должен лежать в том же каталоге"
     assert "open(out" not in block, "запись поверх работающего xray — ETXTBSY"
 

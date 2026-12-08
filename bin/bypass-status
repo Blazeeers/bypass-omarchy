@@ -2255,6 +2255,17 @@ def _restart_vpn(cli: str) -> tuple[bool, str]:
     return False, str(res.get("error") or "нет ответа CLI")
 
 
+def audit_exit_code(result: dict) -> int:
+    """Код выхода таймерной команды аудита.
+
+    ``verdict=error`` — внутренний сбой (исключение, неопределённое имя):
+    systemd обязан увидеть неуспех, иначе ``omavpn-route-audit.service``
+    рапортует зелёный прогон. Штатный пропуск (``busy``/«недавно проверяли»)
+    и честный «домены не отвечают» успешны: это не сбой службы.
+    """
+    return 1 if str((result or {}).get("verdict") or "") == "error" else 0
+
+
 def run_route_audit() -> dict:
     """Двусторонний аудит маршрутов.
 
@@ -2617,10 +2628,14 @@ def run_route_audit() -> dict:
                   "error": str(exc),
                   "secs": round(time.time() - started, 1)}
     finally:
-        audit_unlock(fd)
         # Состояние пишем один раз в конце (и при падении тоже): кулдаун должен
         # пережить прогон, иначе следующий через 10 минут снова дёрнет трафик.
-        save_route_state(app, state)
+        # Пишем ДО снятия лока: иначе следующий прогон прочитает прежние
+        # счётчики неудачных переключений и не соблюдёт паузу.
+        try:
+            save_route_state(app, state)
+        finally:
+            audit_unlock(fd)
     if app:
         write_json_cache(app, "route-audit.json", result)
     return result
@@ -2643,6 +2658,14 @@ def run_route_recheck(force: bool = False) -> dict:
     started = time.time()
     app, cli = resolve_cli()
     state: dict = {}
+    # Пробы, действия и снятые оверрайды объявлены до try: если прогон упадёт
+    # между снятием правила и его возвратом, except обязан знать, что именно
+    # осталось висеть на прямом пути, и вернуть всю незавершённую пачку.
+    probes: list[dict] = []
+    actions: list[dict] = []
+    stripped: list[dict] = []
+    pending: dict[str, dict] = {}
+    socks = 0
     result: dict = {"ok": False, "checked": time.time(), "probes": [], "actions": []}
     try:
         state_path = os.path.join(HOME, ".cache", app, "route-audit-recheck.json") if app else ""
@@ -2687,9 +2710,6 @@ def run_route_recheck(force: bool = False) -> dict:
                       "secs": round(time.time() - started, 1)}
         else:
             socks = _vpn_socks(app)
-            probes: list[dict] = []
-            actions: list[dict] = []
-            stripped: list[dict] = []
             for dom in candidates:
                 # Гистерезис: если в direct уже пробовали недавно и не вышло,
                 # снимать оверрайд нельзя — это ещё два перезапуска и обрыв
@@ -2721,6 +2741,9 @@ def run_route_recheck(force: bool = False) -> dict:
                 else:
                     for job in stripped:
                         job["item"]["detail"] += "; VPN не перезапустился: " + why_restart
+            # Всё, что сняли, но ещё не перевели в окончательное решение. Если
+            # прогон прервётся (исключение, таймаут), except вернёт эти правила.
+            pending = {job["domain"]: job for job in stripped}
             restored: list[str] = []
             if stripped and socks and not restarted:
                 # Правило не применилось: проба «напрямую» показала бы старый
@@ -2728,6 +2751,7 @@ def run_route_recheck(force: bool = False) -> dict:
                 # работает». Возвращаем как было и не трогаем до следующего раза.
                 for job in stripped:
                     dom = job["domain"]
+                    pending.pop(dom, None)
                     _route_switch(cli, dom, "proxy", "аудит: direct всё ещё не отвечает")
                     job["item"].update({
                         "path": "proxy", "after": True, "action": "keep",
@@ -2745,6 +2769,7 @@ def run_route_recheck(force: bool = False) -> dict:
                     direct_ok, res, direct_detail = _probe_once(probe)
                     item.update({"code": res["code"], "secs": res["secs"]})
                     if direct_ok:
+                        pending.pop(dom, None)
                         route_state_mark(state, dom, "direct", True)   # кулдаун сброшен
                         item.update({"path": "direct", "after": True, "action": "direct",
                                      "detail": "direct снова работает (" + direct_detail
@@ -2764,9 +2789,14 @@ def run_route_recheck(force: bool = False) -> dict:
                     proxy_ok, proxy_detail = False, "нет SOCKS в xray.json"
                     if socks:
                         proxy_ok, _, proxy_detail = _probe_once(probe, socks=socks)
-                    if in_list(dom, NEVER_PROXY_DOMAINS):
-                        # видео YouTube в туннель не возвращаем никогда: там оно
-                        # не работает (см. NEVER_PROXY_DOMAINS)
+                    if in_list(dom, YOUTUBE_GUARD_DOMAINS):
+                        # Группа YouTube живёт только прямым путём: в туннеле
+                        # видео не работает. Это та же политика, что у аудита
+                        # (YOUTUBE_GUARD_DOMAINS отсеиваются из кандидатов ещё
+                        # выше); раньше здесь стояло удалённое имя
+                        # NEVER_PROXY_DOMAINS, и NameError убивал прогон до
+                        # возврата снятых правил.
+                        pending.pop(dom, None)
                         item.update({"path": "direct", "after": False,
                                      "action": "leave-direct",
                                      "detail": "direct: " + direct_detail + "; vpn: "
@@ -2776,6 +2806,7 @@ def run_route_recheck(force: bool = False) -> dict:
                                         "reason": "видео ходит только напрямую", "ok": False})
                         continue
                     restore = _route_switch(cli, dom, "proxy", "аудит: direct всё ещё не отвечает")
+                    pending.pop(dom, None)
                     back_ok = bool(restore.get("ok"))
                     if back_ok:
                         restored.append(dom)
@@ -2819,15 +2850,59 @@ def run_route_recheck(force: bool = False) -> dict:
                 "secs": round(time.time() - started, 1),
             }
     except Exception as exc:  # noqa: BLE001
+        # Перед отчётом об ошибке возвращаем всё, что успели снять, но не
+        # успели проверить: иначе домен остаётся на прямом пути, который
+        # никто не проверял, и ломается до следующего суточного прогона.
+        rolled: list[str] = []
+        rollback_why = ""
+        if cli and pending:
+            for dom, job in list(pending.items()):
+                res = _route_switch(cli, dom, "proxy", "аудит: перепроверка прервана")
+                back_ok = bool(res.get("ok"))
+                if back_ok:
+                    rolled.append(dom)
+                job["item"].update({
+                    "path": "proxy", "after": back_ok, "action": "restore",
+                    "kept": back_ok,
+                    "detail": job["item"].get("detail", "")
+                              + "; прогон прерван — оверрайд "
+                              + ("возвращён" if back_ok else "вернуть не удалось: "
+                                 + str(res.get("error") or "нет ответа CLI")),
+                })
+                actions.append({"domain": dom, "from": "direct", "to": "proxy",
+                                "reason": "исключение в перепроверке",
+                                "ok": False, "kept": back_ok})
+            pending.clear()
+            if rolled and socks:
+                back_ok, rollback_why = _restart_vpn(cli)
+                if not back_ok:
+                    for dom in rolled:
+                        for job in stripped:
+                            if job["domain"] == dom:
+                                job["item"]["detail"] += ("; но VPN не перезапустился: "
+                                                          + rollback_why
+                                                          + " — оверрайд пока не действует")
+        summary = "перепроверка маршрутов прервалась: " + str(exc)
+        if rolled:
+            summary += "; снятые оверрайды возвращены: " + str(len(rolled))
+            if rollback_why:
+                summary += " (VPN не перезапустился: " + rollback_why + ")"
+        elif pending:
+            summary += "; вернуть снятые оверрайды не удалось"
         result = {"ok": False, "checked": time.time(), "verdict": "error",
-                  "summary": "перепроверка маршрутов прервалась: " + str(exc),
-                  "count": 0, "fixed": 0, "probes": [], "actions": [],
+                  "summary": summary,
+                  "count": len(probes), "fixed": 0,
+                  "probes": probes, "actions": actions,
                   "error": str(exc),
                   "secs": round(time.time() - started, 1)}
     finally:
-        audit_unlock(fd)
-        # Как и в аудите: кулдаун переживает прогон, даже если прогон упал.
-        save_route_state(app, state)
+        # Сначала состояние, потом лок: следующий прогон, получивший лок,
+        # обязан увидеть свежие счётчики и соблюсти паузу. Раньше лок
+        # снимался первым, и перепроверка читала прежние кулдауны.
+        try:
+            save_route_state(app, state)
+        finally:
+            audit_unlock(fd)
     if app:
         write_json_cache(app, "route-audit-recheck.json", result)
     return result
@@ -3558,11 +3633,13 @@ def main() -> int:
         print(json.dumps(run_health(heal_vpn=not args.health_json), ensure_ascii=False))
         return 0
     if args.route_audit:
-        print(json.dumps(run_route_audit(), ensure_ascii=False))
-        return 0
+        result = run_route_audit()
+        print(json.dumps(result, ensure_ascii=False))
+        return audit_exit_code(result)
     if args.route_audit_recheck:
-        print(json.dumps(run_route_recheck(), ensure_ascii=False))
-        return 0
+        result = run_route_recheck()
+        print(json.dumps(result, ensure_ascii=False))
+        return audit_exit_code(result)
     print(json.dumps(collect(args.check), ensure_ascii=False))
     return 0
 

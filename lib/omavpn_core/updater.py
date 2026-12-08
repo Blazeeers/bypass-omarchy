@@ -67,9 +67,15 @@ __all__ = [
 #: Компоненты, которые виджет умеет проверять и ставить. Ключи — контракт API.
 #: zapret переведён на zapret2 (bol-van/zapret2, ядро nfqws2): zapret1 (v72.x)
 #: фактически EOL, «дальше развивается только zapret2» (см. релиз v72.3).
+#: Источник релизов Telegram-моста. Один и тот же репозиторий используют
+#: установщик (``tgwsproxy/install.sh``) и панель (``bin/bypass-status``).
+#: Раньше здесь стоял ``Blazeeers/TgWsProxy``: GitHub API отвечал 404, и
+#: проверка обновлений молча считала компонент актуальным.
+TGWS_REPO = "Flowseal/tg-ws-proxy"
+
 COMPONENTS: dict[str, dict[str, str]] = {
     "zapret": {"label": "Zapret2", "repo": "bol-van/zapret2"},
-    "tgws": {"label": "tg-ws-proxy", "repo": "Blazeeers/TgWsProxy"},
+    "tgws": {"label": "tg-ws-proxy", "repo": TGWS_REPO},
     "xray-core": {"label": "Xray-core", "repo": "XTLS/Xray-core"},
 }
 
@@ -741,8 +747,14 @@ def _asset_arch(name: str) -> str | None:
     Ассеты zapret2 (``zapret2-v1.0.8.tar.gz``) архитектурно-нейтральны —
     для них ``None``, и выбор остаётся прежним. Число после точки — кусок
     версии (``tool-1.0.64.zip``), а не архитектура.
+
+    Составное имя нормализуется ДО токенизации: ``x86_64`` иначе делилось на
+    ``x86`` и ``64``, и ``tool-linux-x86_64.zip`` определялся как 32-битный.
     """
-    for match in re.finditer(r"([^a-z0-9]*)([a-z0-9]+)", name.lower()):
+    name = (name or "").lower()
+    for composite in ("x86_64", "x86-64", "x86.64"):
+        name = name.replace(composite, "amd64")
+    for match in re.finditer(r"([^a-z0-9]*)([a-z0-9]+)", name):
         separator, token = match.group(1), match.group(2)
         if token.isdigit() and separator.endswith("."):
             continue
@@ -803,8 +815,13 @@ def _pick_asset(assets: Any) -> tuple[str, str]:
         )):
             score -= 50
         arch = _asset_arch(name)
+        if arch is not None and arch != target_arch:
+            # Архив другой архитектуры не берём даже как последний вариант:
+            # установленный «на всякий случай» i386 на x86-64 не запустится,
+            # а отчёт скажет «обновлено».
+            continue
         if arch is not None:
-            score += 8 if arch == target_arch else -30
+            score += 8
         if score > best_score:
             best_score = score
             best = asset
@@ -843,7 +860,9 @@ def check(
         except (TypeError, ValueError):
             checked_ts = 0.0
         ttl = hours * 3600.0
-        if cache.get("error"):
+        if cache.get("error") or cache.get("partial"):
+            # Сбой хотя бы одного запроса — не «всё актуально»: повторяем
+            # попытку через 10 минут, а не держим неполный ответ сутки.
             ttl = min(ttl, PARTIAL_TTL)
         if checked_ts > 0 and 0 <= moment - checked_ts < ttl:
             result = copy.deepcopy(cache)
@@ -907,6 +926,10 @@ def check(
         "components": components,
         "program": program,
         "error": error,
+        # Частичный отказ (ответил не каждый запрос) — отдельный признак:
+        # error остаётся пустым, пока хотя бы один компонент проверен, но
+        # кэшу нельзя верить сутки. Панель показывает причину по компоненту.
+        "partial": bool(failures),
         "cached": False,
     }
     try:
@@ -1213,12 +1236,35 @@ def _default_installer(
             final = Path(tempfile.mkdtemp(prefix=".omavpn-zapret-final-",
                                           dir=str(target.parent)))
             shutil.copytree(staging, final, dirs_exist_ok=True, symlinks=True)
+            # Обвязка проекта (install.sh) в upstream-архив не входит. Без
+            # переноса замена каталога целиком стирала её, а проверка «каталог
+            # есть» возвращала успех: на диске оставался zapret без
+            # zapret2-migrate.sh.
+            preserved = [
+                name for name in _ZAPRET_PROJECT_FILES
+                if (target / name).is_file() and not (target / name).is_symlink()
+            ]
+            for name in preserved:
+                shutil.copy2(target / name, final / name)
+            missing = [name for name in preserved if not (final / name).is_file()]
+            if missing:
+                raise UpdateError(
+                    "обновление стёрло бы обвязку omavpn: нет " + ", ".join(missing)
+                    + " — установка отменена"
+                )
             try:
                 os.chmod(final, staging.stat().st_mode & 0o777)
             except OSError:
                 pass
             _swap_staged(final, target)
             final = None
+            # Проверяем уже опубликованный каталог: ошибка здесь уходит в
+            # штатный откат из бэкапа, а не остаётся «успехом».
+            lost = [name for name in preserved if not (target / name).is_file()]
+            if lost:
+                raise UpdateError(
+                    "после обновления пропала обвязка omavpn: " + ", ".join(lost)
+                )
         finally:
             shutil.rmtree(staging, ignore_errors=True)
             if final is not None:
@@ -1369,7 +1415,15 @@ def _default_verify(
         # запрещён даже для прямого вызова verify.
         return False
     if name == "zapret":
-        return (share / "zapret").exists()
+        target = share / "zapret"
+        if not target.is_dir():
+            return False
+        # У настоящей установки omavpn в каталоге лежит обвязка (zapret-env.sh
+        # подключают все скрипты). Проверять один «каталог существует» — ровно
+        # та ошибка, из-за которой пропавший мигратор считался успехом.
+        if (share / "bin").is_dir():
+            return (target / "zapret-env.sh").is_file()
+        return True
     if name == "program":
         lib = str(Path(__file__).resolve().parents[1])
         env = dict(os.environ)
@@ -1460,15 +1514,22 @@ def _record_xray_version(
         if not isinstance(entry, dict):
             entry = {}
             data["components"]["xray-core"] = entry
-        # Установили из этого кэша — компонент актуален; ошибка прошлой
-        # проверки больше не про него.
+        # Установили из этого кэша — пересчитываем актуальность тем же
+        # компаратором, что и проверка релизов. Раньше outdated снимался
+        # безусловно: если тег и версия в сборке разошлись, панель скрывала
+        # реальное расхождение.
+        latest = str(entry.get("latest") or "")
+        stale = _is_outdated(version, latest)
         entry["installed"] = version
-        entry["outdated"] = False
-        entry["update"] = False
+        entry["outdated"] = stale
+        entry["update"] = stale
         entry.pop("error", None)
-        data["outdated"] = [
-            name for name in data.get("outdated") or [] if name != "xray-core"
-        ]
+        if not stale:
+            data["outdated"] = [
+                name for name in data.get("outdated") or [] if name != "xray-core"
+            ]
+        elif "xray-core" not in (data.get("outdated") or []):
+            data["outdated"] = list(data.get("outdated") or []) + ["xray-core"]
         store.save_json(cache, data)
 
     cli_cache = _cli_cache_path(root)
@@ -1551,6 +1612,20 @@ def _remove_path(path: Path) -> None:
         os.unlink(path)
     elif os.path.isdir(path):
         shutil.rmtree(path)
+
+
+#: Файлы обвязки omavpn в ``share/omavpn/zapret``. Их раскладывает install.sh;
+#: upstream-архив их не содержит. Обновление компонента не должно их стирать,
+#: иначе установщик сообщает успех, а мигратор и стратегия исчезают.
+_ZAPRET_PROJECT_FILES = (
+    "zapret-env.sh",
+    "zapret-setup.sh",
+    "zapret2-state.sh",
+    "zapret2-migrate.sh",
+    "zapret2-wan.sh",
+    "zapret2-strategy.sh",
+    "zapret2-strategy-install.sh",
+)
 
 
 def _swap_staged(staged: Path, target: Path) -> None:
@@ -1989,7 +2064,39 @@ def _update_component_locked(
         # обновление программы неуспешным — иначе панель откатывала бы
         # рабочую программу из-за пакетного менеджера.
         _attach_zapret2(result, root)
+    _prune_backups(name, root)
     return result
+
+
+#: Сколько последних резервных копий компонента хранить. Каждая установка
+#: Xray пишет копию бинарника и гео-баз, поэтому без лимита каталог
+#: ``<cache>/updates`` растёт с каждой обновой. Самый свежий откат всегда
+#: остаётся.
+_BACKUP_KEEP = 3
+
+
+def _prune_backups(
+    name: str,
+    root: str | os.PathLike[str] | None,
+) -> None:
+    """Оставить только последние копии компонента; сбой уборки не важен."""
+    def mtime(path: Path) -> float:
+        try:
+            return path.stat().st_mtime
+        except OSError:
+            return 0.0
+
+    try:
+        work = _work_dir(root)
+        paths_found = [
+            path for path in work.glob(f"backup-{name}-*")
+            if path.is_dir() and not path.is_symlink()
+        ]
+    except OSError:
+        return
+    paths_found.sort(key=mtime, reverse=True)
+    for stale in paths_found[_BACKUP_KEEP:]:
+        shutil.rmtree(stale, ignore_errors=True)
 
 
 def _rollback(

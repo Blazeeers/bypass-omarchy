@@ -50,7 +50,11 @@ def test_xray_block_extracts_geo_assets() -> None:
 
 def test_xray_block_still_extracts_binary_atomically() -> None:
     block = _xray_block()
-    assert "os.replace(tmp, out)" in block
+    # Комплект сначала готовится целиком (stage), затем публикуется rename'ом
+    # с откатом: новый xray не остаётся со старыми dat.
+    assert "def stage(" in block
+    assert "os.replace(tmp, os.path.join(dest, base))" in block
+    assert "os.replace(out, bak)" in block
     assert "open(out" not in block, "запись поверх работающего xray — ETXTBSY"
 
 

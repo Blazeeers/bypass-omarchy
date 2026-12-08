@@ -43,6 +43,10 @@ done
 
 mkdir -p "$HOME_DIR/.local/bin" "$ICON_DIR" "$APP_DIR" "$AUTOSTART"
 
+# Фактически установленная версия важнее запланированной загрузки: если бинарь
+# уже есть, а FORCE не задан, писать в метаданные $VERSION нельзя — панель
+# покажет версию, которой на диске нет.
+FRESH_INSTALL=0
 if [ -x "$BIN" ] && [ -z "${FORCE:-}" ]; then
   say "tg-ws-proxy уже установлен: $("$BIN" --version 2>/dev/null || echo "$BIN")"
 else
@@ -52,9 +56,23 @@ else
   verify_sha256 "$TMP" "$SHA256" "TgWsProxy_linux_amd64"
   install -Dm755 "$TMP" "$BIN"
   rm -f "$TMP"
+  FRESH_INSTALL=1
 fi
 mkdir -p "$HOME_DIR/.local/share/tgwsproxy"
-printf '%s\n' "$VERSION" > "$HOME_DIR/.local/share/tgwsproxy/version"
+if [ "$FRESH_INSTALL" = 1 ]; then
+  printf '%s\n' "$VERSION" > "$HOME_DIR/.local/share/tgwsproxy/version"
+else
+  # Уже установленный бинарь мог быть другой версии: записываем её, только
+  # если она читается. Иначе оставляем прежнюю запись — подменять её версией
+  # «запланированной загрузки» нельзя.
+  DETECTED="$("$BIN" --version 2>/dev/null \
+    | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)"
+  if [ -n "$DETECTED" ]; then
+    printf '%s\n' "$DETECTED" > "$HOME_DIR/.local/share/tgwsproxy/version"
+  elif [ ! -s "$HOME_DIR/.local/share/tgwsproxy/version" ]; then
+    warn "версия установленного tg-ws-proxy неизвестна — запись о версии не создаю"
+  fi
+fi
 
 say "Иконка"
 if command -v magick >/dev/null || command -v convert >/dev/null; then
@@ -89,26 +107,68 @@ write_desktop "$AUTOSTART/tg-ws-proxy.desktop" autostart
 
 command -v update-desktop-database >/dev/null && update-desktop-database "$APP_DIR" >/dev/null 2>&1 || true
 
+# Порт из конфигурации, а не из константы: пользователь мог поменять его,
+# а сообщение о готовности обязано называть реальный адрес.
+read_conf() { # $1 — ключ, $2 — значение по умолчанию
+  if command -v python3 >/dev/null && [ -f "$CONF" ]; then
+    python3 - "$CONF" "$1" "$2" <<'PY' 2>/dev/null || printf '%s\n' "$2"
+import json, sys
+try:
+    value = json.load(open(sys.argv[1], encoding="utf-8")).get(sys.argv[2])
+except (OSError, ValueError, AttributeError):
+    value = None
+print(sys.argv[3] if value in (None, "") else value)
+PY
+  else
+    printf '%s\n' "$2"
+  fi
+}
+
+port_ready() { # $1 — хост, $2 — порт; 0, если кто-то принимает соединение
+  (exec 3<>"/dev/tcp/$1/$2") 2>/dev/null
+}
+
+PORT="$(read_conf port 1443)"
+HOST="$(read_conf host 127.0.0.1)"
+
 say "Запуск"
 if pgrep -x tg-ws-proxy >/dev/null 2>&1; then
   say "уже запущен"
 else
-  setsid -f "$BIN" >/dev/null 2>&1 || true
-  sleep 4
+  setsid -f "$BIN" >/dev/null 2>&1 || {
+    echo "ОШИБКА: не удалось запустить $BIN" >&2
+    exit 1
+  }
 fi
 
+# Готовность проверяется делом: nc/ss показывают порт, а не жизнь процесса.
+ready=0
+i=0
+while [ "$i" -lt 20 ]; do
+  if port_ready "$HOST" "$PORT"; then ready=1; break; fi
+  sleep 0.5
+  i=$((i + 1))
+done
+if [ "$ready" != 1 ]; then
+  echo "ОШИБКА: tg-ws-proxy не слушает $HOST:$PORT за 10 с" >&2
+  echo "  проверь: systemctl --user status tg-ws-proxy (или ps -x | grep tg-ws-proxy)" >&2
+  exit 1
+fi
+
+# Конфиг мог появиться при первом запуске: перечитываем адрес перед ссылкой.
+PORT="$(read_conf port "$PORT")"
+HOST="$(read_conf host "$HOST")"
 if command -v python3 >/dev/null && [ -f "$CONF" ]; then
-  SECRET="$(python3 -c "import json;print(json.load(open('$CONF')).get('secret',''))" 2>/dev/null || true)"
-  PORT="$(python3 -c "import json;print(json.load(open('$CONF')).get('port',1443))" 2>/dev/null || true)"
+  SECRET="$(read_conf secret "")"
   if [ -n "$SECRET" ]; then
     say "Ссылка для Telegram (открой в Telegram):"
-    echo "    tg://proxy?server=127.0.0.1&port=${PORT:-1443}&secret=dd${SECRET}"
+    echo "    tg://proxy?server=127.0.0.1&port=${PORT}&secret=dd${SECRET}"
   fi
 fi
 
 cat <<EOF
 
-Готово. tg-ws-proxy слушает 127.0.0.1:1443.
+Готово. tg-ws-proxy слушает ${HOST}:${PORT}.
 Подключи Telegram Desktop: иконка в трее -> «Открыть в Telegram», либо вручную
-(MTProto, 127.0.0.1:1443, secret из $CONF).
+(MTProto, 127.0.0.1:${PORT}, secret из $CONF).
 EOF

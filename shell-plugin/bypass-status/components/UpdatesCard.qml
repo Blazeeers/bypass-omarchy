@@ -43,14 +43,38 @@ Item {
   readonly property color dim: Qt.darker(root.foreground, 1.55)
   readonly property color hoverFill: Style.hoverFillFor(root.foreground, root.accent)
 
-  readonly property var current: root.localUpdates !== null ? root.localUpdates
-    : (root.updates || {})
+  readonly property var current: {
+    // Берём самый свежий снимок, а не первый присвоенный: после ручной
+    // проверки localUpdates жил до пересоздания карточки и затирал более
+    // свежий снапшот из шапки/агента.
+    var local = root.localUpdates
+    if (local === null || local === undefined) return root.updates || ({})
+    var incoming = root.updates || ({})
+    var localTs = Number(local && local.checked ? local.checked : 0)
+    var incomingTs = Number(incoming && incoming.checked ? incoming.checked : 0)
+    return incomingTs > localTs ? incoming : local
+  }
   readonly property var components: (root.current && root.current.components
     && typeof root.current.components === "object") ? root.current.components : ({})
   readonly property var program: (root.current && root.current.program
     && typeof root.current.program === "object") ? root.current.program : ({})
   readonly property var outdated: (root.current && Array.isArray(root.current.outdated))
     ? root.current.outdated : []
+  readonly property bool programOutdated: root.program !== undefined
+    && root.program !== null && root.program.outdated === true
+  readonly property bool programFailed: root.program !== undefined
+    && root.program !== null && String(root.program.error || "") !== ""
+    && String(root.program.latest || "") === ""
+  readonly property var failedComponents: {
+    var names = []
+    for (var key in root.components) {
+      var info = root.components[key]
+      if (info && typeof info === "object" && String(info.error || "") !== ""
+          && String(info.latest || "") === "")
+        names.push(String(key))
+    }
+    return names
+  }
   readonly property real checkedTs: Number(root.current ? root.current.checked || 0 : 0)
   readonly property bool checked: root.checkedTs > 0
   readonly property string dataError: String(root.current ? root.current.error || "" : "")
@@ -58,13 +82,49 @@ Item {
     || root.updatingComponent !== ""
   readonly property var componentOrder: ["zapret", "tgws", "xray-core"]
 
+  function failedLabel(name) {
+    if (name === "program") return String(root.program.label || "omavpn")
+    if (name === "zapret") return "Zapret"
+    if (name === "tgws") return "tg-ws-proxy"
+    if (name === "xray-core") return "Xray-core"
+    return String(name || "")
+  }
+
   readonly property string statusText: {
     if (root.checkBusy) return "проверяю…"
     if (root.updateBusy || root.updatingComponent !== "") return "обновляю…"
-    if (root.dataError !== "" && root.outdated.length === 0)
+    var failed = []
+    for (var f = 0; f < root.failedComponents.length; f++)
+      failed.push(root.failedComponents[f])
+    if (root.programFailed) failed.push("program")
+    var updates = []
+    for (var i = 0; i < root.outdated.length; i++)
+      updates.push(root.outdated[i])
+    if (root.programOutdated && updates.indexOf("program") < 0)
+      updates.push("program")
+    if (root.dataError !== "" && updates.length === 0)
       return "проверка не удалась: " + root.dataError
+    if (updates.length > 0) {
+      var labels = []
+      for (var u = 0; u < updates.length; u++)
+        labels.push(root.failedLabel(updates[u]))
+      var head = "есть обновления: " + labels.join(", ")
+      if (failed.length > 0) {
+        var failedLabels = []
+        for (var g = 0; g < failed.length; g++)
+          failedLabels.push(root.failedLabel(failed[g]))
+        head += " · не удалось проверить: " + failedLabels.join(", ")
+      }
+      return head
+    }
+    if (failed.length > 0) {
+      var names = []
+      for (var h = 0; h < failed.length; h++)
+        names.push(root.failedLabel(failed[h]))
+      return "не удалось проверить: " + names.join(", ")
+        + (root.checked ? " · " + root.hhmm(root.checkedTs) : "")
+    }
     if (!root.checked) return "не проверялось"
-    if (root.outdated.length > 0) return "есть обновления: " + root.outdated.join(", ")
     return "всё актуально · " + root.hhmm(root.checkedTs)
   }
 
@@ -121,6 +181,8 @@ Item {
     if (!row || typeof row !== "object") return "версия неизвестна"
     var installed = String(row.installed || "")
     var latest = String(row.latest || "")
+    if (latest === "" && String(row.error || "") !== "")
+      return "не удалось проверить"
     if (installed === "" && latest === "") return "версия неизвестна"
     if (outdatedFlag && latest !== "") return (installed !== "" ? installed : "?")
       + " → " + latest
@@ -157,6 +219,8 @@ Item {
       root.localUpdates = result
       if (String(result.error || "") !== "")
         root.note = "нет ответа GitHub: " + String(result.error)
+      else if (result.partial === true)
+        root.note = "часть источников не ответила — проверка повторится через 10 минут"
     })
   }
 
@@ -316,7 +380,9 @@ Item {
         width: Math.max(0, parent.width - spinner.width - parent.spacing)
         text: root.statusText
         textFormat: Text.PlainText
-        color: (root.outdated.length > 0 || root.dataError !== "")
+        color: (root.outdated.length > 0 || root.programOutdated
+          || root.dataError !== "" || root.failedComponents.length > 0
+          || root.programFailed)
           ? root.warning : root.foreground
         font.family: root.fontFamily
         font.pixelSize: Style.font.bodySmall
@@ -370,6 +436,8 @@ Item {
           spacing: Style.space(6)
           readonly property var info: root.components[row.modelData] || ({})
           readonly property bool stale: info.outdated === true
+          readonly property bool failed: String(info.error || "") !== ""
+            && String(info.latest || "") === ""
 
           Text {
             width: Style.space(82)
@@ -386,7 +454,7 @@ Item {
               - row.spacing * 2)
             text: root.versionText(row.info, row.stale)
             textFormat: Text.PlainText
-            color: row.stale ? root.warning : root.muted
+            color: (row.stale || row.failed) ? root.warning : root.muted
             font.family: root.fontFamily
             font.pixelSize: Style.font.caption
             elide: Text.ElideRight
@@ -395,7 +463,7 @@ Item {
           RowAction {
             label: root.updatingComponent === row.modelData ? "обновляю…"
               : (row.stale ? "обновить"
-                 : (row.info.installed ? "актуально" : ""))
+                 : (row.failed ? "" : (row.info.installed ? "актуально" : "")))
             active: row.stale && !root.busy
             tone: row.stale ? root.warning : root.muted
             onActivated: root.runComponent(row.modelData)

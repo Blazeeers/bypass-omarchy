@@ -64,6 +64,9 @@ _METHOD_TIMEOUTS = {
     "updates.auto": 120.0,
     "updates.update_all": 960.0,
     "updates.update_component": 960.0,
+    # «Отключить всё»: vpn.off до 120 с + юнит моста + zapret (systemctl до
+    # 30 с) + проба. Держим тот же дедлайн, что панель (Backend.qml).
+    "panic.disable_all": 200.0,
     # Панель держит эти методы 30 с (Backend.qml::_timeoutFor); без записи
     # CLI обрывал бы transfer.import/history.get на базовых 10 с.
     "transfer.import": 30.0,
