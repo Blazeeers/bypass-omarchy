@@ -83,6 +83,26 @@ def _subscription_state(root: str | os.PathLike[str] | None = None) -> tuple[str
     return url, error
 
 
+def _canonical_subscription(exported: dict[str, Any]) -> None:
+    """Свести подписку в переносе к одному годному ключу ``subscription_url``.
+
+    Старые ``settings.json`` могли хранить адрес дважды: современный
+    ``subscription_url`` и legacy-дубль ``subscription``. Оба кандидата
+    проверяются тем же валидатором, что и на импорте
+    (:func:`_coerce_subscription`), иначе мусор в современном ключе вытеснил
+    бы рабочий legacy-адрес, и перенос потерял бы единственную подписку.
+    Порядок: ``subscription_url``, затем ``subscription``. Ни один не годится
+    — ключей подписки в переносе нет: невалидный адрес не экспортируется.
+    """
+    legacy = exported.pop("subscription", None)
+    modern = exported.pop("subscription_url", None)
+    for candidate in (modern, legacy):
+        ok, url, _reason = _coerce_subscription(candidate)
+        if ok:
+            exported["subscription_url"] = url
+            return
+
+
 def _write_subscription(
     url: str,
     root: str | os.PathLike[str] | None = None,
@@ -113,8 +133,15 @@ def export(
 
     Подписка живёт отдельным файлом, а не в ``settings.json``: с галочкой её
     действующий адрес попадает в ``settings.subscription_url``. Без галочки
-    файл подписки не читается вовсе. Если файл подписки не прочитан (не UTF-8,
-    нет прав), экспорт не падает: адреса нет, а причина лежит в ``warnings``.
+    файл подписки не читается вовсе. Перенос с секретами содержит не больше
+    одного канонического ``subscription_url``: адрес файла главнее, а без
+    файла берётся первый годный из ``subscription_url``/legacy
+    ``subscription``. Адрес проверяется тем же валидатором, что и на импорте
+    (:func:`_coerce_subscription`); невалидный или пустой не экспортируется,
+    дубль ``subscription`` в файл не попадает. Если файл подписки не прочитан
+    (не UTF-8, нет прав) или содержит невалидный адрес, экспорт не падает:
+    оба ключа из старых настроек убираются, он не подтверждён, — а причина
+    лежит в ``warnings``.
     """
     source = settings if isinstance(settings, dict) else {}
     exported: dict[str, Any] = {}
@@ -130,11 +157,33 @@ def export(
         # файлов остаётся, только если подписки на диске нет.
         subscription, subscription_error = _subscription_state(root)
         if subscription:
-            exported["subscription_url"] = subscription
+            # ``subscription_get`` отдаёт содержимое файла как есть, поэтому
+            # проверяем его тем же валидатором, что и импорт: мусор в файле
+            # не должен попасть в перенос и сломать ``update``.
+            ok, url, reason = _coerce_subscription(subscription)
+            # Файл каноничнее настроек: оба ключа из settings убираются,
+            # чтобы legacy-дубль не перебил свежий адрес на импорте (он
+            # пишет подписку в порядке ключей файла).
+            for key in SECRET_KEYS:
+                exported.pop(key, None)
+            if ok:
+                exported["subscription_url"] = url
+            else:
+                warnings.append(f"подписка в файле невалидна: {reason}")
         elif subscription_error:
             # Один нечитаемый файл подписки не должен отменять экспорт
             # остальных настроек; причина видна в отчёте.
             warnings.append(f"подписка не прочитана: {subscription_error}")
+            # Подтвердить адрес нечем, поэтому старый subscription_url (и его
+            # дубль subscription) из настроек в файл не попадает: иначе
+            # «подписки нет» в warnings соседствовало бы с адресом в settings.
+            for key in SECRET_KEYS:
+                exported.pop(key, None)
+        else:
+            # Файла подписки нет, но settings могли прийти из старой версии
+            # с двумя ключами. Перенос оставляет один, иначе import_settings
+            # запишет их по порядку, и старый адрес перебьёт новый.
+            _canonical_subscription(exported)
     else:
         exported = secrets.redact_obj(exported)
     result = {
@@ -398,8 +447,9 @@ def import_settings(
 
     ``profiles`` проверяется по элементам: невалидный объект отменяет **всё**
     поле (а не только себя), потому что импорт заменяет список целиком и
-    частичный результат стёр бы профили, которых в файле нет. Принятые
-    элементы видны в ``applied``, причина отказа — в ``skipped_reasons``.
+    частичный результат стёр бы профили, которых в файле нет. В ``applied``
+    попадает только имя ключа ``profiles`` — поэлементного перечня там нет;
+    причина отказа — в ``skipped_reasons``.
 
     Импорт не транзакция на два файла: подписка пишется до ``settings.json``,
     а ``route_overrides.json`` приводится к профилям после сохранения

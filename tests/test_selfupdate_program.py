@@ -551,3 +551,37 @@ def test_update_all_merges_notes_without_duplicates(monkeypatch):
 
     assert result["notes"] == ["одинаковая заметка"], "notes не должны дублироваться"
 
+
+
+def test_install_sh_versions_snapshot_clears_program_outdated(tmp_path):
+    """install.sh пишет versions.json program — cached сразу без outdated.
+
+    Агент публикацию не делал (программа перезапустилась), поэтому кэш
+    обязан сверяться со снимком версий при первом чтении.
+    """
+    prefix = _installed_prefix(tmp_path)
+    root = tmp_path / "root"
+    state_dir = root / ".local" / "state" / "omavpn"
+    state_dir.mkdir(parents=True)
+    (state_dir / "updates.json").write_text(json.dumps({
+        "checked": 1_796_500_000.0,
+        "outdated": ["program"],
+        "components": {},
+        "program": {"installed": "4.0.10", "latest": "v4.0.11",
+                    "outdated": True, "update": True},
+        "error": "",
+    }), encoding="utf-8")
+    (state_dir / "versions.json").write_text(
+        json.dumps({"program": "4.0.11"}), encoding="utf-8")
+
+    code = (
+        "import json, sys\n"
+        "from omavpn_core import updater\n"
+        "print(json.dumps(updater.cached(sys.argv[1]), ensure_ascii=False))\n"
+    )
+    result = _run_in_installed_copy(tmp_path, prefix, root, code)
+
+    assert result["program"]["installed"] == "4.0.11"
+    assert result["program"]["outdated"] is False
+    assert result["program"]["latest"] == "v4.0.11"
+    assert "program" not in result["outdated"]

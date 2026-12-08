@@ -59,6 +59,7 @@ from . import (
     state,
     status,
     traffic,
+    updater,
 )
 from .events import EventBus, state_event
 
@@ -407,6 +408,44 @@ class Supervisor:
         self._health_down_checked = 0.0
         self._health_bad_level = ""
         self._fsm_bootstrapped = False
+
+    # --- публикация после установки ---------------------------------------
+    def publish_updates(self, now: float | None = None) -> bool:
+        """Сразу записать свежую секцию ``updates`` в снапшот.
+
+        Зовётся API после удачной установки: кэш обновлений и
+        ``versions.json`` уже записаны, но статус пересобирается только раз в
+        ``status_interval`` (30 с), и панель после «Обновить» показывала бы
+        «доступно» до ручной проверки. Форму панели берём из
+        :func:`updater.cached` (он сверяется с ``versions.json``), пишем под
+        tick-lock, чтобы не спорить с фоновым сбором. Сети не касаемся.
+        """
+        with self._tick_lock:
+            moment = time.time() if now is None else float(now)
+            snapshot = state.load_state(self.root)
+            settings = config.load_settings(self.root).data
+            state.merge_intent(snapshot, settings)
+            try:
+                fresh = updater.cached(self.root)
+            except OSError:
+                return False
+            try:
+                checked = float(fresh.get("checked") or 0)
+            except (TypeError, ValueError):
+                checked = 0.0
+            if checked <= 0:
+                return False
+            section = status._compat_updates(fresh)
+            if snapshot.get("updates") == section:
+                return False
+            snapshot["updates"] = section
+            state.derive(snapshot, settings, now=moment)
+            _redact_snapshot(snapshot)
+            changed = state.save_state(snapshot, self.root)
+            if changed:
+                log.debug("updates опубликованы: rev=%s", snapshot.get("rev"))
+                self.bus.emit(state_event(snapshot))
+            return changed
 
     # --- один шаг ---------------------------------------------------------
     def tick(self, now: float | None = None) -> bool:

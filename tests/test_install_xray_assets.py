@@ -316,6 +316,9 @@ def _version_gt_script() -> str:
     ("26.3.27", "26.3.27", False),
     ("26.3.2", "26.3.27", False),
     ("1.14.1", "1.14.10", False),
+    # Четырёхчастный хотфикс: sort -V понимает 4.0.11.1 > 4.0.11.
+    ("4.0.11.1", "4.0.11", True),
+    ("4.0.11", "4.0.11.1", False),
 ])
 def test_version_gt_compares_numerically(left: str, right: str, expected: bool) -> None:
     script = _version_gt_script() + (

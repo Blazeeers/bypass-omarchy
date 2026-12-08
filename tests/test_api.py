@@ -19,6 +19,7 @@ from omavpn_core import api as api_mod
 from omavpn_core.api import STUB_METHODS, Api, JsonRpcServer, RpcError
 from omavpn_core.events import EventBus
 from omavpn_core.jobs import JobManager
+from omavpn_core.supervisor import Supervisor
 
 
 def rpc(socket_path: Path, method: str, params: dict | None = None) -> dict:
@@ -1519,3 +1520,97 @@ def test_import_restores_missing_routes_even_when_settings_match(sandbox, monkey
     assert again["changed"] is False
     assert again["routes_applied"] == []
     assert "pending_apply" not in again
+
+
+# --- свежая секция updates без ожидания тика supervisor ----------------------
+
+
+def _seed_updates_cache(root: Path, sha256: str = "0" * 64) -> dict:
+    """Кэш проверки с устаревшим xray, как его оставил прежний check()."""
+    state_dir = paths.ensure_dir(paths.state_dir(root))
+    payload = {
+        "checked": 1_796_500_000.0,
+        "outdated": ["xray-core"],
+        "components": {
+            "xray-core": {
+                "installed": "26.3.27", "latest": "v26.11.9",
+                "outdated": True, "update": True,
+                "url": "https://example.invalid/xray.zip", "sha256": sha256,
+            },
+        },
+        "program": {"installed": "4.0.11", "latest": "v4.0.11", "outdated": False},
+        "error": "",
+    }
+    (state_dir / "updates.json").write_text(
+        json.dumps(payload, ensure_ascii=False), encoding="utf-8"
+    )
+    return state_dir
+
+
+def test_update_component_publishes_updates_immediately(sandbox):
+    """После установки снапшот и события уже без xray-core в outdated."""
+    payload = b"artifact"
+    digest = __import__("hashlib").sha256(payload).hexdigest()
+    state_dir = _seed_updates_cache(sandbox, digest)
+
+    def downloader(url, dest):
+        Path(dest).parent.mkdir(parents=True, exist_ok=True)
+        Path(dest).write_bytes(payload)
+        return dest
+
+    def installer(name, artifact, root):
+        # Так же, как настоящий: фиксирует фактическую версию в снимке.
+        (state_dir / "versions.json").write_text(
+            json.dumps({"xray-core": "26.11.9"}), encoding="utf-8"
+        )
+        return {"ok": True}
+
+    bus = EventBus()
+    events: list[dict] = []
+    bus.subscribe(callback=events.append)
+    supervisor = Supervisor(
+        root=sandbox, bus=bus, status_enabled=False, health_enabled=False,
+        traffic_enabled=False, liveness_enabled=False,
+        collector=lambda *args, **kwargs: {},
+    )
+    api = Api(root=sandbox, bus=bus, supervisor=supervisor,
+              installer=installer, downloader=downloader,
+              verify=lambda *args: {"ok": True})
+
+    result = api.call("updates.update_component", {"name": "xray-core"})
+
+    assert result["ok"] is True, result
+    assert result["updated"] == ["xray-core"], result
+    snapshot = state_mod.load_state(sandbox)
+    assert snapshot["updates"]["components"]["xray-core"]["outdated"] is False
+    assert "xray-core" not in snapshot["updates"]["outdated"]
+    assert (state_dir / "state.json").is_file(), "снапшот должен быть записан"
+    published = [event for event in events if event.get("type") == "state"]
+    assert published, "событие state не отправлено"
+    assert published[-1]["state"]["updates"]["components"]["xray-core"]["outdated"] is False
+    # И открытие панели отдаёт ту же свежую секцию.
+    assert api.snapshot()["updates"]["components"]["xray-core"]["outdated"] is False
+
+
+def test_snapshot_overlays_fresh_updates_without_supervisor_tick(sandbox):
+    """status.snapshot видит versions.json сразу, даже если тик ещё не был."""
+    _seed_updates_cache(sandbox)
+    (paths.state_dir(sandbox) / "versions.json").write_text(
+        json.dumps({"xray-core": "26.11.9"}), encoding="utf-8"
+    )
+    # Снапшот с прежней (устаревшей) секцией, как после прошлого сбора.
+    stale = state_mod.initial_state()
+    stale["updates"] = {
+        "checked": 1_796_500_000.0,
+        "outdated": ["xray-core"],
+        "components": {"xray-core": {"installed": "26.3.27", "latest": "v26.11.9",
+                                     "outdated": True, "update": True}},
+    }
+    state_mod.save_state(stale, sandbox)
+
+    api = Api(root=sandbox)
+    updates = api.snapshot()["updates"]
+
+    assert updates["components"]["xray-core"]["installed"] == "26.11.9"
+    assert updates["components"]["xray-core"]["outdated"] is False
+    assert "xray-core" not in updates["outdated"]

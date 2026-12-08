@@ -473,6 +473,28 @@ def test_deferred_heal_is_not_counted_even_from_saved_history(sandbox):
     assert report["history_summary"]["heals"] == 0
 
 
+def test_failed_vpn_raise_from_saved_history_is_not_a_heal(sandbox):
+    """Сохранённый kind="heal" не спасает строку-отказ: это наблюдение."""
+    moment = time.time()
+    _write_saved_heals(
+        [
+            {"ts": int(moment - 60), "kind": "heal", "text": "VPN не поднялся"},
+            {
+                "ts": int(moment - 50),
+                "kind": "heal",
+                "text": (
+                    "VPN-шаги запрещены (нет cap_net_admin/sing-box) — "
+                    "поднять нечем"
+                ),
+            },
+        ]
+    )
+
+    report = history.report(hours=24, now=moment)
+
+    assert report["history_summary"]["heals"] == 0
+
+
 def test_successful_heal_in_log_and_saved_history_counts_once(sandbox):
     moment = time.time()
     text = "omavpn heal выполнен: поднял xray"

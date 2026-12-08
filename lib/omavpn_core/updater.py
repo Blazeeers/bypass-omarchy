@@ -163,11 +163,21 @@ def _version_key(text: str) -> tuple[int, ...] | None:
 
 
 def _is_outdated(installed: str, latest: str) -> bool:
-    """Установленная версия старше последней (G5: пустая — не устарела)."""
+    """Установленная версия старше последней (G5: пустая — не устарела).
+
+    Сначала пакетное сравнение (``epoch``/``version``/``pkgrel``): без него
+    ``1.0.8-1`` и ``1.0.8-2`` выглядели равными, и обновление zapret из
+    свежей проверки скрывалось. Если версии не пакетные, работает прежний
+    разбор через :func:`_version_key`; неразборчивая версия — «неизвестно»,
+    а не «старая».
+    """
     have_raw = str(installed or "").strip()
     want_raw = str(latest or "").strip()
     if not have_raw or not want_raw:
         return False
+    comparison = _package_compare(have_raw, want_raw)
+    if comparison is not None:
+        return comparison < 0
     have = _version_key(have_raw)
     want = _version_key(want_raw)
     if have is None or want is None:
@@ -346,12 +356,153 @@ def _read_cache(
     return None
 
 
+def _strip_v(text: Any) -> str:
+    """Версия без ведущего ``v``: «v4.0.11» и «4.0.11» — одно и то же."""
+    value = str(text or "").strip()
+    if value[:1] in ("v", "V"):
+        value = value[1:].strip()
+    return value
+
+
+#: Ключи ``versions.json`` → имена компонентов контракта API.
+_VERSION_ALIASES = {"xray": "xray-core", "tgwsproxy": "tgws"}
+
+
+#: Строгая версия пакета: ``[epoch:]version[-pkgrel]`` (pacman/AUR, zapret2).
+_PACKAGE_RE = re.compile(r"^(?:(\d+):)?(\d+(?:\.\d+)*)(?:-(\d+))?$")
+
+
+def _package_key(text: str) -> tuple[int, tuple[int, ...], int] | None:
+    """Ключ версии пакета: ``(epoch, кортеж чисел, pkgrel)`` или ``None``.
+
+    ``_version_key`` намеренно не трогаем: он обрезает хвост после первого
+    нецифрового символа вдобавок к одной точке, поэтому ``1.0.8-1`` и
+    ``1.0.8-2`` для него равны. Для сверки установленного с latest нужна
+    именно пакетная ревизия: без неё панель скрывала обновление zapret.
+    """
+    value = _strip_v(text)
+    match = _PACKAGE_RE.fullmatch(value)
+    if match is None:
+        return None
+    epoch = int(match.group(1) or 0)
+    parts = tuple(int(piece) for piece in match.group(2).split("."))
+    pkgrel = int(match.group(3) or 0)
+    return epoch, parts, pkgrel
+
+
+#: Явная эпоха пакета (``1:1.0.8-1``): без неё у тега релиза эпохи нет.
+_EPOCH_PREFIX = re.compile(r"^\d+:")
+
+
+def _package_compare(installed: str, latest: str) -> int | None:
+    """Сравнить пакетные версии: ``-1/0/1``; ``None`` — не пакетные.
+
+    ``epoch`` сравнивается, только когда он явно указан у обеих сторон:
+    тег релиза (``v1.0.8``) эпохи не несёт, и упаковочная эпоха
+    установленного пакета (``1:1.0.7-1``) не должна скрывать обновление
+    upstream. Кортеж чисел выравнивается нулями (``4.0 == 4.0.0``), затем
+    сравнивается ``pkgrel`` (``1.0.8-1 < 1.0.8-2``).
+    """
+    have = _package_key(installed)
+    want = _package_key(latest)
+    if have is None or want is None:
+        return None
+    epoch_have, version_have, rel_have = have
+    epoch_want, version_want, rel_want = want
+    have_epoch = _EPOCH_PREFIX.match(_strip_v(installed)) is not None
+    want_epoch = _EPOCH_PREFIX.match(_strip_v(latest)) is not None
+    if not (have_epoch and want_epoch):
+        # Одна сторона без эпохи — сравниваем только версию и ревизию.
+        epoch_have = epoch_want = 0
+    if epoch_have != epoch_want:
+        return -1 if epoch_have < epoch_want else 1
+    length = max(len(version_have), len(version_want))
+    padded_have = version_have + (0,) * (length - len(version_have))
+    padded_want = version_want + (0,) * (length - len(version_want))
+    if padded_have != padded_want:
+        return -1 if padded_have < padded_want else 1
+    if rel_have != rel_want:
+        return -1 if rel_have < rel_want else 1
+    return 0
+
+
+def _installed_not_older(installed: str, latest: str) -> bool:
+    """Обновление предлагать не нужно: установленное не старше ``latest``.
+
+    Сравниваются пакетные версии: ``[epoch:]version[-pkgrel]`` (см.
+    :func:`_package_compare`). ``1.0.8-1 < 1.0.8-2`` (обновление есть),
+    ``1.0.8-2 >= 1.0.8``, ``1:1.0 < 2:1.0``, ``4.0.12 >= 4.0.11``,
+    ``26.11.09 == 26.11.9``. Если хоть одна версия не разбирается, не гадаем —
+    прежнее текстовое равенство после снятия ведущего ``v``.
+    """
+    comparison = _package_compare(installed, latest)
+    if comparison is not None:
+        return comparison >= 0
+    return _strip_v(installed) == _strip_v(latest)
+
+
+def _reconcile_installed(
+    result: dict[str, Any],
+    root: str | os.PathLike[str] | None = None,
+) -> dict[str, Any]:
+    """Сверить ``installed`` в кэше с ``<state>/versions.json``.
+
+    Кэш проверки — снимок на момент :func:`check`: установка (панель или
+    ``install.sh``) пишет ``versions.json``, но флаги ``outdated``/``update``
+    остаются прежними, и панель показывает «доступно обновление» до ручной
+    проверки. Здесь ``installed`` заменяется фактической версией, а если она
+    не старше ``latest`` (числовое сравнение, ``4.0.12`` и ``26.11.09`` тоже
+    считаются), компонент снимается с обновления — иначе панель предлагала бы
+    откат на более старую версию. Для действительно старых версий ``latest``
+    не выдумываем: флаги остаются как были, пока новая проверка не уточнит.
+    """
+    observed = _versions_file(paths.state_dir(root) / "versions.json")
+    actual: dict[str, str] = {}
+    for key, value in observed.items():
+        name = _VERSION_ALIASES.get(key, key)
+        text = str(value or "").strip()
+        if text and name not in actual:
+            actual[name] = text
+    if not actual:
+        return result
+
+    outdated = [name for name in result.get("outdated") or [] if isinstance(name, str)]
+    components = result.get("components")
+    if not isinstance(components, dict):
+        components = {}
+
+    def sync(entry: Any, name: str) -> bool:
+        """Обновить installed и, при совпадении, снять флаги. True — stale снят."""
+        if not isinstance(entry, dict) or not actual.get(name):
+            return False
+        installed = actual[name]
+        entry["installed"] = installed
+        latest = str(entry.get("latest") or "")
+        if latest and _installed_not_older(installed, latest):
+            entry["outdated"] = False
+            entry["update"] = False
+            return True
+        return False
+
+    for name in COMPONENTS:
+        if sync(components.get(name), name) and name in outdated:
+            outdated = [item for item in outdated if item != name]
+    program = result.get("program")
+    # ``sync`` с именем program работает и без COMPONENTS: снимок пишет его
+    # install.sh, панель показывает отдельным блоком.
+    if sync(program, "program") and "program" in outdated:
+        outdated = [item for item in outdated if item != "program"]
+    result["outdated"] = outdated
+    return result
+
+
 def cached(root: str | os.PathLike[str] | None = None) -> dict[str, Any]:
     """Последняя проверка с диска без сети; клиентский кэш — как fallback.
 
     Панель должна видеть то, что нашёл таймер (CLI пишет в ``<cache>/updater.json``).
     Сначала читаем канонический ``<state>/updates.json``, затем переводим
-    CLI-кэш в тот же контракт.
+    CLI-кэш в тот же контракт. Перед отдачей сверяемся с ``versions.json``:
+    так кэш честен сразу после установки, кто бы её ни выполнил.
     """
     data = _read_cache(root, allow_cli=True)
     if data is None:
@@ -360,7 +511,7 @@ def cached(root: str | os.PathLike[str] | None = None) -> dict[str, Any]:
     result.setdefault("outdated", [])
     result.setdefault("error", "")
     result["cached"] = True
-    return result
+    return _reconcile_installed(result, root)
 
 
 def _hours(value: Any) -> int:

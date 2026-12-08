@@ -33,6 +33,7 @@ v3-плагин и его настройки из панели v4 не удал�
 from __future__ import annotations
 
 import json
+import logging
 import os
 import queue
 import shutil
@@ -54,6 +55,7 @@ from . import (
     profiles,
     secrets,
     state,
+    status,
     store,
     transfer,
     updater,
@@ -63,6 +65,8 @@ from . import (
 )
 from .events import EventBus, state_event
 from .jobs import JobManager
+
+log = logging.getLogger("omavpn.api")
 
 __all__ = [
     "ERROR_CODES",
@@ -228,6 +232,20 @@ class Api:
         current["history_summary"] = history.summary(
             activity=current.get("activity"), root=self.root,
         )
+        # Свежая секция обновлений: установка могла записать versions.json и
+        # кэш после последнего тика supervisor (30 с). Без этого открытие
+        # панели показывало бы «доступно» до ручной проверки. Только чтение
+        # диска, сеть не трогаем.
+        try:
+            fresh = updater.cached(self.root)
+        except OSError:
+            fresh = {}
+        try:
+            checked = float(fresh.get("checked") or 0)
+        except (TypeError, ValueError):
+            checked = 0.0
+        if checked > 0:
+            current["updates"] = status._compat_updates(fresh)
         # На границе API секретов быть не должно: ссылки, UUID и ключи
         # маскируются даже в старом state, записанном до Ф7.
         return secrets.redact_obj(current)
@@ -1155,6 +1173,24 @@ class Api:
         return {"ok": True, key: value}
 
     # --- обновления (Ф7) --------------------------------------------------
+    def _publish_updates_after_change(self, result: Any) -> None:
+        """Сразу обновить снапшот, если установка прошла с изменениями.
+
+        Кэш и ``versions.json`` уже записаны установщиком; публикация через
+        supervisor делает новую секцию видимой без ожидания 30-секундного
+        тика. Ошибка публикации не меняет ответ на установку.
+        """
+        if not isinstance(result, dict) or not result.get("ok") \
+                or not result.get("updated"):
+            return
+        publish = getattr(self.supervisor, "publish_updates", None)
+        if not callable(publish):
+            return
+        try:
+            publish()
+        except Exception:  # noqa: BLE001 - публикация не должна ронять ответ
+            log.debug("не удалось опубликовать updates", exc_info=True)
+
     def _updates_call(self, method: str, params: dict[str, Any]) -> Any:
         """Чтение кэша, проверка и установка — через :mod:`updater`.
 
@@ -1178,7 +1214,9 @@ class Api:
                 root=self.root, fetch=self.fetch, force=force
             )
         if method == "updates.update_all":
-            return updater.update_all(force=force, **callbacks)
+            result = updater.update_all(force=force, **callbacks)
+            self._publish_updates_after_change(result)
+            return result
         if method == "updates.update_component":
             name = params.get("name", params.get("id", params.get("component")))
             if not isinstance(name, str) or not name.strip():
@@ -1191,7 +1229,9 @@ class Api:
             component_callbacks = {
                 key: value for key, value in callbacks.items() if key != "fetch"
             }
-            return updater.update_component(name.strip(), **component_callbacks)
+            result = updater.update_component(name.strip(), **component_callbacks)
+            self._publish_updates_after_change(result)
+            return result
         if method == "updates.auto":
             return self._auto_update()
         raise RpcError(ERROR_CODES["method_not_found"], f"метод не найден: {method}")

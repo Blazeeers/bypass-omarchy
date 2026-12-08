@@ -180,6 +180,52 @@ def test_other_no_action_vpn_lines_are_guard(sandbox):
     assert {row["kind"] for row in rows} == {"guard"}
 
 
+def test_failed_vpn_raise_lines_are_guard(sandbox):
+    """«VPN не поднялся» и запрет VPN-шагов — отказ, а не восстановление."""
+    from omavpn_core import history, paths
+
+    moment = time.time()
+    guard_dir = paths.state_dir().parent / "omavpn-guard"
+    guard_dir.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(moment - 60))
+    (guard_dir / "guard.log").write_text(
+        "\n".join(
+            [
+                f"{stamp} VPN не поднялся",
+                f"{stamp} VPN-шаги запрещены (нет cap_net_admin/sing-box) — поднять нечем",
+                f"{stamp} автозапуск: поднять VPN не удалось",
+                f"{stamp} нет cap_net_admin у sing-box — нужен sudo setcap; VPN-шаги пропускаю",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    rows = ActivityJournal(clock=lambda: moment).collect()
+
+    assert rows
+    assert {row["kind"] for row in rows} == {"guard"}
+    assert history.summary(activity=rows, hours=24, now=moment)["heals"] == 0
+
+
+def test_infer_kind_keeps_heals_that_mention_help():
+    """Маркеры отказа не должны отсекать «помог …» — это лечения."""
+    from omavpn_core.activity import _infer_kind
+
+    assert _infer_kind("VPN не поднялся") == "guard"
+    assert (
+        _infer_kind(
+            "VPN-шаги запрещены (нет cap_net_admin/sing-box) — поднять нечем"
+        )
+        == "guard"
+    )
+    assert _infer_kind("VPN-шаги пропускаю: нет sing-box") == "guard"
+    assert _infer_kind("автозапуск: поднять VPN не удалось") == "guard"
+    assert _infer_kind("помог перебор стратегий") == "heal"
+    assert _infer_kind("помогла нода 3") == "heal"
+    assert _infer_kind("перебор не помог — пробую VPN") == "guard"
+
+
 def test_successful_rescan_is_a_heal(sandbox):
     """«Помог перебор стратегий» — лечение, хотя слова «VPN» в строке нет."""
     from omavpn_core import history, paths

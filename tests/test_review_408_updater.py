@@ -53,6 +53,8 @@ XRAY_ASSETS = [
         ("v1.2.3", (1, 2, 3)),
         ("1.0.8-1", (1, 0, 8)),
         ("1.11.2.0", (1, 11, 2)),
+        # Четырёхчастная версия (хотфикс 4.0.11.1) разбирается целиком.
+        ("4.0.11.1", (4, 0, 11, 1)),
     ],
 )
 def test_version_key_reads_version_anywhere(text, expected):
@@ -156,3 +158,58 @@ def test_pick_asset_never_takes_dgst_summary(machine, expected, monkeypatch):
     url, _ = updater._pick_asset(XRAY_ASSETS)
     assert url == f"https://example.invalid/{expected}"
     assert not url.endswith(".dgst")
+
+
+# --- пакетные версии в свежей проверке (epoch/pkgrel) ------------------------
+
+@pytest.mark.parametrize(("installed", "latest", "expected"), [
+    ("1.0.8-1", "v1.0.8-2", True),        # ревизия пакета новее
+    ("1.0.8-2", "v1.0.8", False),
+    ("1:1.0", "2:1.0", True),             # обе стороны с эпохой
+    ("4.0.11", "v4.0.11.1", True),        # четырёхчастный хотфикс
+    ("4.0.11.1", "v4.0.11", False),
+    ("26.11.9", "v26.11.9", False),
+    # Эпоха упаковки против тега без эпохи не скрывает обновление upstream.
+    ("1:1.0.7-1", "v1.0.8", True),
+    ("1:1.0.8-1", "v1.0.8", False),
+    ("Xray 26.3.27 (test)", "v26.3.28", True),
+    ("nightly-2026", "v4.0.11", False),   # неразбираемое — не «старое»
+])
+def test_is_outdated_compares_package_versions(installed, latest, expected):
+    assert updater._is_outdated(installed, latest) is expected
+
+
+def _fetch_tag(tag: str):
+    def fetch(url: str):
+        return {"tag_name": tag, "assets": []}
+    return fetch
+
+
+def _check_with(tmp_path, *, zapret_installed: str, zapret_tag: str):
+    return updater.check(
+        now=1000.0, root=tmp_path, settings={"update_check_hours": 0},
+        fetch=_fetch_tag(zapret_tag), force=True,
+        installed={"zapret": zapret_installed, "tgws": "", "xray-core": ""},
+    )
+
+
+def test_check_reports_newer_package_revision(tmp_path):
+    """Свежая проверка: 1.0.8-1 против v1.0.8-2 — обновление есть."""
+    result = _check_with(tmp_path, zapret_installed="1.0.8-1", zapret_tag="v1.0.8-2")
+    assert result["components"]["zapret"]["outdated"] is True
+    assert "zapret" in result["outdated"]
+
+
+def test_check_does_not_offer_equal_or_newer_package(tmp_path):
+    result = _check_with(tmp_path, zapret_installed="1.0.8-2", zapret_tag="v1.0.8-2")
+    assert result["components"]["zapret"]["outdated"] is False
+    result = _check_with(tmp_path, zapret_installed="1.0.9-1", zapret_tag="v1.0.8-2")
+    assert result["components"]["zapret"]["outdated"] is False
+
+
+def test_check_handles_package_epoch_against_plain_tag(tmp_path):
+    """Упаковочная эпоха не скрывает обновление: сравнивается upstream."""
+    older = _check_with(tmp_path, zapret_installed="1:1.0.7-1", zapret_tag="v1.0.8")
+    assert older["components"]["zapret"]["outdated"] is True
+    newer = _check_with(tmp_path / "again", zapret_installed="1:1.0.8-1", zapret_tag="v1.0.8")
+    assert newer["components"]["zapret"]["outdated"] is False

@@ -737,6 +737,201 @@ def test_export_with_corrupt_subscription_reports_warning(sandbox):
     assert payload["warnings"] and "не в UTF-8" in payload["warnings"][0]
 
 
+def test_export_with_corrupt_subscription_drops_stale_url(sandbox):
+    """Нечитаемая подписка убирает оба ключа подписки из настроек."""
+    _saved(
+        {
+            "mtu": 1400,
+            "subscription": "https://old.example.invalid/legacy",
+            "subscription_url": "https://old.example.invalid/stale",
+        }
+    )
+    subscription = paths.subscription_path()
+    subscription.parent.mkdir(parents=True, exist_ok=True)
+    subscription.write_bytes(b"https://example.invalid/\xff\xfe")
+
+    payload = transfer.export(
+        config.load_settings().data, include_secrets=True, root=sandbox
+    )
+
+    assert payload["warnings"] and "не в UTF-8" in payload["warnings"][0]
+    assert "subscription_url" not in payload["settings"]
+    assert "subscription" not in payload["settings"]
+    assert payload["settings"]["mtu"] == 1400
+    assert "old.example.invalid" not in json.dumps(payload, ensure_ascii=False)
+
+
+def test_export_with_valid_subscription_keeps_url(sandbox):
+    """Валидный файл подписки — адрес в экспорте есть, предупреждений нет."""
+    _saved({"subscription_url": "https://old.example.invalid/stale"})
+    subscription = paths.subscription_path()
+    subscription.parent.mkdir(parents=True, exist_ok=True)
+    subscription.write_text("https://example.invalid/fresh\n", encoding="utf-8")
+
+    payload = transfer.export(
+        config.load_settings().data, include_secrets=True, root=sandbox
+    )
+
+    assert payload["settings"]["subscription_url"] == "https://example.invalid/fresh"
+    assert "warnings" not in payload
+
+
+def test_export_with_file_subscription_beats_both_settings_keys(sandbox):
+    """Валидный файл подписки — единственный адрес в переносе и при импорте."""
+    _saved(
+        {
+            "mtu": 1400,
+            "subscription": "https://old.example.invalid/legacy",
+            "subscription_url": "https://newer.example.invalid/settings",
+        }
+    )
+    subscription = paths.subscription_path()
+    subscription.parent.mkdir(parents=True, exist_ok=True)
+    subscription.write_text("https://fresh.example.invalid/file\n", encoding="utf-8")
+
+    payload = transfer.export(
+        config.load_settings().data, include_secrets=True, root=sandbox
+    )
+
+    assert payload["settings"]["subscription_url"] == (
+        "https://fresh.example.invalid/file"
+    )
+    assert "subscription" not in payload["settings"]
+    dumped = json.dumps(payload["settings"], ensure_ascii=False)
+    assert "old.example.invalid" not in dumped
+    assert "newer.example.invalid" not in dumped
+
+    clean = sandbox / "clean"
+    report = transfer.import_settings({}, payload, root=clean)
+
+    assert report["ok"] is True
+    assert "subscription_url" in report["applied"]
+    assert paths.subscription_path(clean).read_text(encoding="utf-8").strip() == (
+        "https://fresh.example.invalid/file"
+    )
+
+
+def test_export_without_subscription_file_keeps_modern_key(sandbox):
+    """Нет файла подписки: главнее subscription_url, дубль не переносится."""
+    _saved(
+        {
+            "subscription": "https://old.example.invalid/legacy",
+            "subscription_url": "https://newer.example.invalid/settings",
+        }
+    )
+
+    payload = transfer.export(
+        config.load_settings().data, include_secrets=True, root=sandbox
+    )
+
+    assert payload["settings"]["subscription_url"] == (
+        "https://newer.example.invalid/settings"
+    )
+    assert "subscription" not in payload["settings"]
+    assert "old.example.invalid" not in json.dumps(
+        payload["settings"], ensure_ascii=False
+    )
+
+    clean = sandbox / "clean"
+    report = transfer.import_settings({}, payload, root=clean)
+
+    assert report["ok"] is True
+    assert paths.subscription_path(clean).read_text(encoding="utf-8").strip() == (
+        "https://newer.example.invalid/settings"
+    )
+
+
+def test_export_without_subscription_file_migrates_legacy_key(sandbox):
+    """Нет файла подписки и нет subscription_url: legacy-ключ становится им."""
+    _saved({"subscription": "https://legacy.example.invalid/token"})
+
+    payload = transfer.export(
+        config.load_settings().data, include_secrets=True, root=sandbox
+    )
+
+    assert payload["settings"]["subscription_url"] == (
+        "https://legacy.example.invalid/token"
+    )
+    assert "subscription" not in payload["settings"]
+
+    clean = sandbox / "clean"
+    report = transfer.import_settings({}, payload, root=clean)
+
+    assert report["ok"] is True
+    assert paths.subscription_path(clean).read_text(encoding="utf-8").strip() == (
+        "https://legacy.example.invalid/token"
+    )
+
+
+def test_export_without_subscription_file_falls_back_to_valid_legacy(sandbox):
+    """Невалидный subscription_url не вытесняет рабочий legacy-адрес."""
+    _saved(
+        {
+            "subscription_url": "not-a-url",
+            "subscription": "https://legacy.example.invalid/real-token",
+        }
+    )
+
+    payload = transfer.export(
+        config.load_settings().data, include_secrets=True, root=sandbox
+    )
+
+    assert payload["settings"]["subscription_url"] == (
+        "https://legacy.example.invalid/real-token"
+    )
+    assert "subscription" not in payload["settings"]
+
+    clean = sandbox / "clean"
+    report = transfer.import_settings({}, payload, root=clean)
+
+    assert report["ok"] is True
+    assert paths.subscription_path(clean).read_text(encoding="utf-8").strip() == (
+        "https://legacy.example.invalid/real-token"
+    )
+
+
+def test_export_without_subscription_file_drops_invalid_candidates(sandbox):
+    """Оба адреса невалидны — в переносе нет ни одного ключа подписки."""
+    _saved(
+        {
+            "subscription_url": "not-a-url",
+            "subscription": "ftp://legacy.example.invalid/token",
+        }
+    )
+
+    payload = transfer.export(
+        config.load_settings().data, include_secrets=True, root=sandbox
+    )
+
+    assert "subscription_url" not in payload["settings"]
+    assert "subscription" not in payload["settings"]
+    dumped = json.dumps(payload, ensure_ascii=False)
+    assert "not-a-url" not in dumped
+    assert "legacy.example.invalid" not in dumped
+
+
+def test_export_with_invalid_subscription_file_drops_addresses(sandbox):
+    """Невалидное содержимое файла не экспортируется, причина — в warnings."""
+    _saved(
+        {
+            "subscription_url": "https://old.example.invalid/stale",
+            "subscription": "https://old.example.invalid/legacy",
+        }
+    )
+    subscription = paths.subscription_path()
+    subscription.parent.mkdir(parents=True, exist_ok=True)
+    subscription.write_text("not-a-url\n", encoding="utf-8")
+
+    payload = transfer.export(
+        config.load_settings().data, include_secrets=True, root=sandbox
+    )
+
+    assert "subscription_url" not in payload["settings"]
+    assert "subscription" not in payload["settings"]
+    assert payload["warnings"] and "невалидна" in payload["warnings"][0]
+    assert "old.example.invalid" not in json.dumps(payload, ensure_ascii=False)
+
+
 def test_import_with_secrets_repairs_corrupt_subscription(sandbox):
     """Валидный URL из файла переноса чинит испорченный файл подписки."""
     _saved({})
