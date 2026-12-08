@@ -103,3 +103,18 @@ def test_save_json_rejects_unserializable(tmp_path):
     with pytest.raises(TypeError):
         store.save_json(target, {"x": {1, 2}})
     assert not target.exists()
+
+
+def test_load_utf16_file_is_corrupt_not_exception(tmp_path):
+    target = tmp_path / "settings.json"
+    raw = '{"mtu": 1400}'.encode("utf-16")
+    target.write_bytes(raw)
+
+    result = store.load_json(target, default={"safe": True})
+
+    assert result.ok is False
+    assert result.data == {"safe": True}
+    assert result.backup is not None and result.backup.exists()
+    assert result.backup.read_bytes() == raw
+    assert "UTF-8" in result.error
+    assert target.read_bytes() == raw

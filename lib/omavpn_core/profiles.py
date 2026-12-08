@@ -38,7 +38,7 @@ import time
 import uuid
 from typing import Any, Iterable
 
-from . import config, paths, vpn
+from . import config, paths, store, vpn
 
 __all__ = [
     "KINDS",
@@ -55,6 +55,7 @@ __all__ = [
     "create",
     "update",
     "delete",
+    "prune_routes",
     "apply",
     "remove",
     "active",
@@ -756,6 +757,50 @@ def update(
     return {"ok": True, "profile": copy.deepcopy(profile), "removed": removed}
 
 
+def prune_routes(
+    profile_ids: Iterable[Any],
+    *,
+    root: str | os.PathLike[str] | None = None,
+) -> dict[str, Any]:
+    """Снять оверрайды, оставшиеся от исчезнувших/выключенных профилей.
+
+    Импорт настроек заменяет ``settings.profiles[]`` целиком. Если активный
+    профиль из нового файла пропал, его записи ``profile:<id>`` в
+    ``route_overrides.json`` иначе остались бы без владельца и продолжали
+    действовать. Импорт вызывает эту функцию сразу после записи настроек.
+
+    Пишем под тем же ``state/ctrl.lock``, что и ``omavpn route set/unset``:
+    иначе конкурентная правка маршрута из CLI потерялась бы. Чужие причины
+    (ручные, аудит) не трогаются — только точные ``profile:<id>`` из списка.
+    """
+    ids = {str(item or "").strip() for item in profile_ids}
+    ids.discard("")
+    if not ids:
+        return {"ok": True, "removed": [], "changed": False}
+    path = paths.route_overrides_path(root)
+    removed: list[str] = []
+    with store.file_lock(paths.state_dir(root) / "ctrl"):
+        loaded = store.load_json(path, default={})
+        if not loaded.ok:
+            return {
+                "ok": False,
+                "error": loaded.error or "route_overrides_unreadable",
+                "removed": [],
+                "changed": False,
+            }
+        data = loaded.data if isinstance(loaded.data, dict) else {}
+        reasons = {f"{REASON_PREFIX}{profile_id}" for profile_id in ids}
+        for domain in list(data):
+            entry = data.get(domain)
+            reason = str(entry.get("reason") or "") if isinstance(entry, dict) else ""
+            if reason in reasons:
+                data.pop(domain, None)
+                removed.append(str(domain))
+        if removed:
+            store.save_json(path, data)
+    return {"ok": True, "removed": sorted(removed), "changed": bool(removed)}
+
+
 def delete(
     settings: dict[str, Any],
     profile_id: Any,
@@ -807,7 +852,13 @@ def delete(
         ]
         _save(fresh.data, root)
         _adopt(settings, fresh.data)
-    return {"ok": True, "id": profile["id"], "deleted": True, "routes_removed": removed}
+    return {
+        "ok": True,
+        "id": profile["id"],
+        "deleted": True,
+        "routes_removed": removed,
+        "changed": bool(removed),
+    }
 
 
 # --------------------------------------------------------------------------- #
@@ -1115,7 +1166,8 @@ def active(
 
     Активен профиль, у которого ``enabled`` и есть хотя бы одна запись с
     ``reason="profile:<id>"``. Обратное тоже важно: маркеры есть, а профиль
-    выключен — это ``orphans`` (следы прошлого сбоя), а не активный профиль.
+    выключен или удалён — это ``orphans`` (следы прошлого сбоя), а не активный
+    профиль; ``orphan_domains`` показывает, какие правила остались.
     Только чтение ``route list``, действий нет.
     """
     current, error = _overrides(path=cli_path)
@@ -1131,7 +1183,9 @@ def active(
 
     result: list[dict[str, Any]] = []
     orphans: list[str] = []
-    for profile in list_profiles(settings):
+    profiles_list = list_profiles(settings)
+    known = {str(profile.get("id") or "") for profile in profiles_list}
+    for profile in profiles_list:
         pid = str(profile.get("id") or "")
         domains = by_reason.get(pid) or []
         if profile.get("enabled") and domains:
@@ -1146,4 +1200,17 @@ def active(
             )
         elif domains and not profile.get("enabled"):
             orphans.append(pid)
-    return {"ok": True, "profiles": result, "orphans": orphans}
+    # Причина без профиля — тоже сирота: профиль удалён (например, импортом),
+    # а оверрайд остался. Раньше такая запись не показывалась вообще.
+    for pid in sorted(by_reason):
+        if pid and pid not in known and pid not in orphans:
+            orphans.append(pid)
+    orphan_domains = {
+        pid: sorted(by_reason.get(pid) or []) for pid in orphans
+    }
+    return {
+        "ok": True,
+        "profiles": result,
+        "orphans": orphans,
+        "orphan_domains": orphan_domains,
+    }

@@ -1138,3 +1138,62 @@ def test_dpi_installer_env_override(monkeypatch, tmp_path):
     monkeypatch.setenv("OMAVPN_ZAPRET2_INSTALL", str(override))
 
     assert Api._zapret2_installer() == override
+
+
+def test_profile_delete_live_tunnel_marks_pending(sandbox, monkeypatch):
+    monkeypatch.setattr(
+        profiles,
+        "delete",
+        lambda settings, profile_id, root=None: {
+            "ok": True,
+            "id": profile_id,
+            "deleted": True,
+            "routes_removed": ["example.com"],
+            "changed": True,
+        },
+    )
+    monkeypatch.setattr(state_mod, "load_state", lambda root: {"vpn": {"state": "on"}})
+
+    result = Api(root=sandbox).call("profile.delete", {"id": "office"})
+
+    assert result["ok"] is True
+    assert result["pending_apply"] is True
+    assert result["requires_restart"] is True
+    assert "при следующем перезапуске" in result["note"]
+
+
+def test_transfer_import_that_prunes_routes_marks_pending(sandbox, monkeypatch):
+    profile = {
+        "id": "office",
+        "name": "Office",
+        "kind": "game",
+        "path": "direct",
+        "domains": ["example.com"],
+        "enabled": True,
+    }
+    config.save_settings({"profiles": [profile]})
+    overrides = paths.route_overrides_path()
+    overrides.parent.mkdir(parents=True, exist_ok=True)
+    overrides.write_text(
+        json.dumps(
+            {"example.com": {"path": "direct", "reason": "profile:office", "ts": 1}}
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(state_mod, "load_state", lambda root: {"vpn": {"state": "on"}})
+
+    result = Api(root=sandbox).call(
+        "transfer.import",
+        {
+            "payload": {
+                "version": 1,
+                "app": "omavpn",
+                "settings": {"profiles": []},
+            }
+        },
+    )
+
+    assert result["ok"] is True
+    assert result["routes_removed"] == ["example.com"]
+    assert result["pending_apply"] is True
+    assert not json.loads(overrides.read_text(encoding="utf-8"))

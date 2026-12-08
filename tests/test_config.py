@@ -161,3 +161,19 @@ def test_corrupt_settings_are_backed_up(sandbox):
     assert loaded.data == config.default_settings()
     assert loaded.backup is not None
     assert loaded.backup.exists()
+
+
+def test_utf16_settings_are_backed_up_not_raised(sandbox):
+    path = paths.settings_path(sandbox)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    raw = '{"mtu": 1400, "theme": "dark"}'.encode("utf-16")
+    path.write_bytes(raw)
+
+    loaded = config.load_settings()
+
+    assert loaded.ok is False
+    assert loaded.data == config.default_settings()
+    assert loaded.backup is not None and loaded.backup.exists()
+    assert loaded.backup.read_bytes() == raw
+    assert "UTF-8" in loaded.error
+    assert path.read_bytes() == raw

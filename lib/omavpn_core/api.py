@@ -1544,7 +1544,7 @@ class Api:
                     with config.settings_lock(self.root):
                         return self._profile_call(method, params)
                 result = self._profile_call(method, params)
-            if method in ("profile.apply", "profile.remove"):
+            if method in ("profile.delete", "profile.apply", "profile.remove"):
                 return self._mark_pending_apply(result)
             return result
         if method in PRESET_METHODS:
@@ -1556,8 +1556,15 @@ class Api:
             with self._settings_lock:
                 if method == "transfer.import":
                     with config.settings_lock(self.root):
-                        return self._transfer_call(method, params)
-                return self._transfer_call(method, params)
+                        result = self._transfer_call(method, params)
+                else:
+                    result = self._transfer_call(method, params)
+            if method == "transfer.import" and isinstance(result, dict):
+                if result.get("routes_removed"):
+                    # Снятые записи профиля живут в конфиге, а работающий
+                    # sing-box перечитает их только при перезапуске.
+                    return self._mark_pending_apply(result)
+            return result
         # Чтение системы, GitHub и загрузка артефакта не держат блокировку настроек.
         if method == "wizard.dpi_plan":
             return self._wizard_dpi_plan()

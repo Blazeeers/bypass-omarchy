@@ -539,6 +539,7 @@ def test_delete_applied_profile_removes_routes_first(settings, monkeypatch):
 
     assert result["ok"] is True
     assert result["routes_removed"] == ["twitch.tv"]
+    assert result["changed"] is True
     assert [call[2] for call in fake.calls] == ["list", "unset"]
     assert fake.commands("route", "unset")
     assert config.load_settings().data["profiles"] == []
@@ -628,3 +629,14 @@ def test_never_touches_real_paths(sandbox):
     assert json.loads(settings_file.read_text(encoding="utf-8"))["profiles"][0]["id"] == (
         created["id"]
     )
+
+
+def test_active_reports_markers_of_missing_profile(settings, monkeypatch):
+    fake = FakeRun(route_list(override("gone.com", "proxy", f"{PROFILE_REASON}gone")))
+    monkeypatch.setattr(vpn, "run_omavpn", fake)
+
+    result = profiles.active(settings)
+
+    assert result["profiles"] == []
+    assert result["orphans"] == ["gone"]
+    assert result["orphan_domains"] == {"gone": ["gone.com"]}

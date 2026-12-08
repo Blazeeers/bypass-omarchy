@@ -613,6 +613,11 @@ Item {
       }
       root.pendingDelete = ""
       root.notice = "профиль «" + root.nameOf(id) + "» удалён"
+      if (result && (result.pending_apply === true
+                     || result.requires_restart === true)) {
+        root.notice += "; текущий туннель работает по прежним правилам — "
+          + "изменение применится при перезапуске VPN"
+      }
       root.loadProfiles()
     })
   }

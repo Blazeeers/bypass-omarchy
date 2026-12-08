@@ -89,3 +89,17 @@ def test_manifests_have_only_quiet_bar_switch():
         keys = [item["key"] for item in widget["schema"]]
         assert keys == ["quietBar"], f"{path.name}: schema={keys}"
         assert "autoconnect" not in widget.get("defaults", {}), path.name
+
+
+def test_profiles_delete_reports_pending_apply():
+    block = _function_block(_text("pages/ProfilesPage.qml"), "function confirmDelete")
+    assert "pending_apply" in block
+    assert "requires_restart" in block
+    assert "при перезапуске VPN" in block
+
+
+def test_settings_import_reports_pending_apply():
+    block = _function_block(_text("pages/SettingsPage.qml"), "function importSettings")
+    assert "pending_apply" in block
+    assert "requires_restart" in block
+    assert "при перезапуске VPN" in block

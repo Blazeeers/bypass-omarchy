@@ -297,3 +297,103 @@ def test_import_requires_json_true_for_secrets(sandbox):
         assert report["secrets_included"] is False
         assert "subscription_url" in report["skipped"]
         assert not paths.subscription_path().exists()
+
+
+def _write_overrides(entries: dict) -> None:
+    path = paths.route_overrides_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(entries), encoding="utf-8")
+
+
+def _overrides() -> dict:
+    return json.loads(paths.route_overrides_path().read_text(encoding="utf-8"))
+
+
+def test_import_empty_profiles_prunes_their_routes(sandbox):
+    _saved(
+        {
+            "profiles": [
+                {
+                    "id": "office",
+                    "name": "Office",
+                    "kind": "game",
+                    "path": "direct",
+                    "domains": ["example.com"],
+                    "enabled": True,
+                }
+            ]
+        }
+    )
+    _write_overrides(
+        {
+            "example.com": {"path": "direct", "reason": "profile:office", "ts": 1},
+            "other.com": {"path": "proxy", "reason": "ручной", "ts": 2},
+        }
+    )
+
+    report = transfer.import_settings(
+        config.load_settings().data,
+        {"version": 1, "app": "omavpn", "settings": {"profiles": []}},
+        root=sandbox,
+    )
+
+    assert report["ok"] is True
+    assert report["applied"] == ["profiles"]
+    assert report["routes_removed"] == ["example.com"]
+    overrides = _overrides()
+    assert "example.com" not in overrides
+    assert overrides["other.com"]["reason"] == "ручной"
+
+
+def test_import_disabled_profile_prunes_routes_but_keeps_profile(sandbox):
+    profile = {
+        "id": "office",
+        "name": "Office",
+        "kind": "game",
+        "path": "direct",
+        "domains": ["example.com"],
+        "enabled": True,
+    }
+    _saved({"profiles": [profile]})
+    _write_overrides(
+        {"example.com": {"path": "direct", "reason": "profile:office", "ts": 1}}
+    )
+
+    disabled = dict(profile, enabled=False)
+    report = transfer.import_settings(
+        config.load_settings().data,
+        {"version": 1, "app": "omavpn", "settings": {"profiles": [disabled]}},
+        root=sandbox,
+    )
+
+    assert report["ok"] is True
+    assert report["routes_removed"] == ["example.com"]
+    assert _overrides() == {}
+    profiles = config.load_settings().data["profiles"]
+    assert [item["id"] for item in profiles] == ["office"]
+    assert profiles[0]["enabled"] is False
+
+
+def test_import_keeps_routes_of_still_enabled_profile(sandbox):
+    profile = {
+        "id": "office",
+        "name": "Office",
+        "kind": "game",
+        "path": "direct",
+        "domains": ["example.com"],
+        "enabled": True,
+    }
+    _saved({"profiles": [profile]})
+    _write_overrides(
+        {"example.com": {"path": "direct", "reason": "profile:office", "ts": 1}}
+    )
+
+    report = transfer.import_settings(
+        config.load_settings().data,
+        {"version": 1, "app": "omavpn", "settings": {"profiles": [profile]}},
+        root=sandbox,
+    )
+
+    assert report["ok"] is True
+    assert report["routes_removed"] == []
+    assert "example.com" in _overrides()

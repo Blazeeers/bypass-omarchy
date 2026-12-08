@@ -190,36 +190,46 @@ def file_lock(path: str | os.PathLike[str]) -> Iterator[None]:
         os.close(fd)
 
 
+def _corrupt(source: Path, default: Any, error: str) -> JsonLoad:
+    """Битый файл: копия ``*.bak-<ts>`` и обязательный ``ok=False``."""
+    backup: Path | None = None
+    message = error
+    if not _backup_with_same_content_exists(source):
+        try:
+            backup = backup_file(source)
+        except OSError as exc:  # бэкап не удался — файл всё равно цел
+            message += f"; бэкап не удался: {exc}"
+    else:
+        message += "; копия уже есть"
+    return JsonLoad(data=default, ok=False, backup=backup, error=message)
+
+
 def load_json(
     path: str | os.PathLike[str],
     default: Any = None,
 ) -> JsonLoad:
     """Прочитать JSON, не падая на битом файле.
 
-    Возвращает :class:`JsonLoad`; данные лежат в ``data``. Если файл испорчен,
-    рядом появляется ``*.bak-<ts>``, а исключение не бросается: вызывающий
-    решает, что делать с умолчаниями и как сообщить об этом пользователю.
+    Возвращает :class:`JsonLoad`; данные лежат в ``data``. Если файл испорчен
+    (не UTF-8, битый JSON, не тот тип), рядом появляется ``*.bak-<ts>``, а
+    исключение не бросается: вызывающий решает, что делать с умолчаниями и
+    как сообщить об этом пользователю.
     """
     source = Path(path)
     try:
         raw = source.read_text(encoding="utf-8")
     except FileNotFoundError:
         return JsonLoad(data=default, ok=True, missing=True)
+    except UnicodeDecodeError as exc:
+        # UTF-16/UTF-32 или мусор в байтах: это такая же порча файла, как
+        # сломанный JSON, и лечится тем же бэкапом.
+        return _corrupt(source, default, f"не UTF-8: {exc}")
     except OSError as exc:
         return JsonLoad(data=default, ok=False, error=f"не читается: {exc}")
     try:
         parsed = json.loads(raw)
     except (ValueError, UnicodeDecodeError) as exc:
-        backup: Path | None = None
-        error = f"битый JSON: {exc}"
-        if not _backup_with_same_content_exists(source):
-            try:
-                backup = backup_file(source)
-            except OSError as backup_exc:  # бэкап не удался — файл всё равно цел
-                error += f"; бэкап не удался: {backup_exc}"
-        else:
-            error += "; копия уже есть"
-        return JsonLoad(data=default, ok=False, backup=backup, error=error)
+        return _corrupt(source, default, f"битый JSON: {exc}")
     return JsonLoad(data=parsed, ok=True)
 
 

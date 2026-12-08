@@ -444,8 +444,14 @@ Item {
         return
       }
       root.transferReport = result || ({ ok: false, error: "пустой ответ" })
+      var pending = !!(result && (result.pending_apply === true
+                                  || result.requires_restart === true))
       root.notice = (result && result.ok === true)
         ? "импорт разобран — смотрите отчёт" : "импорт не применён"
+      if (pending) {
+        root.notice += "; текущий туннель работает по прежним правилам — "
+          + "изменение применится при перезапуске VPN"
+      }
       if (result && result.ok === true && result.changed === true) {
         root.values = ({})
         root.loadPresetState()

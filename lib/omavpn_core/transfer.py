@@ -270,6 +270,34 @@ def _coerce_subscription(value: Any) -> tuple[bool, str, str]:
         return False, "", str(exc)
 
 
+def _profile_map(items: Any) -> dict[str, dict[str, Any]]:
+    result: dict[str, dict[str, Any]] = {}
+    if not isinstance(items, list):
+        return result
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        profile_id = str(item.get("id") or "").strip()
+        if profile_id:
+            result[profile_id] = item
+    return result
+
+
+def _profiles_to_prune(old: Any, new: Any) -> list[str]:
+    """Профили, чьи маршруты надо снять при импорте.
+
+    Пропавший из файла профиль и профиль, пришедший выключенным, больше не
+    владеют своими оверрайдами. Оставшиеся включёнными не трогаются.
+    """
+    old_map = _profile_map(old)
+    new_map = _profile_map(new)
+    return [
+        profile_id
+        for profile_id in old_map
+        if profile_id not in new_map or not bool(new_map[profile_id].get("enabled"))
+    ]
+
+
 def import_settings(
     settings: dict[str, Any],
     payload: Any,
@@ -312,6 +340,11 @@ def import_settings(
         return _fail("too_many_links", links=links, max_links=MAX_LINKS)
 
     current = config.normalize_settings(settings)
+    old_profiles = [
+        copy.deepcopy(item)
+        for item in (current.get("profiles") or [])
+        if isinstance(item, dict)
+    ]
     applied: list[str] = []
     settings_applied: list[str] = []
     skipped: list[str] = []
@@ -380,6 +413,7 @@ def import_settings(
         "secrets_included": now_secret,
         "links": links,
         "size": size,
+        "routes_removed": [],
     }
     if not applied and not subscriptions:
         # Пустой или целиком непригодный импорт ничего не пишет: иначе
@@ -413,6 +447,21 @@ def import_settings(
             report["applied"] = applied
             report["changed"] = bool(applied)
             return report
+
+    if "profiles" in settings_applied:
+        removed_ids = _profiles_to_prune(old_profiles, current.get("profiles"))
+        if removed_ids:
+            from . import profiles as profiles_mod
+
+            pruned = profiles_mod.prune_routes(removed_ids, root=root)
+            report["routes_removed"] = list(pruned.get("removed") or [])
+            if not pruned.get("ok"):
+                report["ok"] = False
+                report["error"] = (
+                    "профили сохранены, но их маршруты не сняты: "
+                    f"{pruned.get('error') or 'route_overrides.json'}"
+                )
+                report["routes_error"] = str(pruned.get("error") or "")
     report["applied"] = applied
     report["changed"] = bool(applied)
     return report
