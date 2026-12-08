@@ -412,6 +412,7 @@ def import_settings(
     ]
     applied: list[str] = []
     settings_applied: list[str] = []
+    changed_keys: list[str] = []
     skipped: list[str] = []
     reasons: dict[str, str] = {}
     dropped: list[str] = []
@@ -448,6 +449,21 @@ def import_settings(
         if name == "profiles":
             ok, coerced, reason, removed = _coerce_profiles(value)
             if ok:
+                unsupported = [
+                    str(profile.get("id"))
+                    for profile in coerced
+                    if profile.get("enabled") and profile.get("process_only")
+                ]
+                if unsupported:
+                    return _fail(
+                        "unsupported_process_rules",
+                        profiles=sorted(unsupported),
+                        hint=(
+                            "профиль требует process_name и не может быть "
+                            "включён импортом — выключите его и повторите"
+                        ),
+                        size=size,
+                    )
                 conflicts = _enabled_routing_conflicts(old_profiles, coerced)
                 if conflicts:
                     return _fail(
@@ -469,6 +485,7 @@ def import_settings(
             reasons[name] = reason
             continue
 
+        previous = copy.deepcopy(current.get(name))
         candidate = copy.deepcopy(current)
         candidate[name] = coerced
         try:
@@ -481,12 +498,15 @@ def import_settings(
         current = checked
         applied.append(name)
         settings_applied.append(name)
+        if current.get(name) != previous:
+            changed_keys.append(name)
         if removed:
             dropped.append(name)
 
     report: dict[str, Any] = {
         "ok": True,
         "applied": applied,
+        "changed_keys": [],
         "skipped": skipped,
         "skipped_reasons": reasons,
         "dropped": sorted(dict.fromkeys(dropped)),
@@ -504,9 +524,10 @@ def import_settings(
         report["changed"] = False
         return report
 
+    settings_changed = bool(changed_keys)
     target = paths.settings_path(root)
     backup = ""
-    if settings_applied and target.exists():
+    if settings_changed and target.exists():
         try:
             backup = str(backup_file(target))
         except OSError as exc:
@@ -517,26 +538,31 @@ def import_settings(
         written = _write_subscription(url, root)
         if written.get("ok"):
             applied.append(name)
+            if written.get("changed"):
+                changed_keys.append(name)
         else:
             skipped.append(name)
             reasons[name] = str(written.get("error") or "подписка не записана")
 
-    if settings_applied:
+    if settings_changed:
         try:
             config.save_settings(current, root)
         except (config.SettingsError, OSError) as exc:
             report["ok"] = False
             report["error"] = f"settings.json не записан: {exc}"
             report["applied"] = applied
-            report["changed"] = bool(applied)
+            report["changed_keys"] = sorted(dict.fromkeys(changed_keys))
+            report["changed"] = bool(changed_keys)
             return report
 
+    routes_changed = False
     if "profiles" in settings_applied:
         from . import profiles as profiles_mod
 
         synced = profiles_mod.reconcile_routes(
             current.get("profiles"), root=root, locked=routes_locked
         )
+        routes_changed = bool(synced.get("changed"))
         report["routes_removed"] = list(synced.get("removed") or [])
         report["routes_applied"] = list(synced.get("applied") or [])
         report["routes_kept"] = list(synced.get("kept") or [])
@@ -548,7 +574,8 @@ def import_settings(
             )
             report["routes_error"] = str(synced.get("error") or "")
     report["applied"] = applied
-    report["changed"] = bool(applied)
+    report["changed_keys"] = sorted(dict.fromkeys(changed_keys))
+    report["changed"] = bool(changed_keys or routes_changed)
     return report
 
 

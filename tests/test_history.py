@@ -431,3 +431,43 @@ def test_first_failure_after_long_stable_state_is_counted(sandbox):
     assert summary["bad"] == 1
     assert summary["failures"] == 1
     assert summary["switches"] == 1
+
+
+def _write_guard_line(moment: float, text: str) -> None:
+    guard = paths.state_dir().parent / "omavpn-guard"
+    guard.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(moment))
+    (guard / "guard.log").write_text(f"{stamp} {text}\n", encoding="utf-8")
+
+
+def _write_saved_heals(entries: list[dict]) -> None:
+    paths.history_path().parent.mkdir(parents=True, exist_ok=True)
+    paths.history_path().write_text(
+        json.dumps({"rows": [], "checks": [], "heals": entries}),
+        encoding="utf-8",
+    )
+
+
+def test_deferred_heal_is_not_counted_even_from_saved_history(sandbox):
+    moment = time.time()
+    text = (
+        "внутренний дедлайн прогона (420 с) — лечение откладываю "
+        "(не работают: youtube)"
+    )
+    _write_guard_line(moment - 60, text)
+    _write_saved_heals([{"ts": int(moment - 60), "kind": "heal", "text": text}])
+
+    report = history.report(hours=24, now=moment)
+
+    assert report["history_summary"]["heals"] == 0
+
+
+def test_successful_heal_in_log_and_saved_history_counts_once(sandbox):
+    moment = time.time()
+    text = "omavpn heal выполнен: поднял xray"
+    _write_guard_line(moment - 60, text)
+    _write_saved_heals([{"ts": int(moment - 60), "kind": "heal", "text": text}])
+
+    report = history.report(hours=24, now=moment)
+
+    assert report["history_summary"]["heals"] == 1

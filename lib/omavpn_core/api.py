@@ -433,7 +433,33 @@ class Api:
         routes_locked: bool = False,
     ) -> Any:
         """Экспорт возвращает словарь для файла, импорт пишет под ``root``."""
-        settings = config.load_settings(self.root).data
+        loaded = config.load_settings(self.root)
+        if method == "transfer.import" and not loaded.ok:
+            # Импорт поверх нечитаемого settings.json раньше брал умолчания и
+            # затирал профиль/поведение. Никаких записей до явного исправления.
+            return {
+                "ok": False,
+                "error": "settings_unreadable",
+                "detail": loaded.error,
+                "backup": str(loaded.backup) if loaded.backup else "",
+                "hint": (
+                    "settings.json не прочитан — импорт ничего не изменил; "
+                    "исправьте файл или восстановите копию"
+                ),
+                "applied": [],
+                "changed_keys": [],
+                "skipped": [],
+                "skipped_reasons": {},
+                "dropped": [],
+                "secrets_included": False,
+                "links": 0,
+                "size": 0,
+                "routes_removed": [],
+                "routes_applied": [],
+                "routes_kept": [],
+                "changed": False,
+            }
+        settings = loaded.data
         if method == "transfer.export":
             include = params.get("include_secrets", False)
             if not isinstance(include, bool):

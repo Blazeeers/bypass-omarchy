@@ -797,6 +797,15 @@ def update(
     return {"ok": True, "profile": copy.deepcopy(profile), "removed": removed}
 
 
+def _cli_route_domain(value: Any) -> str:
+    """Нормализация ключа ``route_overrides.json`` как в ``bin/omavpn``.
+
+    CLI читает файл через ``norm_domain``: ``strip().strip(".").lower()``.
+    Поэтому ``"EXAMPLE.com."`` и ``"example.com"`` — один и тот же домен.
+    """
+    return str(value or "").strip().strip(".").lower()
+
+
 def reconcile_routes(
     profiles_list: Iterable[Any],
     *,
@@ -809,11 +818,14 @@ def reconcile_routes(
 
     * записи ``profile:<id>``, которых нет у включённых профилей нового
       списка, снимаются — иначе удалённый профиль продолжал бы действовать;
+    * записи того же профиля с доменом, которого больше нет в его списке,
+      тоже снимаются (остаток от прежнего набора);
     * домены включённых профилей ставятся на их ``path`` — иначе после
       переноса на чистую установку профиль выглядел бы включённым, но правил
       бы не было;
     * чужие причины (ручные, аудит, другой профиль) не перезаписываются:
-      такие домены возвращаются в ``kept``.
+      такие домены возвращаются в ``kept``. Ключи сравниваются в той же
+      нормализации, что у CLI, поэтому ``"EXAMPLE.com."`` не дублируется.
 
     Пишем под тем же ``state/ctrl.lock``, что и ``omavpn route set/unset``.
     ``locked=True`` — вызывающий уже держит этот лок (импорт берёт его
@@ -826,11 +838,17 @@ def reconcile_routes(
         profile_id = str(profile.get("id") or "").strip()
         if profile_id:
             by_id[profile_id] = profile
-    keep_reasons = {
-        _reason(profile_id)
-        for profile_id, profile in by_id.items()
-        if bool(profile.get("enabled"))
-    }
+    keep_domains: dict[str, set[str]] = {}
+    for profile_id, profile in by_id.items():
+        if not bool(profile.get("enabled")):
+            continue
+        domains = profile.get("domains")
+        keep_domains[_reason(profile_id)] = {
+            _cli_route_domain(domain)
+            for domain in (domains if isinstance(domains, list) else [])
+            if isinstance(domain, str) and _cli_route_domain(domain)
+        }
+    keep_reasons = set(keep_domains)
     path = paths.route_overrides_path(root)
     removed: list[str] = []
     applied: list[str] = []
@@ -855,9 +873,22 @@ def reconcile_routes(
         for domain in list(data):
             entry = data.get(domain)
             reason = str(entry.get("reason") or "") if isinstance(entry, dict) else ""
-            if reason.startswith(REASON_PREFIX) and reason not in keep_reasons:
+            if not reason.startswith(REASON_PREFIX):
+                continue
+            if (
+                reason not in keep_reasons
+                or _cli_route_domain(domain) not in keep_domains[reason]
+            ):
                 data.pop(domain, None)
                 removed.append(str(domain))
+
+        # Нормализованный индекс после очистки: CLI видит ровно один домен на
+        # группу эквивалентных ключей, поэтому и мы не должны добавлять второй.
+        existing: dict[str, str] = {}
+        for domain in data:
+            normalized = _cli_route_domain(domain)
+            if normalized:
+                existing[normalized] = str(domain)
 
         moment = _now()
         for profile_id, profile in by_id.items():
@@ -871,8 +902,12 @@ def reconcile_routes(
             for domain in domains if isinstance(domains, list) else []:
                 if not isinstance(domain, str) or not domain:
                     continue
-                entry = data.get(domain)
-                if entry is not None:
+                normalized = _cli_route_domain(domain)
+                if not normalized:
+                    continue
+                key = existing.get(normalized)
+                if key is not None:
+                    entry = data.get(key)
                     if not isinstance(entry, dict):
                         # Краткая форма CLI ``{"домен": "direct"}`` — тоже
                         # чужое правило: не перезаписываем, оставляем как есть.
@@ -883,7 +918,7 @@ def reconcile_routes(
                         kept.append(domain)
                         continue
                     if str(entry.get("path") or "").strip().lower() != target:
-                        data[domain] = {
+                        data[key] = {
                             "path": target,
                             "reason": reason,
                             "ts": moment,
@@ -891,6 +926,7 @@ def reconcile_routes(
                         applied.append(domain)
                     continue
                 data[domain] = {"path": target, "reason": reason, "ts": moment}
+                existing[normalized] = domain
                 applied.append(domain)
         if removed or applied:
             store.save_json(path, data)

@@ -1271,3 +1271,106 @@ def test_transfer_import_theme_does_not_require_restart(sandbox, monkeypatch):
 
     assert result["ok"] is True and result["changed"] is True
     assert "pending_apply" not in result
+
+
+def test_transfer_import_refuses_unreadable_settings(sandbox):
+    path = paths.settings_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    profile = {
+        "id": "office",
+        "name": "Office",
+        "kind": "game",
+        "path": "direct",
+        "domains": ["example.com"],
+        "enabled": False,
+    }
+    raw = json.dumps(
+        {"profiles": [profile], "autoheal": False, "quiet": True},
+        ensure_ascii=False,
+    ).encode("utf-16")
+    path.write_bytes(raw)
+
+    result = Api(root=sandbox).call(
+        "transfer.import",
+        {
+            "payload": {
+                "version": 1,
+                "app": "omavpn",
+                "settings": {"quiet": False},
+            }
+        },
+    )
+
+    assert result["ok"] is False
+    assert result["error"] == "settings_unreadable"
+    assert result["changed"] is False
+    assert "не прочитан" in result["hint"]
+    assert path.read_bytes() == raw
+    assert not paths.subscription_path().exists()
+    assert not paths.route_overrides_path().exists()
+
+
+def test_transfer_import_works_when_settings_missing(sandbox):
+    assert not paths.settings_path().exists()
+
+    result = Api(root=sandbox).call(
+        "transfer.import",
+        {
+            "payload": {
+                "version": 1,
+                "app": "omavpn",
+                "settings": {"quiet": False},
+            }
+        },
+    )
+
+    assert result["ok"] is True
+    assert result["changed"] is True
+    assert result["applied"] == ["quiet"]
+    assert config.load_settings().data["quiet"] is False
+
+
+def test_exact_export_import_reports_no_change(sandbox, monkeypatch):
+    config.save_settings({"routing_mode": "all", "autoheal": False, "quiet": True})
+    monkeypatch.setattr(state_mod, "load_state", lambda root: {"vpn": {"state": "on"}})
+    api = Api(root=sandbox)
+
+    exported = api.call("transfer.export", {})
+    result = api.call("transfer.import", {"payload": exported})
+
+    assert result["ok"] is True
+    assert result["changed"] is False
+    assert result["changed_keys"] == []
+    assert "pending_apply" not in result
+    assert "requires_restart" not in result
+
+
+def test_import_restores_missing_routes_even_when_settings_match(sandbox, monkeypatch):
+    profile = {
+        "id": "office",
+        "name": "Office",
+        "kind": "game",
+        "path": "proxy",
+        "domains": ["example.com"],
+        "enabled": True,
+        "process_only": False,
+    }
+    config.save_settings({"profiles": [profile]})
+    monkeypatch.setattr(state_mod, "load_state", lambda root: {"vpn": {"state": "on"}})
+    api = Api(root=sandbox)
+
+    exported = api.call("transfer.export", {})
+    first = api.call("transfer.import", {"payload": exported})
+
+    assert first["ok"] is True
+    assert first["changed"] is True
+    assert first["changed_keys"] == []
+    assert first["routes_applied"] == ["example.com"]
+    assert first["pending_apply"] is True
+
+    again = api.call("transfer.import", {"payload": exported})
+
+    assert again["ok"] is True
+    assert again["changed"] is False
+    assert again["routes_applied"] == []
+    assert "pending_apply" not in again

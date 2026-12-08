@@ -563,3 +563,121 @@ def test_import_keeps_short_form_manual_override(sandbox):
     assert report["routes_kept"] == ["example.com"]
     assert _overrides() == {"example.com": "direct"}
     assert config.load_settings().data["profiles"][0]["enabled"] is True
+
+
+@pytest.mark.parametrize(
+    "manual",
+    [
+        "direct",
+        {"path": "direct", "reason": "", "ts": 1},
+    ],
+)
+def test_import_keeps_manual_override_with_equivalent_domain(sandbox, manual):
+    _write_overrides({"EXAMPLE.com.": manual})
+    profile = {
+        "id": "office",
+        "name": "Office",
+        "kind": "game",
+        "path": "proxy",
+        "domains": ["example.com"],
+        "enabled": True,
+    }
+
+    report = transfer.import_settings(
+        config.load_settings().data,
+        {"version": 1, "app": "omavpn", "settings": {"profiles": [profile]}},
+        root=sandbox,
+    )
+
+    assert report["ok"] is True
+    assert report["routes_applied"] == []
+    assert report["routes_kept"] == ["example.com"]
+    data = _overrides()
+    assert list(data) == ["EXAMPLE.com."]
+    assert data["EXAMPLE.com."] == manual
+
+
+def test_import_removes_stale_route_of_same_profile(sandbox):
+    _saved({})
+    _write_overrides(
+        {
+            "old.example": {"path": "direct", "reason": "profile:office", "ts": 1},
+            "manual.example": "proxy",
+            "audit.example": {"path": "direct", "reason": "аудит", "ts": 2},
+        }
+    )
+    profile = {
+        "id": "office",
+        "name": "Office",
+        "kind": "game",
+        "path": "proxy",
+        "domains": ["new.example"],
+        "enabled": True,
+    }
+
+    report = transfer.import_settings(
+        config.load_settings().data,
+        {"version": 1, "app": "omavpn", "settings": {"profiles": [profile]}},
+        root=sandbox,
+    )
+
+    assert report["ok"] is True
+    assert report["routes_removed"] == ["old.example"]
+    assert report["routes_applied"] == ["new.example"]
+    data = _overrides()
+    assert "old.example" not in data
+    assert data["new.example"]["path"] == "proxy"
+    assert data["new.example"]["reason"] == "profile:office"
+    assert data["manual.example"] == "proxy"
+    assert data["audit.example"]["reason"] == "аудит"
+
+
+def test_import_enabled_process_only_is_refused(sandbox):
+    _saved({})
+    profile = {
+        "id": "office",
+        "name": "Office",
+        "kind": "game",
+        "path": "proxy",
+        "domains": ["example.com"],
+        "enabled": True,
+        "process_only": True,
+    }
+
+    report = transfer.import_settings(
+        config.load_settings().data,
+        {"version": 1, "app": "omavpn", "settings": {"profiles": [profile]}},
+        root=sandbox,
+    )
+
+    assert report["ok"] is False
+    assert report["error"] == "unsupported_process_rules"
+    assert report["profiles"] == ["office"]
+    assert "process_name" in report["hint"]
+    assert config.load_settings().data["profiles"] == []
+    assert not paths.route_overrides_path().exists()
+
+
+def test_import_disabled_process_only_is_stored_without_route(sandbox):
+    profile = {
+        "id": "office",
+        "name": "Office",
+        "kind": "game",
+        "path": "proxy",
+        "domains": ["example.com"],
+        "enabled": False,
+        "process_only": True,
+    }
+
+    report = transfer.import_settings(
+        config.load_settings().data,
+        {"version": 1, "app": "omavpn", "settings": {"profiles": [profile]}},
+        root=sandbox,
+    )
+
+    assert report["ok"] is True
+    assert report["applied"] == ["profiles"]
+    saved = config.load_settings().data["profiles"][0]
+    assert saved["process_only"] is True and saved["enabled"] is False
+    assert report["routes_applied"] == []
+    assert not paths.route_overrides_path().exists()
