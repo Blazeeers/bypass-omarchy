@@ -1234,3 +1234,40 @@ def test_transfer_import_locks_ctrl_before_settings(sandbox, monkeypatch):
 
     assert result["ok"] is True
     assert events == [("ctrl", "ctrl"), ("settings", "")]
+
+
+def test_transfer_import_routing_mode_live_tunnel_marks_pending(sandbox, monkeypatch):
+    monkeypatch.setattr(state_mod, "load_state", lambda root: {"vpn": {"state": "on"}})
+
+    result = Api(root=sandbox).call(
+        "transfer.import",
+        {
+            "payload": {
+                "version": 1,
+                "app": "omavpn",
+                "settings": {"routing_mode": "all"},
+            }
+        },
+    )
+
+    assert result["ok"] is True and result["changed"] is True
+    assert result["pending_apply"] is True
+    assert result["requires_restart"] is True
+
+
+def test_transfer_import_theme_does_not_require_restart(sandbox, monkeypatch):
+    monkeypatch.setattr(state_mod, "load_state", lambda root: {"vpn": {"state": "on"}})
+
+    result = Api(root=sandbox).call(
+        "transfer.import",
+        {
+            "payload": {
+                "version": 1,
+                "app": "omavpn",
+                "settings": {"theme": "dark"},
+            }
+        },
+    )
+
+    assert result["ok"] is True and result["changed"] is True
+    assert "pending_apply" not in result

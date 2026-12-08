@@ -414,3 +414,20 @@ def test_ordinary_observations_do_not_evict_stored_heal(sandbox):
     stored = json.loads(paths.history_path().read_text(encoding="utf-8"))
     assert len(stored["heals"]) == 1
     assert history.report(activity=[], hours=24, now=moment)["history_summary"]["heals"] == 1
+
+
+def test_first_failure_after_long_stable_state_is_counted(sandbox):
+    start = NOW - 49 * 3600
+    history.append(_snapshot(checked=start, node=(1, "A")), now=start)
+    # Свежая проверка за секунду до события: строка перехода не нужна.
+    history.append(_snapshot(checked=NOW - 1, node=(1, "A")), now=NOW - 1)
+    history.append(
+        _snapshot(level="down", checked=NOW, node=(2, "B")),
+        now=NOW,
+    )
+
+    summary = history.report(hours=24, now=NOW)["history_summary"]
+
+    assert summary["bad"] == 1
+    assert summary["failures"] == 1
+    assert summary["switches"] == 1

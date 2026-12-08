@@ -155,7 +155,20 @@ def test_import_drops_non_dict_items_in_lists(sandbox):
         {
             "version": 1,
             "app": "omavpn",
-            "settings": {"profiles": [{"id": "ok"}, "мусор", 3]},
+            "settings": {
+                "profiles": [
+                    {
+                        "id": "ok",
+                        "name": "Ok",
+                        "kind": "game",
+                        "path": "direct",
+                        "domains": ["ok.example"],
+                        "enabled": False,
+                    },
+                    "мусор",
+                    3,
+                ]
+            },
         },
     )
     assert report["ok"] is True
@@ -468,3 +481,61 @@ def test_import_allows_disabled_profile_routing_change(sandbox):
     assert _overrides() == {}
     saved = config.load_settings().data["profiles"][0]
     assert saved["domains"] == ["new.example"] and saved["enabled"] is False
+
+
+def test_import_invalid_profile_object_keeps_working_profile(sandbox):
+    profile = {
+        "id": "office",
+        "name": "Office",
+        "kind": "game",
+        "path": "direct",
+        "domains": ["example.com"],
+        "enabled": True,
+    }
+    _saved({"profiles": [profile]})
+    _write_overrides(
+        {"example.com": {"path": "direct", "reason": "profile:office", "ts": 1}}
+    )
+
+    report = transfer.import_settings(
+        config.load_settings().data,
+        {"version": 1, "app": "omavpn", "settings": {"profiles": [{}]}},
+        root=sandbox,
+    )
+
+    assert report["ok"] is True
+    assert report["applied"] == []
+    assert "profiles" in report["skipped"]
+    assert "id" in report["skipped_reasons"]["profiles"]
+    assert [item["id"] for item in config.load_settings().data["profiles"]] == ["office"]
+    assert set(_overrides()) == {"example.com"}
+
+
+def test_import_enabled_profile_on_clean_root_restores_routes(sandbox):
+    profile = {
+        "id": "office",
+        "name": "Office",
+        "kind": "game",
+        "path": "proxy",
+        "domains": ["example.com"],
+        "enabled": True,
+    }
+
+    report = transfer.import_settings(
+        config.load_settings().data,
+        {"version": 1, "app": "omavpn", "settings": {"profiles": [profile]}},
+        root=sandbox,
+    )
+
+    assert report["ok"] is True
+    assert report["routes_applied"] == ["example.com"]
+    assert report["routes_removed"] == []
+    assert _overrides() == {
+        "example.com": {
+            "path": "proxy",
+            "reason": "profile:office",
+            "ts": _overrides()["example.com"]["ts"],
+        }
+    }
+    saved = config.load_settings().data["profiles"][0]
+    assert saved["enabled"] is True and saved["domains"] == ["example.com"]

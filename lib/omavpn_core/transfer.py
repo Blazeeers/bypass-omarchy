@@ -270,6 +270,43 @@ def _coerce_subscription(value: Any) -> tuple[bool, str, str]:
         return False, "", str(exc)
 
 
+def _coerce_profiles(value: Any) -> tuple[bool, Any, str, int]:
+    """Проверить список профилей из файла переноса.
+
+    Объект — ещё не профиль: ``{}`` раньше проходил проверку списка и затирал
+    рабочий профиль вместе с маршрутами. Проверяем каждый элемент как профиль
+    (:func:`profiles.validate_import_profile`), запрещаем повторяющиеся ``id``
+    и домены. Мусорные не-объекты по-прежнему отбрасываются, но если объектов
+    нет вовсе, поле не применяется — как и для ``["Office"]``.
+    """
+    if not isinstance(value, list):
+        return False, None, "ожидался список", 0
+    items = [item for item in value if isinstance(item, dict)]
+    removed = len(value) - len(items)
+    if value and not items:
+        return False, None, "в списке нет ни одного объекта", 0
+    from . import profiles as profiles_mod
+
+    cleaned: list[dict[str, Any]] = []
+    ids: set[str] = set()
+    domains: set[str] = set()
+    for index, item in enumerate(items):
+        try:
+            profile = profiles_mod.validate_import_profile(item)
+        except profiles_mod.ProfileError as exc:
+            return False, None, f"профиль #{index + 1}: {exc}", 0
+        profile_id = str(profile["id"])
+        if profile_id in ids:
+            return False, None, f"id профиля {profile_id!r} повторяется", 0
+        ids.add(profile_id)
+        for domain in profile.get("domains") or []:
+            if domain in domains:
+                return False, None, f"домен {domain!r} занят двумя профилями", 0
+            domains.add(domain)
+        cleaned.append(profile)
+    return True, cleaned, "", removed
+
+
 def _profile_map(items: Any) -> dict[str, dict[str, Any]]:
     result: dict[str, dict[str, Any]] = {}
     if not isinstance(items, list):
@@ -281,21 +318,6 @@ def _profile_map(items: Any) -> dict[str, dict[str, Any]]:
         if profile_id:
             result[profile_id] = item
     return result
-
-
-def _profiles_to_prune(old: Any, new: Any) -> list[str]:
-    """Профили, чьи маршруты надо снять при импорте.
-
-    Пропавший из файла профиль и профиль, пришедший выключенным, больше не
-    владеют своими оверрайдами. Оставшиеся включёнными не трогаются.
-    """
-    old_map = _profile_map(old)
-    new_map = _profile_map(new)
-    return [
-        profile_id
-        for profile_id in old_map
-        if profile_id not in new_map or not bool(new_map[profile_id].get("enabled"))
-    ]
 
 
 def _routing_signature(profile: Any) -> tuple[tuple[str, ...], str]:
@@ -388,19 +410,6 @@ def import_settings(
         for item in (current.get("profiles") or [])
         if isinstance(item, dict)
     ]
-    incoming_profiles = section.get("profiles")
-    if "profiles" in section and isinstance(incoming_profiles, list):
-        conflicts = _enabled_routing_conflicts(old_profiles, incoming_profiles)
-        if conflicts:
-            return _fail(
-                "profile_active",
-                profiles=sorted(conflicts),
-                hint=(
-                    "включённый профиль меняет домены или путь — сначала "
-                    "выключите его (profile.remove) и повторите импорт"
-                ),
-                size=size,
-            )
     applied: list[str] = []
     settings_applied: list[str] = []
     skipped: list[str] = []
@@ -436,9 +445,25 @@ def import_settings(
             reasons[name] = "неизвестный ключ"
             continue
 
-        ok, coerced, reason, removed = _coerce(
-            name, value, config.DEFAULT_SETTINGS[name]
-        )
+        if name == "profiles":
+            ok, coerced, reason, removed = _coerce_profiles(value)
+            if ok:
+                conflicts = _enabled_routing_conflicts(old_profiles, coerced)
+                if conflicts:
+                    return _fail(
+                        "profile_active",
+                        profiles=sorted(conflicts),
+                        hint=(
+                            "включённый профиль меняет домены или путь — "
+                            "сначала выключите его (profile.remove) и "
+                            "повторите импорт"
+                        ),
+                        size=size,
+                    )
+        else:
+            ok, coerced, reason, removed = _coerce(
+                name, value, config.DEFAULT_SETTINGS[name]
+            )
         if not ok:
             skipped.append(name)
             reasons[name] = reason
@@ -470,6 +495,8 @@ def import_settings(
         "links": links,
         "size": size,
         "routes_removed": [],
+        "routes_applied": [],
+        "routes_kept": [],
     }
     if not applied and not subscriptions:
         # Пустой или целиком непригодный импорт ничего не пишет: иначе
@@ -505,21 +532,21 @@ def import_settings(
             return report
 
     if "profiles" in settings_applied:
-        removed_ids = _profiles_to_prune(old_profiles, current.get("profiles"))
-        if removed_ids:
-            from . import profiles as profiles_mod
+        from . import profiles as profiles_mod
 
-            pruned = profiles_mod.prune_routes(
-                removed_ids, root=root, locked=routes_locked
+        synced = profiles_mod.reconcile_routes(
+            current.get("profiles"), root=root, locked=routes_locked
+        )
+        report["routes_removed"] = list(synced.get("removed") or [])
+        report["routes_applied"] = list(synced.get("applied") or [])
+        report["routes_kept"] = list(synced.get("kept") or [])
+        if not synced.get("ok"):
+            report["ok"] = False
+            report["error"] = (
+                "профили сохранены, но маршруты не приведены к ним: "
+                f"{synced.get('error') or 'route_overrides.json'}"
             )
-            report["routes_removed"] = list(pruned.get("removed") or [])
-            if not pruned.get("ok"):
-                report["ok"] = False
-                report["error"] = (
-                    "профили сохранены, но их маршруты не сняты: "
-                    f"{pruned.get('error') or 'route_overrides.json'}"
-                )
-                report["routes_error"] = str(pruned.get("error") or "")
+            report["routes_error"] = str(synced.get("error") or "")
     report["applied"] = applied
     report["changed"] = bool(applied)
     return report

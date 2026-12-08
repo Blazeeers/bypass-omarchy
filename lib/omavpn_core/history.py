@@ -160,10 +160,27 @@ def _read(
     return transitions, list(legacy_checks.values()), []
 
 
-def _trim(rows: Iterable[dict], now: float) -> list[dict]:
+def _trim(
+    rows: Iterable[dict],
+    now: float,
+    *,
+    keep_seed: bool = False,
+) -> list[dict]:
     cutoff = now - MAX_AGE_HOURS * 3600.0
-    kept = [row for row in rows if _as_time(row.get("at"), 0.0) >= cutoff]
-    return kept[-MAX_ROWS:]
+    recent: list[dict] = []
+    older: list[dict] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        (older if _as_time(row.get("at"), 0.0) < cutoff else recent).append(row)
+    kept = recent[-MAX_ROWS:]
+    if keep_seed and older:
+        # Одна опорная строка до окна хранения: без неё после 48 часов
+        # стабильного состояния первый сбой не с чем сравнить, и сводка
+        # теряет failures/switches. Публичный rows() её отфильтрует по окну.
+        seed = max(older, key=lambda row: _as_time(row.get("at"), 0.0))
+        kept = [seed, *kept]
+    return kept
 
 
 def _row_from_state(state: dict, moment: float) -> dict:
@@ -230,7 +247,11 @@ def append(
     with _LOCK:
         old_rows, old_checks, old_heals = _read(root)
         changed = not old_rows or signature(old_rows[-1]) != signature(row)
-        kept = _trim([*old_rows, row] if changed else old_rows, moment)
+        kept = _trim(
+            [*old_rows, row] if changed else old_rows,
+            moment,
+            keep_seed=True,
+        )
         if not kept and not changed:
             # Не рисуем ложный переход, если прежнее состояние длилось дольше
             # окна хранения. Строка нужна только для дедупа и наружу не отдаётся.

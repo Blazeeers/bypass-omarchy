@@ -56,7 +56,8 @@ __all__ = [
     "create",
     "update",
     "delete",
-    "prune_routes",
+    "validate_import_profile",
+    "reconcile_routes",
     "apply",
     "remove",
     "active",
@@ -615,6 +616,44 @@ def _check_name(value: Any) -> str:
     return name[:80]
 
 
+def validate_import_profile(profile: Any) -> dict[str, Any]:
+    """Проверить один профиль из файла переноса и вернуть нормализованную копию.
+
+    Импорт не должен принимать «объект, похожий на профиль»: пустой ``{}``
+    раньше проходил проверку списка и затирал рабочий профиль. Требуем
+    минимум, без которого профиль нельзя ни применить, ни удалить: ``id``,
+    непустое имя, ``kind``, ``path`` и корректные ``domains``.
+    """
+    if not isinstance(profile, dict):
+        raise ProfileError("профиль должен быть объектом")
+    profile_id = str(profile.get("id") or "").strip()
+    if not profile_id:
+        raise ProfileError("у профиля нет id")
+    name = _check_name(profile.get("name"))
+    kind = _check_kind(profile.get("kind"))
+    path = _check_path(profile.get("path"))
+    domains = normalize_domains(profile.get("domains") or [])
+    enabled = profile.get("enabled", False)
+    if not isinstance(enabled, bool):
+        raise ProfileError("enabled должен быть true/false")
+    process_only = profile.get("process_only", False)
+    if not isinstance(process_only, bool):
+        raise ProfileError("process_only должен быть true/false")
+    cleaned = copy.deepcopy(profile)
+    cleaned.update(
+        {
+            "id": profile_id,
+            "name": name,
+            "kind": kind,
+            "path": path,
+            "domains": domains,
+            "enabled": enabled,
+            "process_only": process_only,
+        }
+    )
+    return cleaned
+
+
 # --------------------------------------------------------------------------- #
 # Создание, правка, удаление
 # --------------------------------------------------------------------------- #
@@ -758,31 +797,44 @@ def update(
     return {"ok": True, "profile": copy.deepcopy(profile), "removed": removed}
 
 
-def prune_routes(
-    profile_ids: Iterable[Any],
+def reconcile_routes(
+    profiles_list: Iterable[Any],
     *,
     root: str | os.PathLike[str] | None = None,
     locked: bool = False,
 ) -> dict[str, Any]:
-    """Снять оверрайды, оставшиеся от исчезнувших/выключенных профилей.
+    """Привести ``route_overrides.json`` к списку профилей из файла переноса.
 
-    Импорт настроек заменяет ``settings.profiles[]`` целиком. Если активный
-    профиль из нового файла пропал, его записи ``profile:<id>`` в
-    ``route_overrides.json`` иначе остались бы без владельца и продолжали
-    действовать. Импорт вызывает эту функцию сразу после записи настроек.
+    Импорт заменяет ``settings.profiles[]`` целиком, поэтому:
 
-    Пишем под тем же ``state/ctrl.lock``, что и ``omavpn route set/unset``:
-    иначе конкурентная правка маршрута из CLI потерялась бы. ``locked=True``
-    означает, что вызывающий уже держит этот лок (импорт берёт его первым,
-    до ``settings.json.lock``, чтобы не спорить с ``omavpn on``). Чужие
-    причины (ручные, аудит) не трогаются — только точные ``profile:<id>``.
+    * записи ``profile:<id>``, которых нет у включённых профилей нового
+      списка, снимаются — иначе удалённый профиль продолжал бы действовать;
+    * домены включённых профилей ставятся на их ``path`` — иначе после
+      переноса на чистую установку профиль выглядел бы включённым, но правил
+      бы не было;
+    * чужие причины (ручные, аудит, другой профиль) не перезаписываются:
+      такие домены возвращаются в ``kept``.
+
+    Пишем под тем же ``state/ctrl.lock``, что и ``omavpn route set/unset``.
+    ``locked=True`` — вызывающий уже держит этот лок (импорт берёт его
+    первым, до ``settings.json.lock``, чтобы не спорить с ``omavpn on``).
     """
-    ids = {str(item or "").strip() for item in profile_ids}
-    ids.discard("")
-    if not ids:
-        return {"ok": True, "removed": [], "changed": False}
+    by_id: dict[str, dict[str, Any]] = {}
+    for profile in profiles_list if isinstance(profiles_list, (list, tuple)) else []:
+        if not isinstance(profile, dict):
+            continue
+        profile_id = str(profile.get("id") or "").strip()
+        if profile_id:
+            by_id[profile_id] = profile
+    keep_reasons = {
+        _reason(profile_id)
+        for profile_id, profile in by_id.items()
+        if bool(profile.get("enabled"))
+    }
     path = paths.route_overrides_path(root)
     removed: list[str] = []
+    applied: list[str] = []
+    kept: list[str] = []
     guard = (
         nullcontext()
         if locked
@@ -795,19 +847,55 @@ def prune_routes(
                 "ok": False,
                 "error": loaded.error or "route_overrides_unreadable",
                 "removed": [],
+                "applied": [],
+                "kept": [],
                 "changed": False,
             }
         data = loaded.data if isinstance(loaded.data, dict) else {}
-        reasons = {f"{REASON_PREFIX}{profile_id}" for profile_id in ids}
         for domain in list(data):
             entry = data.get(domain)
             reason = str(entry.get("reason") or "") if isinstance(entry, dict) else ""
-            if reason in reasons:
+            if reason.startswith(REASON_PREFIX) and reason not in keep_reasons:
                 data.pop(domain, None)
                 removed.append(str(domain))
-        if removed:
+
+        moment = _now()
+        for profile_id, profile in by_id.items():
+            if not bool(profile.get("enabled")):
+                continue
+            reason = _reason(profile_id)
+            target = str(profile.get("path") or "").strip().lower()
+            if target not in PATHS:
+                continue
+            domains = profile.get("domains")
+            for domain in domains if isinstance(domains, list) else []:
+                if not isinstance(domain, str) or not domain:
+                    continue
+                entry = data.get(domain)
+                if isinstance(entry, dict):
+                    if str(entry.get("reason") or "") != reason:
+                        # Ручное правило, аудит или другой профиль сильнее.
+                        kept.append(domain)
+                        continue
+                    if str(entry.get("path") or "").strip().lower() != target:
+                        data[domain] = {
+                            "path": target,
+                            "reason": reason,
+                            "ts": moment,
+                        }
+                        applied.append(domain)
+                    continue
+                data[domain] = {"path": target, "reason": reason, "ts": moment}
+                applied.append(domain)
+        if removed or applied:
             store.save_json(path, data)
-    return {"ok": True, "removed": sorted(removed), "changed": bool(removed)}
+    return {
+        "ok": True,
+        "removed": sorted(removed),
+        "applied": sorted(applied),
+        "kept": sorted(kept),
+        "changed": bool(removed or applied),
+    }
 
 
 def delete(

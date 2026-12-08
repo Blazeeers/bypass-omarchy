@@ -99,6 +99,23 @@ def not_implemented() -> dict[str, Any]:
 #: Реализованные группы Ф5: вынесены из :data:`STUB_METHODS`.
 PRESET_METHODS = frozenset({"preset.apply", "preset.state"})
 TRANSFER_METHODS = frozenset({"transfer.export", "transfer.import"})
+
+#: Настройки, которые живой sing-box перечитывает только при перезапуске.
+#: Импорт таких ключей должен предупреждать, даже если профили не при чём.
+LIVE_RESTART_SETTINGS = frozenset(
+    {
+        "profile_index",
+        "node_index",
+        "mode",
+        "strict_route",
+        "stack",
+        "mtu",
+        "routing_mode",
+        "youtube_via_vpn",
+        "discord_via",
+        "blocked_list_enabled",
+    }
+)
 WIZARD_METHODS = frozenset(
     {
         "wizard.status",
@@ -1577,9 +1594,13 @@ class Api:
                 else:
                     result = self._transfer_call(method, params)
             if method == "transfer.import" and isinstance(result, dict):
-                if result.get("routes_removed"):
-                    # Снятые записи профиля живут в конфиге, а работающий
-                    # sing-box перечитает их только при перезапуске.
+                applied_keys = set(result.get("applied") or [])
+                routes_changed = bool(
+                    result.get("routes_removed") or result.get("routes_applied")
+                )
+                if routes_changed or applied_keys & LIVE_RESTART_SETTINGS:
+                    # Изменения в конфиге есть, но работающий sing-box их не
+                    # перечитает до перезапуска.
                     return self._mark_pending_apply(result)
             return result
         # Чтение системы, GitHub и загрузка артефакта не держат блокировку настроек.
