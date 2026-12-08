@@ -54,6 +54,10 @@ Item {
     ? root.snap.updates : ({})
   readonly property var diagnose: (root.snap.diagnose && typeof root.snap.diagnose === "object")
     ? root.snap.diagnose : ({})
+  readonly property var refilter: (root.snap.refilter && typeof root.snap.refilter === "object")
+    ? root.snap.refilter : ({})
+  // Фактическое состояние Re:filter: клик по «Заблокированным» листает его.
+  readonly property bool refilterEnabled: root.refilter.enabled === true
 
   readonly property var diagnoseItems: (root.diagnose.items
     && root.diagnose.items.length) ? root.diagnose.items : []
@@ -200,6 +204,7 @@ Item {
       traffic: root.traffic
       profilesOverride: root.profilesOverride
       preview: root.preview
+      refilterEnabled: root.refilterEnabled
       onPreviewToggle: root.previewToggle(kind)
       foreground: root.fg
       accent: root.accent

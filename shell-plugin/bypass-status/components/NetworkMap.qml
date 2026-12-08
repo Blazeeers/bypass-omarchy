@@ -16,8 +16,9 @@
 // Раскладка: слева источник, справа столбец веток; высота ветки — по числу
 // адресатов/профилей. Активные ветки цветные, неактивные — серые; вдоль
 // активных дорожек бегут точки. Клик по тумблеру включает/выключает ветку,
-// клик по сервису (▸) раскрывает его домены, по одиночному сайту листает
-// путь, по профилю — показывает его сервисы/домены.
+// клик по сервису (▸) раскрывает его домены, по одиночному сайту
+// переключает путь «напрямую ↔ VPN», по профилю — показывает его
+// сервисы/домены.
 import QtQuick
 import Quickshell
 import qs.Commons
@@ -31,6 +32,9 @@ Item {
   // Явный список активных профилей (демо/превью). null — брать из netmap.
   property var profilesOverride: null
   property bool preview: false
+  // Фактическое состояние Re:filter из снапшота (DashboardPage): клик по
+  // «Заблокированным» листает его, а не повторяет уже включённый режим.
+  property bool refilterEnabled: false
   property color foreground: Commons.Color.foreground
   property color accent: Commons.Color.accent
   property color warning: Commons.Color.warning
@@ -135,15 +139,60 @@ Item {
   signal previewToggle(string kind)
   function invoke(method, args) {
     if (root.preview) { root.note = "preview: " + method; return }
-    Backend.invoke(method, args || {}, function (r, e) { root.note = e ? e : "" });
+    Backend.invoke(method, args || {}, function (r, e) {
+      // RPC-ошибка — текст как есть; отказ агента (result.ok === false) —
+      // человеческая причина, иначе кнопка выглядит «немой».
+      if (e) { root.note = String(e); return }
+      if (r && r.ok === false) {
+        var why = String(r.reason || r.error || r.message || "")
+        var denied = r.error === "needs_privileges" || r.needs_privileges === true
+          || why.indexOf("Interactive authentication") >= 0
+          || why.indexOf("Access denied") >= 0
+        root.note = denied
+          ? "нужны права: остановите службу zapret через polkit"
+          : "не выполнено: " + why
+        return
+      }
+      root.note = ""
+    })
   }
   function cycleTarget(t) {
-    var next = t.path === "direct" ? "dpi" : t.path === "dpi" ? "vpn" : "direct"
-    if (t.id === "youtube") root.invoke("youtube.via_vpn", { value: next === "vpn" })
-    else if (t.id === "discord") root.invoke("discord.via", { value: next === "vpn" ? "vpn" : "zapret" })
-    else if (t.id === "blocked") root.invoke(next === "vpn" ? "refilter.on" : "refilter.off")
-    else root.invoke("route.set", { domain: t.domain || t.label, path: next })
-    root.note = "клик: " + t.label + " → " + next
+    // route.set принимает только proxy|direct: цикл по сайту бинарный
+    // «напрямую ↔ VPN», «обход DPI» включается/выключается тумблером ветки.
+    if (t.id === "youtube") {
+      var ytVpn = t.path !== "vpn"
+      root.invoke("youtube.via_vpn", { value: ytVpn })
+      root.note = "клик: YouTube → " + (ytVpn ? "VPN" : "обход DPI")
+      return
+    }
+    if (t.id === "discord") {
+      var dcNext = t.path === "vpn" ? "zapret" : "vpn"
+      root.invoke("discord.via", { value: dcNext })
+      root.note = "клик: Discord → " + (dcNext === "vpn" ? "VPN" : "обход DPI")
+      return
+    }
+    if (t.id === "telegram") {
+      var tgNext = t.path === "vpn" ? "direct" : "proxy"
+      root.invoke("telegram.mode", { mode: tgNext })
+      root.note = "клик: Telegram → " + (tgNext === "proxy" ? "VPN" : "напрямую")
+      return
+    }
+    if (t.id === "blocked") {
+      // Re:filter — единственный выключатель «Заблокированных», состояние
+      // берём из снапшота. Пока он включён, клик выключает, а не шлёт
+      // refilter.on повторно (это перезапускало VPN без смены состояния).
+      if (root.refilterEnabled === true) {
+        root.invoke("refilter.off")
+        root.note = "Re:filter выключен"
+        return
+      }
+      root.invoke("refilter.on")
+      root.note = "Re:filter включён"
+      return
+    }
+    var next = t.path === "vpn" ? "direct" : "proxy"
+    root.invoke("route.set", { domain: t.domain || t.label, path: next })
+    root.note = "клик: " + t.label + " → " + (next === "proxy" ? "VPN" : "напрямую")
   }
   function toggleZapret() {
     if (root.preview) { root.previewToggle("zapret"); return }
@@ -183,7 +232,8 @@ Item {
     next[key] = root.expanded[key] !== true
     root.expanded = next
   }
-  // Клик по строке домена внутри раскрытой категории: путь листаем как раньше.
+  // Клик по строке домена внутри раскрытой категории: бинарный цикл
+  // «напрямую ↔ VPN», как у одиночного сайта (route.set знает только proxy|direct).
   function cycleDomainRow(row) {
     var tr = row.targetRef
     var id = tr ? String(tr.id || "") : ""
@@ -191,9 +241,9 @@ Item {
       if (tr) root.cycleTarget(tr)
       return
     }
-    var next = row.path === "direct" ? "dpi" : row.path === "dpi" ? "vpn" : "direct"
+    var next = row.path === "vpn" ? "direct" : "proxy"
     root.invoke("route.set", { domain: String(row.label || ""), path: next })
-    root.note = "клик: " + row.label + " → " + next
+    root.note = "клик: " + row.label + " → " + (next === "proxy" ? "VPN" : "напрямую")
   }
 
   // --- геометрия -------------------------------------------------------

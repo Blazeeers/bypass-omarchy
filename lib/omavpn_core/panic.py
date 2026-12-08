@@ -8,9 +8,10 @@ tg-ws-proxy, zapret, снятие автоподключения и быстро
 
 Железные правила:
 
-* никакого ``pkexec`` и паролей из кода — системная служба zapret трогается
-  только через инъектированный ``actions["zapret_stop"]``; если он говорит
-  ``needs_privileges``, шаг становится ``skipped`` с причиной;
+* никакого ``pkexec`` и паролей из кода — системная служба zapret
+  останавливается через ``actions["zapret_stop"]`` (по умолчанию это
+  :func:`omavpn_core.actions.zapret` с аргументом ``stop``); если polkit
+  отказал в правах, шаг становится ``skipped`` с причиной;
 * чужой системный прокси не трогаем: модуль не меняет ``gsettings`` и
   переменные окружения прокси — он вообще о них не знает;
 * ничего не удаляем: только останавливаем процессы и снимаем флаги
@@ -43,9 +44,6 @@ __all__ = [
 PROBE_URL = "https://www.gstatic.com/generate_204"
 PROBE_OK = (200, 204)
 _SYSTEMCTL_TIMEOUT = 10
-_ZAPRET_PRIVILEGES_REASON = (
-    "системная служба zapret требует прав: остановите её через polkit (пароль спросит система)"
-)
 
 
 def _systemctl_user_stop(unit: str) -> dict[str, Any]:
@@ -69,8 +67,9 @@ def default_actions(root: str | os.PathLike[str] | None = None) -> dict[str, Cal
 
     ``vpn_stop`` зовёт ``omavpn off`` (он останавливает sing-box/xray, а TUN
     снимается вместе с процессом). ``tgws_stop`` гасит пользовательский юнит.
-    ``zapret_stop`` не пытается обойти polkit: возвращает ``needs_privileges``,
-    чтобы панель показала честный ``skipped``.
+    ``zapret_stop`` пытается остановить системную службу через
+    :func:`omavpn_core.actions.zapret`; pkexec и пароль из кода по-прежнему
+    не используются — отказ polkit приходит как ``skipped`` с причиной.
     """
 
     def vpn_stop() -> Any:
@@ -82,11 +81,11 @@ def default_actions(root: str | os.PathLike[str] | None = None) -> dict[str, Cal
         return _systemctl_user_stop("tg-ws-proxy.service")
 
     def zapret_stop() -> Any:
-        return {
-            "ok": False,
-            "needs_privileges": True,
-            "reason": _ZAPRET_PRIVILEGES_REASON,
-        }
+        # Импорт внутри функции: actions тянет vpn/status/config, на импорте
+        # panic.py это дало бы цикл. Без вызова ничего не запускается.
+        from . import actions
+
+        return actions.zapret("stop")
 
     return {
         "vpn_stop": vpn_stop,
@@ -121,8 +120,15 @@ def _reason(outcome: Any) -> str:
 
 
 def _needs_privileges(outcome: Any) -> bool:
+    """Отказ прав в любом виде: флаг ``needs_privileges`` или ``error``.
+
+    ``actions.zapret`` возвращает ``{"ok": False, "error": "needs_privileges"}``
+    без отдельного флага, поэтому одной проверки флага мало.
+    """
     if isinstance(outcome, dict):
-        return bool(outcome.get("needs_privileges"))
+        return bool(outcome.get("needs_privileges")) or (
+            outcome.get("error") == "needs_privileges"
+        )
     return str(outcome or "") == "needs_privileges"
 
 
