@@ -120,8 +120,10 @@ def test_fallback_reuses_endpoint_snapshot(vpn, monkeypatch, failure):
 
 
 @pytest.mark.parametrize("running, mode, working, reason", [
-    (False, "tun", False, "напрямую"),
-    (True, "proxy", False, "напрямую"),
+    # Прямой Telegram заблокирован провайдером — это не поломка моста:
+    # настроенный путь и доступность напрямую работу моста не подтверждают.
+    (False, "tun", None, "прямой Telegram недоступен"),
+    (True, "proxy", None, "прямой Telegram недоступен"),
     (True, "tun", None, "не проверена"),
 ], ids=["off", "proxy", "tun"])
 def test_proxy_setting_does_not_confirm_bridge(sandbox, monkeypatch, running, mode, working, reason):

@@ -9,7 +9,9 @@ Root-часть с 4.0.11 копирует только CLI и sing-box (caps) �
 
 from __future__ import annotations
 
+import json
 import os
+import re
 import subprocess
 import sys
 import zipfile
@@ -31,15 +33,26 @@ def _xray_block() -> str:
     return text[begin:end]
 
 
+def _heredoc_scripts(block: str) -> list[str]:
+    """Все питон-heredoc блока Xray по порядку."""
+    scripts: list[str] = []
+    pos = 0
+    while True:
+        begin = block.find("<<'PY'", pos)
+        if begin == -1:
+            return scripts
+        begin = block.find("\n", begin) + 1
+        end = block.find("\nPY\n", begin)
+        assert end != -1, "heredoc PY не закрыт"
+        scripts.append(block[begin:end])
+        pos = end + 1
+
+
 def _extract_script(block: str) -> str:
     """Питон-код первого heredoc внутри блока Xray."""
-    marker = "<<'PY'"
-    begin = block.find(marker)
-    assert begin != -1, "в блоке Xray нет heredoc PY"
-    begin = block.find("\n", begin) + 1
-    end = block.find("\nPY\n", begin)
-    assert end != -1, "heredoc PY не закрыт"
-    return block[begin:end]
+    scripts = _heredoc_scripts(block)
+    assert scripts, "в блоке Xray нет heredoc PY"
+    return scripts[0]
 
 
 def test_xray_block_extracts_geo_assets() -> None:
@@ -93,13 +106,24 @@ def _make_zip(path: Path, members: dict[str, bytes]) -> Path:
     return path
 
 
-def _run_extract(tmp_path: Path, members: dict[str, bytes]) -> tuple[subprocess.CompletedProcess, Path]:
+def _run_extract(
+    tmp_path: Path,
+    members: dict[str, bytes],
+    *,
+    script: str | None = None,
+    prelude: str = "",
+    existing: dict[str, tuple[bytes, int]] | None = None,
+) -> tuple[subprocess.CompletedProcess, Path]:
     archive = _make_zip(tmp_path / "xray.zip", members)
     dest = tmp_path / "bin"
     dest.mkdir()
-    script = _extract_script(_xray_block())
+    for name, (data, mode) in (existing or {}).items():
+        path = dest / name
+        path.write_bytes(data)
+        path.chmod(mode)
+    code = script if script is not None else _extract_script(_xray_block())
     proc = subprocess.run(
-        ["python3", "-c", "import sys\n" + script, str(archive), str(dest)],
+        ["python3", "-c", prelude + "import sys\n" + code, str(archive), str(dest)],
         capture_output=True, text=True,
     )
     return proc, dest
@@ -130,6 +154,197 @@ def test_extract_fails_without_xray(tmp_path: Path) -> None:
     assert proc.returncode != 0
     assert "полного комплекта" in proc.stderr
     assert "xray" in proc.stderr
+
+
+# --------------------------------------------------------------------------- #
+# Атомарная публикация: без окна «ядра нет» и без мусорных бэкапов
+# --------------------------------------------------------------------------- #
+
+_FAIL_ON_GEOIP_PUBLISH = (
+    "import os as _os\n"
+    "_orig_replace = _os.replace\n"
+    "def _replace(src, dst):\n"
+    "    if str(dst).endswith('geoip.dat') and '.stage-' in str(src):\n"
+    "        raise OSError(28, 'инъекция: нет места на диске')\n"
+    "    return _orig_replace(src, dst)\n"
+    "_os.replace = _replace\n"
+)
+
+# os.link недоступен (другой раздел, EPERM, ФС без hardlink): бэкап обязан
+# перейти на os.replace, а прогон — остаться успешным. След попытки — в файл
+# рядом с dest, чтобы тест видел, что fallback действительно сработал.
+_NO_HARDLINK = (
+    "import os as _os\n"
+    "def _link(src, dst, **kwargs):\n"
+    "    log = _os.path.join(_os.path.dirname(_os.path.dirname(str(src))),\n"
+    "                        'link-tried.log')\n"
+    "    with open(log, 'a') as fh:\n"
+    "        fh.write(str(src) + '\\n')\n"
+    "    raise OSError(18, 'инъекция: другой раздел (EXDEV)')\n"
+    "_os.link = _link\n"
+)
+
+# В момент публикации (rename из .stage-) цель обязана быть на месте, а её
+# бэкап — жёсткой ссылкой с уникальным именем. Всё это пишем в publish.log.
+_LOG_PUBLISH = (
+    "import os as _os, json as _json\n"
+    "_orig_replace = _os.replace\n"
+    "def _replace(src, dst):\n"
+    "    s, d = str(src), str(dst)\n"
+    "    if '.stage-' in s:\n"
+    "        parent = _os.path.dirname(d)\n"
+    "        entry = {'target': d, 'exists': _os.path.lexists(d), 'inode': -1,\n"
+    "                 'backups': [], 'backup_inode': -1, 'backup_islink': False}\n"
+    "        entry['backups'] = [n for n in _os.listdir(parent)\n"
+    "                            if '.omavpn-old' in n\n"
+    "                            and n.startswith(_os.path.basename(d) + '.omavpn-old')]\n"
+    "        if entry['exists']:\n"
+    "            entry['inode'] = _os.stat(d).st_ino\n"
+    "        if entry['backups']:\n"
+    "            bak = _os.path.join(parent, entry['backups'][0])\n"
+    "            entry['backup_islink'] = _os.path.islink(bak)\n"
+    "            entry['backup_inode'] = _os.stat(bak, follow_symlinks=False).st_ino\n"
+    "        with open(_os.path.join(_os.path.dirname(parent), 'publish.log'), 'a') as fh:\n"
+    "            fh.write(_json.dumps(entry) + '\\n')\n"
+    "    return _orig_replace(src, dst)\n"
+    "_os.replace = _replace\n"
+)
+
+
+def test_publish_keeps_target_and_uses_unique_hardlink_backup(tmp_path: Path) -> None:
+    """Между бэкапом и публикацией цель не исчезает; бэкап — hardlink с pid-ns."""
+    members = {"xray": b"new-xray", "geosite.dat": b"new-geosite",
+               "geoip.dat": b"new-geoip"}
+    existing = {"xray": (b"old-xray", 0o755),
+                "geosite.dat": (b"old-geosite", 0o644),
+                "geoip.dat": (b"old-geoip", 0o644)}
+    proc, dest = _run_extract(tmp_path, members, prelude=_LOG_PUBLISH,
+                              existing=existing)
+
+    assert proc.returncode == 0, proc.stderr
+    log = (tmp_path / "publish.log").read_text("utf-8").splitlines()
+    by_name = {os.path.basename(json.loads(line)["target"]): json.loads(line)
+               for line in log}
+    for name in members:
+        entry = by_name[name]
+        assert entry["exists"] is True, (
+            f"{name}: окно «файла нет» между бэкапом и публикацией"
+        )
+        assert len(entry["backups"]) == 1, entry
+        assert re.fullmatch(re.escape(name) + r"\.omavpn-old-\d+-\d+",
+                            entry["backups"][0]), entry["backups"][0]
+        assert entry["backup_islink"] is False, "бэкап подменён симлинком"
+        assert entry["backup_inode"] == entry["inode"], (
+            "бэкап не hardlink: старый файл уносили, цель исчезала"
+        )
+
+
+def test_extract_failure_on_third_publish_restores_old_set(tmp_path: Path) -> None:
+    """Сбой на публикации geoip возвращает прежний комплект и его режимы."""
+    members = {"xray": b"new-xray", "geosite.dat": b"new-geosite",
+               "geoip.dat": b"new-geoip"}
+    existing = {"xray": (b"old-xray", 0o755),
+                "geosite.dat": (b"old-geosite", 0o644),
+                "geoip.dat": (b"old-geoip", 0o644)}
+    proc, dest = _run_extract(tmp_path, members, prelude=_FAIL_ON_GEOIP_PUBLISH,
+                              existing=existing)
+
+    assert proc.returncode != 0, proc.stdout
+    assert (dest / "xray").read_bytes() == b"old-xray", "ядро не откачено"
+    assert (dest / "geosite.dat").read_bytes() == b"old-geosite"
+    assert (dest / "geoip.dat").read_bytes() == b"old-geoip"
+    assert (dest / "xray").stat().st_mode & 0o777 == 0o755
+    assert (dest / "geosite.dat").stat().st_mode & 0o777 == 0o644
+    assert (dest / "geoip.dat").stat().st_mode & 0o777 == 0o644
+    leftovers = sorted(path.name for path in dest.iterdir())
+    assert leftovers == ["geoip.dat", "geosite.dat", "xray"], leftovers
+
+
+def test_extract_success_leaves_no_old_backups(tmp_path: Path) -> None:
+    members = {"xray": b"new-xray", "geosite.dat": b"new-geosite",
+               "geoip.dat": b"new-geoip"}
+    existing = {"xray": (b"old-xray", 0o755),
+                "geosite.dat": (b"old-geosite", 0o644),
+                "geoip.dat": (b"old-geoip", 0o644)}
+    proc, dest = _run_extract(tmp_path, members, existing=existing)
+
+    assert proc.returncode == 0, proc.stderr
+    for name, data in members.items():
+        assert (dest / name).read_bytes() == data
+    leftovers = sorted(path.name for path in dest.iterdir())
+    assert leftovers == ["geoip.dat", "geosite.dat", "xray"], leftovers
+
+
+def test_publish_falls_back_to_rename_without_hardlink(tmp_path: Path) -> None:
+    """os.link падает (EXDEV): бэкап делается rename'ом, публикация проходит."""
+    members = {"xray": b"new-xray", "geosite.dat": b"new-geosite",
+               "geoip.dat": b"new-geoip"}
+    existing = {"xray": (b"old-xray", 0o755),
+                "geosite.dat": (b"old-geosite", 0o644),
+                "geoip.dat": (b"old-geoip", 0o644)}
+    proc, dest = _run_extract(tmp_path, members,
+                              prelude=_NO_HARDLINK + _LOG_PUBLISH,
+                              existing=existing)
+
+    assert proc.returncode == 0, proc.stderr
+    tried = (tmp_path / "link-tried.log").read_text("utf-8").split()
+    assert len(tried) == len(members), f"os.link не пробовали: {tried}"
+    # Бэкап всё равно создан — уже rename'ом, с тем же уникальным суффиксом.
+    log = (tmp_path / "publish.log").read_text("utf-8").splitlines()
+    by_name = {os.path.basename(json.loads(line)["target"]): json.loads(line)
+               for line in log}
+    for name in members:
+        entry = by_name[name]
+        assert len(entry["backups"]) == 1, entry
+        assert re.fullmatch(re.escape(name) + r"\.omavpn-old-\d+-\d+",
+                            entry["backups"][0]), entry["backups"][0]
+        # В fallback-режиме цель перенесена в бэкап до публикации.
+        assert entry["exists"] is False, entry
+    for name, data in members.items():
+        assert (dest / name).read_bytes() == data
+    assert (dest / "xray").stat().st_mode & 0o777 == 0o755
+    assert (dest / "geosite.dat").stat().st_mode & 0o777 == 0o644
+    assert (dest / "geoip.dat").stat().st_mode & 0o777 == 0o644
+    leftovers = sorted(path.name for path in dest.iterdir())
+    assert leftovers == ["geoip.dat", "geosite.dat", "xray"], leftovers
+
+
+def test_fallback_backup_rolls_back_without_hardlink(tmp_path: Path) -> None:
+    """EXDEV + сбой публикации: rename-бэкап возвращает прежний комплект."""
+    members = {"xray": b"new-xray", "geosite.dat": b"new-geosite",
+               "geoip.dat": b"new-geoip"}
+    existing = {"xray": (b"old-xray", 0o755),
+                "geosite.dat": (b"old-geosite", 0o644),
+                "geoip.dat": (b"old-geoip", 0o644)}
+    proc, dest = _run_extract(tmp_path, members,
+                              prelude=_NO_HARDLINK + _FAIL_ON_GEOIP_PUBLISH,
+                              existing=existing)
+
+    assert proc.returncode != 0, proc.stdout
+    assert (dest / "xray").read_bytes() == b"old-xray", "ядро не откачено"
+    assert (dest / "geosite.dat").read_bytes() == b"old-geosite"
+    assert (dest / "geoip.dat").read_bytes() == b"old-geoip"
+    assert (dest / "xray").stat().st_mode & 0o777 == 0o755
+    leftovers = sorted(path.name for path in dest.iterdir())
+    assert leftovers == ["geoip.dat", "geosite.dat", "xray"], leftovers
+
+
+def test_geo_fetch_heredoc_does_not_touch_xray(tmp_path: Path) -> None:
+    """Докачка пишет только отсутствующие dat: работающий xray и старый dat целы."""
+    scripts = _heredoc_scripts(_xray_block())
+    assert len(scripts) >= 2, "пропал heredoc докачки гео-баз"
+    members = {"xray": b"new-xray", "geosite.dat": b"geosite",
+               "geoip.dat": b"geoip"}
+    existing = {"xray": (b"running-xray", 0o755),
+                "geosite.dat": (b"old-geosite", 0o644)}
+    proc, dest = _run_extract(tmp_path, members, script=scripts[1],
+                              existing=existing)
+
+    assert proc.returncode == 0, proc.stderr
+    assert (dest / "xray").read_bytes() == b"running-xray"
+    assert (dest / "xray").stat().st_mode & 0o777 == 0o755
+    assert (dest / "geosite.dat").read_bytes() == b"old-geosite"
+    assert (dest / "geoip.dat").read_bytes() == b"geoip"
 
 
 # --------------------------------------------------------------------------- #

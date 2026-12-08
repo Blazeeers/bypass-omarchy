@@ -82,8 +82,9 @@ TGWS_CHURN_LIMITS = {"fd": 300, "close_wait": 40, "syn_sent": 20,
                      "errors_per_min": 20.0}
 # Проверка смысла моста: tg-ws нужен, чтобы Telegram работал БЕЗ VPN, значит
 # пробуем прямой канал (SO_BINDTODEVICE на физический WAN), а не туннель.
-# Провайдер режет DC Telegram и web.telegram.org — тогда процесс жив и порт
-# слушает, но мост бесполезен, и граф обязан это показать.
+# Провайдер режет DC Telegram и web.telegram.org — это ровно тот случай, ради
+# которого мост и поднят: прямой недоступен, работа моста не проверена (working=None),
+# «сломан» (working=False) — только когда процесса нет или порт не слушает.
 TGWS_REACH_PORT = 443
 TGWS_REACH_TIMEOUT = 2.0                 # на один TCP-коннект, с
 TGWS_REACH_TTL = 60                     # кэш результата, с
@@ -891,7 +892,9 @@ def tgwsproxy_status(*, tun_running: bool = False) -> dict:
     elif reachable is True:
         working, reason = True, "ok"
     elif reachable is False:
-        working, reason = False, "Telegram недоступен напрямую (режет провайдер)"
+        # Мост нужен именно тогда, когда прямой Telegram недоступен. Блокировка
+        # провайдером ничего не говорит о мосте: он слушает — работа не проверена.
+        working, reason = None, "прямой Telegram недоступен — работа моста не проверена"
     else:
         working, reason = None, "неизвестно: физический WAN не найден"
     return {
@@ -1412,7 +1415,27 @@ def health_items(app: str, cli: str) -> tuple[list, dict]:
     # --- zapret: служба и обход DPI -----------------------------------------
     z = zapret_status(wan_iface())
     data["zapret"] = z
-    if z.get("testing"):
+    if zapret2_present():
+        # Обходом управляет zapret2, и у него своя строка ниже. Но мёртвый
+        # zapret2 не маскируем: если служба не активна и стратегия не
+        # подбирается, это поломка (bad → FSM лечит), а не намеренная пауза.
+        if z.get("testing"):
+            items.append({"id": "zapret", "name": "zapret", "state": "tuning",
+                          "detail": "идёт подбор стратегии"})
+        elif z.get("service") == "active":
+            items.append({"id": "zapret", "name": "zapret", "state": "idle",
+                          "detail": "обход ведёт zapret2 — отдельная строка ниже"})
+        elif z.get("mode") == "off":
+            items.append({"id": "zapret", "name": "zapret", "state": "idle",
+                          "detail": "сеть чистая, обход не нужен"})
+        elif z.get("mode") == "vpn":
+            # autotune выбрал VPN: zapret2 выключен намеренно, не поломка.
+            items.append({"id": "zapret", "name": "zapret", "state": "idle",
+                          "detail": "в этой сети выбран режим VPN, обход не используется"})
+        else:
+            items.append({"id": "zapret", "name": "zapret", "state": "bad",
+                          "detail": "zapret2 не работает"})
+    elif z.get("testing"):
         # Не warn: подбор стратегии — штатная работа, а не поломка. Отдельное
         # состояние не красит бар тревожным цветом и не включает лечение.
         items.append({"id": "zapret", "name": "zapret", "state": "tuning",

@@ -11,6 +11,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -526,9 +527,15 @@ def test_tgws_installer_verifies_port_and_uses_configured_one():
 
 def test_install_uses_named_dropin_with_empty_execstart_reset():
     text = MAIN_INSTALL.read_text("utf-8")
-    assert "10-omavpn-exec.conf" in text
+    assert "zz-omavpn-exec.conf" in text
+    # Пишем именно zz-…, а 10-… от прежнего PR только удаляется: он
+    # сортировался раньше пользовательского override.conf.
+    assert 'TG_DROPIN="$TG_UNIT_DIR/zz-omavpn-exec.conf"' in text
+    assert 'TG_STALE="$TG_UNIT_DIR/10-omavpn-exec.conf"' in text
+    # systemd применяет drop-in лексикографически: наш обязан идти последним.
+    assert "zz-omavpn-exec.conf" > "override.conf"
     assert "TG_OVERRIDE" not in text, "общий override.conf больше не трогаем"
-    block = text.split("10-omavpn-exec.conf", 1)[1]
+    block = text.split("zz-omavpn-exec.conf", 1)[1]
     # Пустой ExecStart= обязан идти перед новой командой.
     first_reset = block.index("printf 'ExecStart=\\n'")
     first_command = block.index("printf 'ExecStart=%%h/.local/bin/tg-ws-proxy")
@@ -543,15 +550,19 @@ def _tgws_block() -> str:
     return text[begin:end]
 
 
+_BASE_EXEC = "ExecStart=/usr/bin/tg-ws-proxy --port 1443 --secret abc --no-secure"
+
+
 def _run_tgws_block(home: Path, *, with_binary: bool,
-                    override_text: str | None) -> str:
+                    override_text: str | None,
+                    base_exec: str = _BASE_EXEC,
+                    verify_rc: int = 0) -> str:
     import shlex
 
     unit = home / ".config" / "systemd" / "user" / "tg-ws-proxy.service"
     unit.parent.mkdir(parents=True, exist_ok=True)
     unit.write_text(
-        "[Service]\nType=simple\n"
-        "ExecStart=/usr/bin/tg-ws-proxy --port 1443 --secret abc --no-secure\n",
+        "[Service]\nType=simple\n" + base_exec + "\n",
         encoding="utf-8",
     )
     if override_text is not None:
@@ -573,7 +584,7 @@ def _run_tgws_block(home: Path, *, with_binary: bool,
         "  *) exit 0 ;;\n"
         "esac\n"
     ))
-    _stub(stub, "systemd-analyze", "exit 0\n")
+    _stub(stub, "systemd-analyze", "exit %d\n" % verify_rc)
     _stub(stub, "pgrep", "exit 1\n")
     script = (
         "set -euo pipefail\n"
@@ -603,11 +614,29 @@ def test_install_dropin_keeps_foreign_override_and_args(tmp_path):
     assert (drop / "override.conf").read_text("utf-8") == foreign, (
         "чужая настройка удалена или изменена"
     )
-    ours = (drop / "10-omavpn-exec.conf").read_text("utf-8")
+    ours = (drop / "zz-omavpn-exec.conf").read_text("utf-8")
     assert ours == (
         "[Service]\n"
         "ExecStart=\n"
         "ExecStart=%h/.local/bin/tg-ws-proxy --port 1443 --secret abc --no-secure\n"
+    ), ours
+
+
+def test_install_dropin_takes_args_from_user_override(tmp_path):
+    """ExecStart пользовательского override главнее базового юнита."""
+    home = tmp_path / "home"
+    override = "[Service]\nExecStart=/usr/bin/tg-ws-proxy --secret abc --no-secure\n"
+    _run_tgws_block(home, with_binary=True, override_text=override,
+                    base_exec="ExecStart=/usr/bin/tg-ws-proxy")
+    drop = home / ".config" / "systemd" / "user" / "tg-ws-proxy.service.d"
+    assert (drop / "override.conf").read_text("utf-8") == override, (
+        "чужая настройка изменена"
+    )
+    ours = (drop / "zz-omavpn-exec.conf").read_text("utf-8")
+    assert ours == (
+        "[Service]\n"
+        "ExecStart=\n"
+        "ExecStart=%h/.local/bin/tg-ws-proxy --secret abc --no-secure\n"
     ), ours
 
 
@@ -617,18 +646,31 @@ def test_install_dropin_removes_only_old_own_override(tmp_path):
     _run_tgws_block(home, with_binary=True, override_text=legacy)
     drop = home / ".config" / "systemd" / "user" / "tg-ws-proxy.service.d"
     assert not (drop / "override.conf").exists()
-    assert (drop / "10-omavpn-exec.conf").is_file()
+    backups = sorted(drop.glob("override.conf.omavpn.bak-*"))
+    assert len(backups) == 1, [path.name for path in drop.iterdir()]
+    assert backups[0].read_text("utf-8") == legacy, "бэкап не совпадает с оригиналом"
+    assert re.fullmatch(r"override\.conf\.omavpn\.bak-\d{8}-\d{6}", backups[0].name)
+    assert (drop / "zz-omavpn-exec.conf").is_file()
+
+
+def test_install_dropin_rolls_back_when_verify_rejects(tmp_path):
+    home = tmp_path / "home"
+    foreign = "[Service]\nEnvironment=KEEP=1\n"
+    _run_tgws_block(home, with_binary=True, override_text=foreign, verify_rc=1)
+    drop = home / ".config" / "systemd" / "user" / "tg-ws-proxy.service.d"
+    assert not (drop / "zz-omavpn-exec.conf").exists(), "отвергнутый drop-in оставлен"
+    assert (drop / "override.conf").read_text("utf-8") == foreign
 
 
 def test_install_without_binary_removes_only_own_dropin(tmp_path):
     home = tmp_path / "home"
     drop = home / ".config" / "systemd" / "user" / "tg-ws-proxy.service.d"
     drop.mkdir(parents=True)
-    (drop / "10-omavpn-exec.conf").write_text("[Service]\nExecStart=\n", "utf-8")
+    (drop / "zz-omavpn-exec.conf").write_text("[Service]\nExecStart=\n", "utf-8")
     foreign = "[Service]\nEnvironment=KEEP=1\n"
     (drop / "override.conf").write_text(foreign, encoding="utf-8")
     _run_tgws_block(home, with_binary=False, override_text=foreign)
-    assert not (drop / "10-omavpn-exec.conf").exists()
+    assert not (drop / "zz-omavpn-exec.conf").exists()
     assert (drop / "override.conf").read_text("utf-8") == foreign
 
 
@@ -701,3 +743,13 @@ def test_install_xray_stages_all_members_before_publish():
     # Публикация идёт после подготовки всего комплекта.
     assert text.index("staged.append") < text.index("os.replace(tmp, os.path.join(dest, base))")
     assert "os.replace(out, bak)" in text
+
+
+def test_install_xray_publishes_without_missing_target_window():
+    """Бэкап — hardlink, поэтому цель не исчезает до атомарной замены."""
+    text = MAIN_INSTALL.read_text("utf-8")
+    assert 'bak = out + ".omavpn-old"' not in text, "вернулся фиксированный бэкап"
+    assert "os.link(out, bak)" in text, "бэкап не делается жёсткой ссылкой"
+    assert ".omavpn-old-%s" in text, "у бэкапа нет уникального суффикса"
+    assert "time.time_ns()" in text
+    assert "os.path.samestat" in text, "откат не различает hardlink и перенос"

@@ -342,7 +342,7 @@ else
   curl -fL --retry 3 -o "$TMP/xray.zip" "$XRAY_URL"
   verify_sha256 "$TMP/xray.zip" "$XRAY_SHA256" "Xray-linux-64.zip"
   python3 - "$TMP/xray.zip" "$BIN_DIR" <<'PY'
-import sys, zipfile, os, shutil, tempfile
+import sys, zipfile, os, shutil, tempfile, time
 zf = zipfile.ZipFile(sys.argv[1])
 dest = sys.argv[2]
 required = ("xray", "geosite.dat", "geoip.dat")
@@ -384,21 +384,30 @@ try:
     for base, mode in (("xray", 0o755), ("geosite.dat", 0o644), ("geoip.dat", 0o644)):
         staged.append((base, stage(members[base], base, mode)))
 
-    # Публикация с откатом: старые файлы откладываются рядом, новые ставятся
-    # поверх. Сбой на любом шаге возвращает прежний комплект целиком.
-    backups = {}
+    # Публикация без окна «ядра нет»: прежний файл остаётся на месте до
+    # атомарного os.replace(tmp, out). Бэкап — жёсткая ссылка на ту же иноду
+    # (цель не исчезает); на ФС без hardlink (EXDEV/EPERM) — прежний rename.
+    # Суффикс уникален, чтобы не затереть чужой leftover. Сбой на любом шаге
+    # возвращает прежний комплект целиком.
+    stamp = "%d-%d" % (os.getpid(), time.time_ns())
+    backups = {}       # base -> (bak, hardlinked)
     published = []
     try:
         for base, _tmp in staged:
             out = os.path.join(dest, base)
-            if os.path.lexists(out):
-                bak = out + ".omavpn-old"
+            if not os.path.lexists(out):
+                continue
+            bak = "%s.omavpn-old-%s" % (out, stamp)
+            linked = False
+            if not os.path.islink(out):
                 try:
-                    os.unlink(bak)
+                    os.link(out, bak)
+                    linked = True
                 except OSError:
-                    pass
+                    linked = False
+            if not linked:
                 os.replace(out, bak)
-                backups[base] = bak
+            backups[base] = (bak, linked)
         for base, tmp in staged:
             os.replace(tmp, os.path.join(dest, base))
             published.append(base)
@@ -406,19 +415,31 @@ try:
         for base in published:
             try:
                 os.unlink(os.path.join(dest, base))
-            except OSError:
-                pass
-        for base, bak in backups.items():
+            except OSError as exc:
+                print("omavpn: не удалось убрать новый %s: %s" % (base, exc),
+                      file=sys.stderr)
+        for base, (bak, _linked) in backups.items():
+            out = os.path.join(dest, base)
             try:
-                os.replace(bak, os.path.join(dest, base))
-            except OSError:
-                pass
+                # Бэкап и цель — одна инода: публикация не состоялась.
+                try:
+                    same = os.path.samestat(os.stat(bak), os.stat(out))
+                except OSError:
+                    same = False
+                if same:
+                    os.unlink(bak)
+                else:
+                    os.replace(bak, out)
+            except OSError as exc:
+                print("omavpn: не удалось откатить %s: бэкап %s (%s)"
+                      % (base, bak, exc), file=sys.stderr)
         raise
-    for bak in backups.values():
+    for bak, _linked in backups.values():
         try:
             os.unlink(bak)
-        except OSError:
-            pass
+        except OSError as exc:
+            print("omavpn: не удалось удалить бэкап %s: %s" % (bak, exc),
+                  file=sys.stderr)
 finally:
     for _base, tmp in staged:
         if os.path.exists(tmp):
@@ -458,19 +479,45 @@ missing = [base for base in required if base not in members]
 if missing:
     sys.exit("в архиве Xray нет гео-баз: нет " + ", ".join(missing))
 
-for base in required:
-    fd, tmp = tempfile.mkstemp(prefix="." + base + ".", dir=dest)
-    try:
-        with os.fdopen(fd, "wb") as dst, zf.open(members[base]) as src:
-            shutil.copyfileobj(src, dst)
-        os.chmod(tmp, 0o644)
-        os.replace(tmp, os.path.join(dest, base))
-    except BaseException:
+# Новых файлов нет — только отсутствующие dat. Публикация идёт rename'ом из
+# временного файла в том же каталоге: атомарно, окна «dat нет» не возникает.
+# xray не трогаем — он уже установлен и может быть занят ядром (ETXTBSY).
+staged = []
+try:
+    for base in required:
+        fd, tmp = tempfile.mkstemp(prefix="." + base + ".stage-", dir=dest)
         try:
-            os.unlink(tmp)
-        except OSError:
-            pass
+            with os.fdopen(fd, "wb") as dst, zf.open(members[base]) as src:
+                shutil.copyfileobj(src, dst)
+            os.chmod(tmp, 0o644)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+        staged.append((base, tmp))
+    published = []
+    try:
+        for base, tmp in staged:
+            os.replace(tmp, os.path.join(dest, base))
+            published.append(base)
+    except BaseException:
+        # Неполный набор dat хуже прежнего состояния: убираем уже созданные.
+        for base in published:
+            try:
+                os.unlink(os.path.join(dest, base))
+            except OSError as exc:
+                print("omavpn: не удалось убрать новый %s: %s" % (base, exc),
+                      file=sys.stderr)
         raise
+finally:
+    for _base, tmp in staged:
+        if os.path.exists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 PY
   rm -rf "$TMP"
 fi
@@ -1438,13 +1485,53 @@ say "Загружаю списки Re:filter (заблокированные в 
 if command -v systemctl >/dev/null 2>&1 \
    && systemctl --user cat tg-ws-proxy.service >/dev/null 2>&1; then
   TG_UNIT_DIR="$HOME_DIR/.config/systemd/user/tg-ws-proxy.service.d"
-  # Свой drop-in с уникальным именем: общий override.conf — файл пользователя,
-  # и трогать его (тем более удалять целиком) установщик не вправе.
-  TG_DROPIN="$TG_UNIT_DIR/10-omavpn-exec.conf"
+  # Свой drop-in пишется с префиксом zz: systemd применяет drop-in в
+  # лексикографическом порядке, и наш обязан идти ПОСЛЕ пользовательского
+  # override.conf — иначе его ExecStart перекрыл бы наши аргументы.
+  TG_DROPIN="$TG_UNIT_DIR/zz-omavpn-exec.conf"
   # Файл, который писали прежние версии установщика. Удаляем его только при
   # точном совпадении с нашим шаблоном: иначе это чужая настройка.
   TG_LEGACY="$TG_UNIT_DIR/override.conf"
+  # Drop-in из PR с именем 10-…: сортировался раньше пользовательского
+  # override.conf и мог перекрыть его аргументы. Только удаляем, не правим.
+  TG_STALE="$TG_UNIT_DIR/10-omavpn-exec.conf"
   TG_BIN="$HOME_DIR/.local/bin/tg-ws-proxy"
+
+  # Хвост аргументов первого подходящего ExecStart= из файла $1. Годится
+  # только известный путь: иначе не угадываем и возвращаем 1. Пустой
+  # ExecStart= (сброс команды) пропускается, CRLF в аргументы не попадает.
+  # Продолжения строки («\» в конце) склеиваются через пробел, как у systemd:
+  # иначе в drop-in попал бы хвостовой «\» и следующая строка приклеилась бы
+  # к ExecStart. Комментарии и пустые строки между продолжениями
+  # игнорируются (man systemd.syntax). Содержимое файла наружу не печатаем:
+  # там может быть --secret.
+  tgws_args_from_file() {
+    local raw logical=""
+    [ -f "$1" ] || return 1
+    while IFS= read -r raw || [ -n "$raw" ]; do
+      raw="${raw%$'\r'}"
+      case "$raw" in
+        '' | '#'* | ';'*) continue ;;
+      esac
+      if [ "${raw%\\}" != "$raw" ]; then
+        logical+="${raw%\\} "
+        continue
+      fi
+      logical+="$raw"
+      case "$logical" in
+        'ExecStart=/usr/bin/tg-ws-proxy'|'ExecStart=%h/.local/bin/tg-ws-proxy')
+          printf '\n'
+          return 0
+          ;;
+        'ExecStart=/usr/bin/tg-ws-proxy '*|'ExecStart=%h/.local/bin/tg-ws-proxy '*)
+          printf '%s\n' "${logical#*tg-ws-proxy }"
+          return 0
+          ;;
+      esac
+      logical=""
+    done <"$1"
+    return 1
+  }
 
   remove_legacy_override() {
     [ -f "$TG_LEGACY" ] || return 0
@@ -1456,6 +1543,13 @@ if command -v systemctl >/dev/null 2>&1 \
       legacy_ok=1
     fi
     if [ "$legacy_ok" = 1 ]; then
+      local bak
+      bak="$TG_LEGACY.omavpn.bak-$(date +%Y%m%d-%H%M%S)"
+      # Без бэкапа оригинал не удаляем: шаблон опознан, но история важнее.
+      if ! cp -p "$TG_LEGACY" "$bak" 2>/dev/null; then
+        warn "tg-ws-proxy: бэкап $TG_LEGACY не создан — оставляю оригинал"
+        return 1
+      fi
       rm -f "$TG_LEGACY"
       rmdir "$TG_UNIT_DIR" 2>/dev/null || true
       return 0
@@ -1468,8 +1562,9 @@ if command -v systemctl >/dev/null 2>&1 \
     # Установщик не ставит бинарь tg-ws-proxy. Безусловный drop-in на
     # несуществующий путь ломает следующий запуск старого /usr/bin/tg-ws-proxy.
     # Убираем только собственные файлы проекта.
-    if [ -f "$TG_DROPIN" ]; then
-      rm -f "$TG_DROPIN"
+    if [ -f "$TG_DROPIN" ] || [ -f "$TG_STALE" ]; then
+      # Своё: свежий zz-… и старый 10-… из PR. Чужие drop-in не трогаем.
+      rm -f "$TG_DROPIN" "$TG_STALE"
       warn "tg-ws-proxy: нет $TG_BIN — собственный drop-in удалён"
     fi
     remove_legacy_override || true
@@ -1480,28 +1575,45 @@ if command -v systemctl >/dev/null 2>&1 \
     # Старый override.conf, если он целиком наш, убираем ДО нового drop-in:
     # иначе два ExecStart всплывут на проверке systemd-analyze.
     remove_legacy_override || true
-    # Аргументы (--port, --secret, --no-secure) берём из базового юнита, чтобы
-    # не потерять настройку. Меняем только путь к исполняемому файлу.
-    TG_BASE_EXEC="$(systemctl --user cat tg-ws-proxy.service 2>/dev/null \
-      | grep -m1 '^ExecStart=' || true)"
-    TG_CMD="${TG_BASE_EXEC#ExecStart=}"
-    case "$TG_CMD" in
-      *" "*) TG_ARGS="${TG_CMD#* }" ;;
-      *) TG_ARGS="" ;;
-    esac
-    mkdir -p "$TG_UNIT_DIR"
-    {
-      printf '[Service]\n'
-      # Пустой ExecStart= сбрасывает команду базовой службы. Без него
-      # Type=simple получает две команды и юнит отказывается загружаться
-      # («Service has more than one ExecStart= setting … Refusing»).
-      printf 'ExecStart=\n'
-      if [ -n "$TG_ARGS" ]; then
-        printf 'ExecStart=%%h/.local/bin/tg-ws-proxy %s\n' "$TG_ARGS"
-      else
-        printf 'ExecStart=%%h/.local/bin/tg-ws-proxy\n'
+    # Аргументы (--port, --secret, --no-secure) не теряем и не выдумываем.
+    # Главнее override.conf пользователя: он применяется последним, и его
+    # ExecStart перекрывает базовый юнит. Незнакомый путь — не угадываем,
+    # предупреждаем и берём аргументы базового юнита. Меняется только путь.
+    TG_ARGS=""
+    TG_ARGS_OK=0
+    if [ -f "$TG_LEGACY" ]; then
+      TG_ARGS="$(tgws_args_from_file "$TG_LEGACY")" && TG_ARGS_OK=1 || TG_ARGS=""
+      if [ "$TG_ARGS_OK" = 0 ] && grep -q '^ExecStart=' "$TG_LEGACY" 2>/dev/null; then
+        warn "tg-ws-proxy: в $TG_LEGACY ExecStart с незнакомым путём — аргументы беру из базового юнита"
       fi
-    } >"$TG_DROPIN"
+    fi
+    if [ "$TG_ARGS_OK" = 0 ]; then
+      TG_BASE_EXEC="$(systemctl --user cat tg-ws-proxy.service 2>/dev/null \
+        | grep -m1 '^ExecStart=' || true)"
+      TG_CMD="${TG_BASE_EXEC#ExecStart=}"
+      case "$TG_CMD" in
+        *" "*) TG_ARGS="${TG_CMD#* }" ;;
+        *) TG_ARGS="" ;;
+      esac
+    fi
+    mkdir -p "$TG_UNIT_DIR"
+    # В аргументах бывает --secret из пользовательского override.conf
+    # (файл 0600). Drop-in не должен даже на миг стать читаемым всем.
+    (
+      umask 077
+      {
+        printf '[Service]\n'
+        # Пустой ExecStart= сбрасывает команду базовой службы. Без него
+        # Type=simple получает две команды и юнит отказывается загружаться
+        # («Service has more than one ExecStart= setting … Refusing»).
+        printf 'ExecStart=\n'
+        if [ -n "$TG_ARGS" ]; then
+          printf 'ExecStart=%%h/.local/bin/tg-ws-proxy %s\n' "$TG_ARGS"
+        else
+          printf 'ExecStart=%%h/.local/bin/tg-ws-proxy\n'
+        fi
+      } >"$TG_DROPIN"
+    )
     if ! systemctl --user daemon-reload; then
       rm -f "$TG_DROPIN"
       warn "tg-ws-proxy: daemon-reload не выполнен — drop-in отменён"
