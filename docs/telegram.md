@@ -18,11 +18,16 @@ bash tgwsproxy/install.sh
 
 Скрипт (без root):
 
-- скачивает `TgWsProxy_linux_amd64` из последнего релиза в `~/.local/bin/tg-ws-proxy`;
+- на `x86_64` скачивает релизный `TgWsProxy_linux_amd64` в
+  `~/.local/bin/tg-ws-proxy`;
+- на других архитектурах (aarch64/Asahi, armv7, armv6) релизного бинаря нет —
+  собирает консольный прокси из исходников в `~/.local/share/tgwsproxy/venv`
+  (нужны `git`, `python3` с `venv` и доступ к PyPI; трея в такой сборке нет);
 - кладёт иконку и `.desktop`, включает автозапуск в `~/.config/autostart/`;
 - запускает и печатает ссылку `tg://proxy?...`.
 
-Альтернатива для Arch — AUR-пакет `tg-ws-proxy-bin` (системный, требует sudo).
+Альтернатива для Arch — AUR-пакет `tg-ws-proxy-bin` (системный, требует sudo;
+только amd64).
 
 ### Настройка Telegram Desktop
 

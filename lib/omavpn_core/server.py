@@ -55,12 +55,15 @@ class AgentServer:
 
     # --- жизненный цикл ---------------------------------------------------
     def start(self) -> "AgentServer":
-        """Поднять цикл и сокет. При ошибке API цикл останавливается."""
-        self.supervisor.start()
+        """Поднять сокет и цикл. При ошибке сокета цикл не запускается."""
+        # Сокет — замок от второго экземпляра, и его надо занять раньше
+        # первого тика supervisor: тот сразу пишет общий state.json. Иначе
+        # второй агент успевает перезаписать снимок до отказа «уже слушает».
+        self.rpc.start()
         try:
-            self.rpc.start()
-        except OSError:
-            self.supervisor.stop()
+            self.supervisor.start()
+        except Exception:
+            self.rpc.stop()
             raise
         return self
 

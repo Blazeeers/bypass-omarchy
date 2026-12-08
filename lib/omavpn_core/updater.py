@@ -808,12 +808,13 @@ def _pick_asset(assets: Any) -> tuple[str, str]:
             score += 10
         if "linux" in name:
             score += 5
-        # Сборки под другие платформы и встраиваемые варианты — в самый низ.
+        # Сборки под чужие ОС/платформы не берём вовсе: если Linux-ассета нет,
+        # пустой результат лучше чужого архива, который не запустится.
         if any(tag in name for tag in (
-            "openwrt", "embedded", "android", "macos", "darwin", "windows",
-            "freebsd", "openbsd", "bsd", "armv7", "mips", "mipsel",
+            "windows", "macos", "darwin", "freebsd", "openbsd", "netbsd",
+            "android", "openwrt", "embedded",
         )):
-            score -= 50
+            continue
         arch = _asset_arch(name)
         if arch is not None and arch != target_arch:
             # Архив другой архитектуры не берём даже как последний вариант:

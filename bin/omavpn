@@ -3192,7 +3192,7 @@ def build_xray(profile_index: int, node_index: int) -> dict:
     return cfg
 
 
-def _tcp_probe(ip: str, port: int = 443, timeout: float = BOOTSTRAP_PROBE_TIMEOUT) -> bool:
+def _bootstrap_tcp_probe(ip: str, port: int = 443, timeout: float = BOOTSTRAP_PROBE_TIMEOUT) -> bool:
     """Открывается ли TCP-соединение до `ip:port` (сеть может молча блокировать)."""
     try:
         with socket.create_connection((ip, port), timeout=timeout):
@@ -3217,7 +3217,7 @@ def bootstrap_doh_ip() -> str:
         if (ip == "" or ip in BOOTSTRAP_DOH_IPS) and 0 <= time.time() - checked < BOOTSTRAP_CACHE_TTL:
             return ip
     for ip in BOOTSTRAP_DOH_IPS:
-        if _tcp_probe(ip):
+        if _bootstrap_tcp_probe(ip):
             save_json(BOOTSTRAP_CACHE, {"ip": ip, "checked": time.time()})
             return ip
     save_json(BOOTSTRAP_CACHE, {"ip": "", "checked": time.time()})
@@ -3908,6 +3908,26 @@ def save_singbox_config(cfg: dict) -> str:
     return ""
 
 
+def save_xray_config(cfg: dict) -> str:
+    """Пишет xray.json, только если конфиг принимается `xray -test`.
+
+    Проверка идёт на временной копии, как у sing-box: рабочий конфиг не
+    портится, если бинарь отверг новую сборку (битый профиль, неподходящий
+    стек после ручной правки). Возврат — текст ошибки, "" — файл записан.
+    """
+    tmp = XRAY_CFG.with_name(XRAY_CFG.name + ".check")
+    try:
+        save_json(tmp, cfg)
+        err = validate([str(XRAY_BIN), "run", "-c", str(tmp), "-test"], tmp,
+                       env=_xray_env())
+    finally:
+        tmp.unlink(missing_ok=True)
+    if err:
+        return err
+    save_json(XRAY_CFG, cfg)
+    return ""
+
+
 # --------------------------------------------------------------------------- #
 # процессы
 # --------------------------------------------------------------------------- #
@@ -4413,9 +4433,9 @@ def _cmd_on(profile_index: int | None, node_index: int | None, mode: str | None,
             node_index = -1
 
     xray_cfg = build_xray(profile_index, node_index)
-    save_json(XRAY_CFG, xray_cfg)
-    err = validate([str(XRAY_BIN), "run", "-c", str(XRAY_CFG), "-test"], XRAY_CFG,
-                   env=_xray_env())
+    # Проверка на временной копии ДО записи: рабочий xray.json не портится,
+    # если Xray не принял сборку.
+    err = save_xray_config(xray_cfg)
     if err:
         raise RuntimeError(f"конфиг Xray отклонён: {err}")
 
@@ -5440,7 +5460,8 @@ def probe_best(probes_quick: int = 2, timeout_quick: float = 3.5,
 def _proxy_ok(timeout: float = 8.0) -> bool:
     """Работает ли туннель: HTTP-код через локальный SOCKS."""
     out = _run_out(["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", "--max-time",
-                    str(timeout), "--socks5-hostname", f"127.0.0.1:{SOCKS_PORT}",
+                    str(timeout), "--noproxy", "",
+                    "--socks5-hostname", f"127.0.0.1:{SOCKS_PORT}",
                     "https://www.cloudflare.com/cdn-cgi/trace"], timeout + 3)
     try:
         return int(out or 0) == 200

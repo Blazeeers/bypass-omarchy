@@ -134,7 +134,9 @@ def test_pick_asset_skips_sha_and_openwrt():
     assert digest == "bb"
 
 
-def test_pick_asset_prefers_linux_build():
+def test_pick_asset_prefers_linux_build(monkeypatch):
+    # Тест не должен зависеть от арх машины: на aarch64 ожидался бы arm64-ассет.
+    monkeypatch.setattr(updater.platform, "machine", lambda: "x86_64")
     assets = [
         {"name": "Xray-windows-64.zip", "content_type": "application/zip",
          "browser_download_url": "https://e/win.zip"},

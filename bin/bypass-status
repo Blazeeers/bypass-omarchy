@@ -1228,7 +1228,9 @@ def _http(url: str, timeout: float = 10.0, proxy: str = "",
     if follow:
         cmd.append("-L")
     if proxy:
-        cmd += ["--proxy", proxy]
+        # Явный прокси должен использоваться всегда: пустой --noproxy снимает
+        # NO_PROXY из окружения, иначе запрос мог уйти напрямую.
+        cmd += ["--noproxy", "", "--proxy", proxy]
     cmd.append(url)
     out = run(cmd, timeout=timeout + 3)
     if not out:
