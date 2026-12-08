@@ -17,7 +17,11 @@ from omavpn_core.netmap import (
 )
 
 #: Поля адресата графа: контракт, который читает QML.
-_TARGET_FIELDS = {"id", "label", "path", "intended", "reason", "domains", "count"}
+#: domain_intents — намерение каждого домена параллельно domains (контракт
+#: расширен осознанно: у одного сервиса домены бывают настроены по-разному).
+_TARGET_FIELDS = {
+    "id", "label", "path", "intended", "reason", "domains", "domain_intents", "count",
+}
 
 
 def _state(entries=None) -> dict:
@@ -427,6 +431,31 @@ def test_route_targets_keep_fields_and_order():
         "api.example.com": {"path": "vpn", "reason": "второй"},
         "twitch.tv": {"path": "direct", "reason": "третий"},
     }, "карта путей доменов изменилась"
+
+
+def test_mixed_intent_domains_of_one_service_keep_their_own_intent():
+    """Steam: proxy и direct при выключенных VPN/zapret дают один путь direct.
+
+    Домены одного сервиса с разным намерением сливаются в одну строку (путь-то
+    один), но общий intended цели берётся у первого домена и соврал бы второму.
+    Намерение обязано храниться параллельно доменам, индекс в индекс.
+    """
+    state = _state(entries=[
+        _route("steamcommunity.com", "proxy"),
+        _route("steampowered.com", "direct"),
+    ])
+    state["vpn"]["state"] = "off"
+    state["zapret"]["active"] = False
+
+    result = build_map(state, _settings())
+
+    targets = [t for t in result["targets"] if "steamcommunity.com" in t["domains"]]
+    assert len(targets) == 1, f"сервис распался на строки: {targets}"
+    target = targets[0]
+    assert target["path"] == "direct", target
+    assert target["domains"] == ["steamcommunity.com", "steampowered.com"], target
+    assert len(target["domain_intents"]) == len(target["domains"]), target
+    assert target["domain_intents"] == ["vpn", "direct"], target
 
 
 def test_single_unknown_route_domain_shows_full_name():

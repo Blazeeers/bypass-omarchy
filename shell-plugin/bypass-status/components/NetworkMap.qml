@@ -137,44 +137,102 @@ Item {
   property string note: ""
   // В превью действия не идут к агенту: просим хозяина переключить состояние.
   signal previewToggle(string kind)
-  function invoke(method, args) {
+  // Сохранённое намерение потока: netmap кладёт его в intended, path — лишь
+  // фактический резервный путь. Клик считается по намерению, иначе при
+  // выключенном zapret/VPN он повторяет то же значение и ничего не меняет.
+  function intendedPath(t) {
+    var value = (t && t.intended !== undefined && t.intended !== null)
+      ? String(t.intended) : String((t && t.path) || "direct")
+    return value === "proxy" || value === "tunnel" || value === "tun" ? "vpn" : value
+  }
+  // Домен для route.set: явный t.domain, иначе label — но только если это
+  // домен (есть точка). Человекочитаемая подпись («Яндекс») маршрут не задаёт.
+  function routeDomain(t) {
+    var explicit = String((t && t.domain) || "")
+    if (explicit !== "") return explicit
+    var label = String((t && t.label) || "")
+    return label.indexOf(".") > 0 ? label : ""
+  }
+  // Намерение отдельного домена: netmap держит его параллельно доменам в
+  // domain_intents, потому что у одного сервиса домены бывают настроены
+  // по-разному, а общий intended — только у первого. Нет списка (профиль,
+  // демо, старый снапшот) — падаем на intended цели, как раньше.
+  function domainIntent(item, index) {
+    var list = item && item.domain_intents
+    if (list && typeof list.length === "number" && typeof list[index] === "string"
+        && list[index] !== "")
+      return String(list[index])
+    return String((item && item.intended) || "")
+  }
+  // Отказ агента человеческим языком: сначала совет, что именно сделать через
+  // polkit (по методу), затем reason из systemctl как есть. Иначе человек при
+  // отказе прав видел только текст systemctl и не понимал, что нажимать.
+  function failureText(method, r) {
+    // Ответ бывает не объектом (строка/undefined от RPC) — не падаем.
+    var reply = (r !== null && typeof r === "object") ? r : {}
+    var why = String(reply.reason || reply.error || reply.message
+      || (typeof r === "string" ? r : "") || "")
+    var denied = reply.error === "needs_privileges" || reply.needs_privileges === true
+      || why.indexOf("Interactive authentication") >= 0
+      || why.indexOf("Access denied") >= 0
+    if (!denied)
+      // Нет причины — значит, агент не подтвердил действие: молчать нельзя,
+      // иначе пустой ответ выглядел бы успехом.
+      return why !== "" ? "не выполнено: " + why
+                        : "не выполнено: агент не подтвердил действие"
+    var advice = "нужны права: выполните действие через polkit"
+    if (String(method) === "zapret.stop")
+      advice = "нужны права: остановите службу zapret через polkit"
+    else if (String(method) === "zapret.start")
+      advice = "нужны права: запустите службу zapret через polkit"
+    // "needs_privileges" — машинный код, а не текст для человека.
+    if (why !== "" && why !== "needs_privileges")
+      advice += " (" + why + ")"
+    return advice
+  }
+  // Текст успеха передаёт caller: callback приходит синхронно, и присваивание
+  // note после invoke() затирало бы сообщение об ошибке. noChangeNote — для
+  // ответов с changed=false: обещать применение при перезапуске VPN там нечего.
+  function invoke(method, args, successNote, noChangeNote) {
     if (root.preview) { root.note = "preview: " + method; return }
     Backend.invoke(method, args || {}, function (r, e) {
-      // RPC-ошибка — текст как есть; отказ агента (result.ok === false) —
-      // человеческая причина, иначе кнопка выглядит «немой».
       if (e) { root.note = String(e); return }
-      if (r && r.ok === false) {
-        var why = String(r.reason || r.error || r.message || "")
-        var denied = r.error === "needs_privileges" || r.needs_privileges === true
-          || why.indexOf("Interactive authentication") >= 0
-          || why.indexOf("Access denied") >= 0
-        root.note = denied
-          ? "нужны права: остановите службу zapret через polkit"
-          : "не выполнено: " + why
+      // Подтверждением считается только объект с ok === true: null или строка
+      // от RPC иначе превращались в «успех» без единого доказательства.
+      if (!r || typeof r !== "object" || r.ok !== true) {
+        root.note = root.failureText(method, r)
         return
       }
-      root.note = ""
+      root.note = (r.changed === false)
+        ? String(noChangeNote || "изменений нет — команда выполнена без изменений")
+        : String(successNote || "")
     })
   }
   function cycleTarget(t) {
     // route.set принимает только proxy|direct: цикл по сайту бинарный
     // «напрямую ↔ VPN», «обход DPI» включается/выключается тумблером ветки.
+    // Настройки применяются при следующем on/restart VPN — приписка честная.
+    var restart = "; применится при перезапуске VPN"
     if (t.id === "youtube") {
-      var ytVpn = t.path !== "vpn"
-      root.invoke("youtube.via_vpn", { value: ytVpn })
-      root.note = "клик: YouTube → " + (ytVpn ? "VPN" : "обход DPI")
+      var ytVpn = root.intendedPath(t) !== "vpn"
+      root.invoke("youtube.via_vpn", { value: ytVpn },
+        "клик: YouTube → " + (ytVpn ? "VPN" : "обход DPI") + restart)
       return
     }
     if (t.id === "discord") {
-      var dcNext = t.path === "vpn" ? "zapret" : "vpn"
-      root.invoke("discord.via", { value: dcNext })
-      root.note = "клик: Discord → " + (dcNext === "vpn" ? "VPN" : "обход DPI")
+      var dcNext = root.intendedPath(t) === "vpn" ? "zapret" : "vpn"
+      root.invoke("discord.via", { value: dcNext },
+        "клик: Discord → " + (dcNext === "vpn" ? "VPN" : "обход DPI") + restart)
       return
     }
     if (t.id === "telegram") {
-      var tgNext = t.path === "vpn" ? "direct" : "proxy"
-      root.invoke("telegram.mode", { mode: tgNext })
-      root.note = "клик: Telegram → " + (tgNext === "proxy" ? "VPN" : "напрямую")
+      var tgNext = root.intendedPath(t) === "vpn" ? "direct" : "proxy"
+      // CLI `telegram <mode>` пишет ручной оверрайд всегда: changed=false здесь
+      // значит лишь «действующее правило sing-box не изменилось», а настройка
+      // сохранена. Обещать «уже так» нельзя — она и правда поменялась.
+      root.invoke("telegram.mode", { mode: tgNext },
+        "клик: Telegram → " + (tgNext === "proxy" ? "VPN" : "напрямую") + restart,
+        "клик: Telegram — настройка сохранена; действующее правило не изменилось")
       return
     }
     if (t.id === "blocked") {
@@ -182,29 +240,41 @@ Item {
       // берём из снапшота. Пока он включён, клик выключает, а не шлёт
       // refilter.on повторно (это перезапускало VPN без смены состояния).
       if (root.refilterEnabled === true) {
-        root.invoke("refilter.off")
-        root.note = "Re:filter выключен"
+        root.invoke("refilter.off", {}, "Re:filter выключен")
         return
       }
-      root.invoke("refilter.on")
-      root.note = "Re:filter включён"
+      root.invoke("refilter.on", {}, "Re:filter включён")
       return
     }
-    var next = t.path === "vpn" ? "direct" : "proxy"
-    root.invoke("route.set", { domain: t.domain || t.label, path: next })
-    root.note = "клик: " + t.label + " → " + (next === "proxy" ? "VPN" : "напрямую")
+    var next = root.intendedPath(t) === "vpn" ? "direct" : "proxy"
+    var domain = root.routeDomain(t)
+    // У цели без домена маршрут задаёт профиль, а не route.set: подпись
+    // («Яндекс») доменом не является, отправлять её агенту нельзя.
+    if (domain === "") {
+      root.note = String(t.label || "поток")
+        + ": у потока нет домена — маршрут меняется профилем"
+      return
+    }
+    root.invoke("route.set", { domain: domain, path: next },
+      "клик: " + t.label + " → " + (next === "proxy" ? "VPN" : "напрямую")
+      + ", применится при перезапуске VPN",
+      "клик: " + t.label + " — уже так, изменений нет")
   }
+  // Тумблеры: агент отвечает сразу, а снапшот (и видимое состояние) — позже.
   function toggleZapret() {
     if (root.preview) { root.previewToggle("zapret"); return }
-    root.invoke(root.zapretOn ? "zapret.stop" : "zapret.start")
+    root.invoke(root.zapretOn ? "zapret.stop" : "zapret.start", {},
+      "команда отправлена — состояние обновится со следующим снапшотом")
   }
   function toggleVpn() {
     if (root.preview) { root.previewToggle("vpn"); return }
-    root.invoke(root.vpnOn ? "vpn.off" : "vpn.on")
+    root.invoke(root.vpnOn ? "vpn.off" : "vpn.on", {},
+      "команда отправлена — состояние обновится со следующим снапшотом")
   }
   function toggleTgws() {
     if (root.preview) { root.previewToggle("tgws"); return }
-    root.invoke(root.tgwsOn ? "tgws.stop" : "tgws.start")
+    root.invoke(root.tgwsOn ? "tgws.stop" : "tgws.start", {},
+      "команда отправлена — состояние обновится со следующим снапшотом")
   }
 
   // --- раскрытие категорий --------------------------------------------
@@ -241,9 +311,21 @@ Item {
       if (tr) root.cycleTarget(tr)
       return
     }
-    var next = row.path === "vpn" ? "direct" : "proxy"
-    root.invoke("route.set", { domain: String(row.label || ""), path: next })
-    root.note = "клик: " + row.label + " → " + (next === "proxy" ? "VPN" : "напрямую")
+    // Строка домена несёт настоящий домен в label; без точки — это не домен,
+    // и route.set такой аргумент не примет.
+    var label = String(row.label || "")
+    if (label.indexOf(".") <= 0) {
+      root.note = label + ": не домен"
+      return
+    }
+    // Следующий путь — по сохранённому намерению строки, а не по фактическому
+    // row.path: иначе при выключенном VPN клик повторял бы «proxy».
+    var base = { intended: row.intended, path: row.path }
+    var next = root.intendedPath(base) === "vpn" ? "direct" : "proxy"
+    root.invoke("route.set", { domain: label, path: next },
+      "клик: " + label + " → " + (next === "proxy" ? "VPN" : "напрямую")
+      + ", применится при перезапуске VPN",
+      "клик: " + label + " — уже так, изменений нет")
   }
 
   // --- геометрия -------------------------------------------------------
@@ -395,7 +477,10 @@ Item {
         if (p !== lane.pathName) continue
         var doms = (t.domains && t.domains.length > 0) ? t.domains : []
         top.push({ label: String(t.label || t.id || ""), count: Number(t.count || 0),
-                   path: p, domains: doms, id: String(t.id || ""),
+                   path: p, intended: ti, domains: doms, id: String(t.id || ""),
+                   // Намерение домена — из списка цели: общий intended у группы
+                   // смешанного намерения принадлежит только первому домену.
+                   domain_intents: Array.isArray(t.domain_intents) ? t.domain_intents : [],
                    isProfile: false, services: [], targetRef: t })
       }
       for (var j = 0; j < root.profilesList.length; j++) {
@@ -404,7 +489,10 @@ Item {
         var pp = root.effectivePath(pi, "profile:" + String(pr.id || ""))
         if (pp !== lane.pathName) continue
         top.push({ label: String(pr.name || pr.id || ""), count: Number(pr.count || 0),
-                   path: pp, domains: pr.domains || [], id: String(pr.id || ""),
+                   path: pp, intended: pi, domains: pr.domains || [], id: String(pr.id || ""),
+                   // У профиля своего списка обычно нет — пустой безопасен,
+                   // domainIntent упадёт на intended; клик по профилю заблокирован.
+                   domain_intents: Array.isArray(pr.domain_intents) ? pr.domain_intents : [],
                    isProfile: true, services: pr.services || [], targetRef: pr })
       }
       // Не раздуваем ветку: показываем первые MAXI, остальное — «+N ещё»
@@ -436,9 +524,12 @@ Item {
             var sv = it.services[s]
             var svDoms = sv.domains || []
             // Одиночный домен сервиса — та же строка домена, без обёртки.
+            // intent — по индексу этого домена в общем списке цели.
             if (Number(sv.count || 0) <= 1) {
+              var oneIdx = (svDoms.length > 0 && it.domains) ? it.domains.indexOf(svDoms[0]) : -1
               out.push({ label: String(svDoms[0] || sv.label || sv.id), count: 0,
-                         path: it.path, domains: [], id: it.id + ":svc:" + String(sv.id || ""),
+                         path: it.path, intended: root.domainIntent(it, oneIdx), domains: [],
+                         id: it.id + ":svc:" + String(sv.id || ""),
                          isProfile: false, summary: false, isDomainRow: true,
                          level: 1, fromProfile: true, targetRef: null })
               continue
@@ -446,15 +537,17 @@ Item {
             var svKey = "svc:" + it.id + ":" + String(sv.id || "")
             var svRow = { label: String(sv.label || sv.id || ""),
                           count: Number(sv.count || 0), path: it.path,
-                          domains: svDoms, id: String(sv.id || ""),
+                          intended: it.intended, domains: svDoms, id: String(sv.id || ""),
                           isProfile: false, summary: false, services: [],
                           expandId: svKey, targetRef: null,
                           expanded: root.isExpanded(lane.pathName, svKey) }
             out.push(svRow)
             if (!svRow.expanded) continue
             for (var q = 0; q < svDoms.length; q++) {
+              var qIdx = it.domains ? it.domains.indexOf(svDoms[q]) : -1
               out.push({ label: String(svDoms[q]), count: 0, path: it.path,
-                         domains: [], id: svKey + ":" + String(svDoms[q]),
+                         intended: root.domainIntent(it, qIdx), domains: [],
+                         id: svKey + ":" + String(svDoms[q]),
                          isProfile: false, summary: false, isDomainRow: true,
                          level: 2, fromProfile: true, targetRef: null })
             }
@@ -463,7 +556,8 @@ Item {
         }
         for (var d = 0; d < it.domains.length; d++) {
           out.push({ label: String(it.domains[d]), count: 0, path: it.path,
-                     domains: [], id: it.id + ":" + String(it.domains[d]),
+                     intended: root.domainIntent(it, d), domains: [],
+                     id: it.id + ":" + String(it.domains[d]),
                      isProfile: false, summary: false, isDomainRow: true, level: 1,
                      fromProfile: it.isProfile === true,
                      targetRef: it.isProfile === true ? null : it.targetRef })
@@ -530,8 +624,12 @@ Item {
       Rectangle { anchors.centerIn: parent; width: 6 * root.s; height: 6 * root.s
                   radius: width / 2
                   color: root.pathColor(lane.pathName === "tgws" ? "tgws" : lane.pathName, lane.on) }
-      NumberAnimation on t { from: 0; to: 1; duration: 1400; loops: Animation.Infinite
-                             running: mover.visible }
+      // Строгое сравнение: lane.on/flow приходят из снапшота и бывают не bool,
+      // а running объявлен bool — иначе QML ругался «Unable to assign».
+      NumberAnimation on t {
+        from: 0; to: 1; duration: 1400; loops: Animation.Infinite
+        running: lane.on === true && lane.flow === true && lane.destItems.length > 0
+      }
     }
 
     // тумблер

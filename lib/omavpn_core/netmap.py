@@ -593,7 +593,11 @@ def build_map(
             "intended": intended,
             "reason": reason,
             # Домены категории (по клику в графе); у листовых — пусто.
+            # domain_intents — намерение каждого домена по тому же индексу:
+            # у одного сервиса домены бывают настроены по-разному, а общий
+            # intended берётся у первого и врал бы остальным строкам.
             "domains": [],
+            "domain_intents": [],
             "count": 0,
         }
         if domain:
@@ -674,6 +678,9 @@ def build_map(
     # но группируем домены в СЕРВИСЫ — один target на (сервис, путь),
     # чтобы сервис не расползался по веткам разных путей, а десяток его
     # доменов не занимал десяток строк (Steam: steampowered.com, steamcommunity.com…).
+    # Группируем по (сервис, фактический путь): домены одного сервиса могут быть
+    # настроены по-разному, поэтому намерение каждого домена храним отдельно в
+    # domain_intents — параллельно доменам, индекс в индекс.
     groups: dict[tuple[str, str], dict] = {}
     seen: set[str] = set()
     # Домены внутри группы дедуплицируем по нормализованному ключу, а показываем
@@ -721,6 +728,7 @@ def build_map(
                     "intended": intended,
                     "reason": cat_reason,
                     "domains": [],
+                    "domain_intents": [],
                     "count": 0,
                 }
                 targets.append(item)
@@ -731,6 +739,18 @@ def build_map(
         if key not in keys:
             keys.add(key)
             item["domains"].append(display)
+            # Намерение домена — рядом с доменом, тем же индексом. Список
+            # создаём при необходимости: именованный адресат из add() уже несёт
+            # пустой, но не полагаемся на это молча.
+            intents = item.get("domain_intents")
+            if not isinstance(intents, list):
+                intents = []
+                item["domain_intents"] = intents
+            # Выравниваем по доменам, если счётчики разошлись (защита от
+            # рассинхрона: QML читает intent по индексу домена).
+            while len(intents) < len(item["domains"]) - 1:
+                intents.append(_text(item.get("intended")) or "direct")
+            intents.append(intended)
             item["count"] = len(item["domains"])
 
     # Одиночный домен из eTLD+1-группы показываем им же, как до группировки:

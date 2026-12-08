@@ -42,16 +42,16 @@ Item {
   readonly property int updated: Number(root.traffic.updated || 0)
 
   // --- «за сеанс» и «за сутки» ------------------------------------------
-  readonly property bool hasSession: root.traffic.session_rx !== undefined
-    || root.traffic.session_tx !== undefined
+  readonly property bool hasSession: root.traffic.session_rx != null
+    || root.traffic.session_tx != null
   readonly property real sessionRx: root.hasSession
     ? Number(root.traffic.session_rx || 0) : Number(root.traffic.rx_total || 0)
   readonly property real sessionTx: root.hasSession
     ? Number(root.traffic.session_tx || 0) : Number(root.traffic.tx_total || 0)
   readonly property string sessionCaption: root.hasSession ? "за сеанс" : "с запуска"
 
-  readonly property bool hasDay: root.traffic.day_rx !== undefined
-    || root.traffic.day_tx !== undefined
+  readonly property bool hasDay: root.traffic.day_rx != null
+    || root.traffic.day_tx != null
   readonly property real dayRx: Number(root.traffic.day_rx || 0)
   readonly property real dayTx: Number(root.traffic.day_tx || 0)
 
