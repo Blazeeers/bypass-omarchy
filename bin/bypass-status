@@ -462,6 +462,25 @@ def _tgws_reach_cache_write(result: dict) -> None:
         return
 
 
+def _tgws_config_dc_hosts() -> tuple:
+    """DC-адреса из конфига моста: он ходит именно к ним.
+
+    Статический TGWS_DC_PROBES перечисляет классические DC, но провайдер режет
+    их выборочно: рабочий адрес из конфига (например, 149.154.167.220) в этот
+    список не попадал, и мост помечался сломанным при живых WS-сессиях.
+    """
+    cfg = _read_json(os.path.join(HOME, ".config", "TgWsProxy", "config.json"))
+    hosts = []
+    if isinstance(cfg, dict):
+        for item in cfg.get("dc_ip") or []:
+            text = str(item).strip()
+            host = text.split(":", 1)[1] if ":" in text else text
+            host = host.strip()
+            if re.fullmatch(r"(?:\d{1,3}\.){3}\d{1,3}", host):
+                hosts.append(host)
+    return tuple(dict.fromkeys(hosts))
+
+
 def tgws_reachable(use_cache: bool = True) -> dict:
     """Доходит ли tg-ws до Telegram по ПРЯМОМУ каналу (без VPN).
 
@@ -484,8 +503,8 @@ def tgws_reachable(use_cache: bool = True) -> dict:
         result = {"ts": now, "reachable": None, "iface": "",
                   "note": "физический WAN не найден"}
     else:
-        hosts = (TGWS_WEB_PROBE,) + TGWS_DC_PROBES
-        # Параллельно: 4 коннекта по 2 с подряд — это 8 с на каждый статус.
+        hosts = (TGWS_WEB_PROBE,) + TGWS_DC_PROBES + _tgws_config_dc_hosts()
+        # Параллельно: на каждый коннект 2 с таймаута.
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(hosts)) as pool:
             oks = list(pool.map(lambda item: _tgws_tcp_probe(item, iface), hosts))
         good = sum(1 for ok in oks if ok)
@@ -3397,11 +3416,37 @@ def tgws_unit_active() -> bool:
     return rc == 0
 
 
+#: Ассет релиза tg-ws-proxy под архитектуру машины. Официальные сборки есть
+#: только под amd64: на aarch64/armv7 ассета нет, и подменять рабочий прокси
+#: x86-бинарником нельзя — лучше честная ошибка, чем неработающий мост.
+_TGWS_ASSET_ARCH = {
+    "x86_64": "amd64",
+    "amd64": "amd64",
+    "aarch64": "arm64",
+    "arm64": "arm64",
+    "armv7l": "armv7",
+    "armv7": "armv7",
+}
+
+
+def tgws_asset_name() -> str:
+    """``TgWsProxy_linux_<arch>``; пусто, если сборки под эту машину нет."""
+    arch = _TGWS_ASSET_ARCH.get(os.uname().machine.lower(), "")
+    return f"TgWsProxy_linux_{arch}" if arch else ""
+
+
 def update_tgwsproxy() -> dict:
     """Обновляет tg-ws-proxy из последнего релиза GitHub (sha256-дайджест из API)."""
-    asset_name = "TgWsProxy_linux_amd64"
+    asset_name = tgws_asset_name()
+    if not asset_name:
+        return {"ok": False,
+                "error": f"нет сборки tg-ws-proxy под {os.uname().machine}"}
     meta = _gh_release_asset(TGWS_REPO, asset_name)
     if not meta or not meta.get("url"):
+        if os.uname().machine.lower() not in ("x86_64", "amd64"):
+            return {"ok": False,
+                    "error": f"в релизе нет сборки под {os.uname().machine} — "
+                             "обновите из исходников: bash tgwsproxy/install.sh"}
         return {"ok": False, "error": "не удалось получить релиз с GitHub"}
     digest = str(meta.get("digest") or "").removeprefix("sha256:")
     if not digest:
