@@ -47,10 +47,37 @@ Card {
     && root.cfg.tgws_running !== null
     ? root.cfg.tgws_running === true : root.mode === "tgws"
   readonly property string socksHost: String(root.cfg.socks_host || "127.0.0.1")
-  readonly property string socksPort: String(root.cfg.socks_port || 10818)
+  // Порт SOCKS5 от Xray; настройки VPN отдают его же, дефолт — 10808.
+  readonly property string socksPort: String(root.cfg.socks_port || 10808)
   readonly property string tgHost: String(root.cfg.tg_host || "127.0.0.1")
   readonly property string tgPort: String(root.cfg.tg_port || 1443)
   readonly property bool secretConfigured: root.cfg.secret_configured === true
+
+  // Фактический путь клиента (C3): tgws/socks5 или пусто, если путь
+  // неизвестен. Старый агент поля не отдаёт — карточка показывает «неизвестно»
+  // вместо выдуманного пути.
+  readonly property string client: {
+    var value = String(root.cfg.client || "")
+    if (value === "tgws" || value === "socks5" || value === "direct") return value
+    return "unknown"
+  }
+  readonly property string clientLabel: {
+    if (root.client === "tgws") return "мост"
+    if (root.client === "socks5") return "VPN (fallback)"
+    if (root.client === "direct") return "напрямую"
+    return "неизвестно"
+  }
+  // Ссылка SOCKS5 без секрета; fallback собирается из адреса/порта карточки.
+  readonly property string socksUrl: String(root.cfg.socks_url
+    || ("tg://socks?server=" + root.socksHost + "&port=" + root.socksPort))
+  // Отдельный локальный вход Xray для Bot API (api.telegram.org).
+  readonly property string apiProxy: String(root.cfg.api_proxy
+    || "http://127.0.0.1:10810")
+  readonly property string apiEnv: String(root.cfg.api_env
+    || ("HTTPS_PROXY=" + root.apiProxy))
+  readonly property string autoSwitchHint: String(root.cfg.auto_switch_hint
+    || ("В Telegram Desktop добавьте оба прокси: MTProto " + root.tgPort
+      + " первым, SOCKS5 " + root.socksPort + " вторым, и включите автопереключение"))
 
   Component.onCompleted: {
     if (root.preview) {
@@ -374,6 +401,24 @@ Card {
         + "(мост tg-ws); SOCKS5 — запасной, через VPN."
     }
 
+    // Фактический путь клиента: что реально использует Telegram-процесс.
+    Text {
+      width: parent.width
+      visible: root.hasData
+      text: "Путь клиента: " + root.clientLabel
+      textFormat: Text.PlainText
+      color: root.client === "tgws" ? root.accent
+        : (root.client === "unknown" ? root.muted : root.foreground)
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.caption
+      wrapMode: Text.WordWrap
+    }
+
+    SectionNote {
+      visible: root.hasData
+      text: root.autoSwitchHint
+    }
+
     // --- MTProto: локальный мост tg-ws ----------------------------------
     Column {
       width: parent.width
@@ -557,6 +602,17 @@ Card {
         onCopyRequested: root.copy(root.socksPort)
       }
 
+      // Готовая tg://socks-ссылка — без секрета, можно скопировать в Telegram.
+      AddressRow {
+        label: "Ссылка"
+        address: root.socksUrl
+        foreground: root.foreground
+        muted: root.muted
+        accent: root.accent
+        fontFamily: root.fontFamily
+        onCopyRequested: root.copy(root.socksUrl)
+      }
+
       SectionNote {
         text: "Логин и пароль не нужны."
       }
@@ -575,6 +631,45 @@ Card {
             + "; логин и пароль оставьте пустыми.",
           "Сохраните и включите. Прокси оживёт, только когда VPN включён."
         ]
+      }
+    }
+
+    // Тонкий разделитель перед блоком API.
+    Rectangle {
+      width: parent.width
+      height: 1
+      visible: root.hasData
+      color: root.hairline
+    }
+
+    // --- API (VPN): Bot API через отдельный вход Xray --------------------
+    Column {
+      width: parent.width
+      visible: root.hasData
+      spacing: Style.space(4)
+
+      SectionTitle {
+        text: "API (VPN) — Bot API Telegram"
+      }
+
+      SectionNote {
+        text: "Скрипты и боты ходят к api.telegram.org через отдельный локальный "
+          + "вход Xray. Достаточно переменной окружения — прокси в коде не нужен."
+      }
+
+      AddressRow {
+        label: "Переменная"
+        address: root.apiEnv
+        foreground: root.foreground
+        muted: root.muted
+        accent: root.accent
+        fontFamily: root.fontFamily
+        onCopyRequested: root.copy(root.apiEnv)
+      }
+
+      SectionNote {
+        text: "Работает только при включённом VPN; другие адреса через этот "
+          + "порт блокируются."
       }
     }
 

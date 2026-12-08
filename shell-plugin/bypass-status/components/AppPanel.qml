@@ -58,7 +58,10 @@ KeyboardPanel {
     TrafficPage { snapshot: root.snapshot }
   }
   readonly property Component profilesPage: Component {
-    ProfilesPage { previewModel: root.profilesPreview }
+    ProfilesPage {
+      snapshot: root.snapshot
+      previewModel: root.profilesPreview
+    }
   }
   readonly property Component historyPage: Component {
     HistoryPage { snapshot: root.snapshot; previewModel: root.historyPreview }

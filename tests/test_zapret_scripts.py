@@ -501,6 +501,126 @@ esac
     assert "кэш работает" in done.stdout
 
 
+# --- ручное выключение обхода не отменяется таймером/перебором -------------
+#
+# begin_change снимает PENDING_ACTIVE до остановки службы; и run() (ветка
+# применения WAN), и scan_and_apply возвращают сервис только при
+# PENDING_ACTIVE=1. systemctl здесь — стаб, который пишет вызовы в файл.
+
+_WAN_CFG = (
+    MANAGED_MARKER +
+    'IFACE_WAN="eth0"\nIFACE_WAN6="eth0"\nMODE_FILTER=hostlist\n'
+    'DISABLE_IPV4=0\nDISABLE_IPV6=1\nINIT_APPLY_FW=1\nNFQWS2_ENABLE=1\n'
+    + DEFAULT_OPT
+)
+# Привязка к чужому интерфейсу: zapret2_scope check падает, update её лечит.
+_STALE_WAN_CFG = (
+    MANAGED_MARKER +
+    'IFACE_WAN="wrong0"\nIFACE_WAN6=""\nMODE_FILTER=hostlist\n'
+    'DISABLE_IPV4=0\nDISABLE_IPV6=1\nINIT_APPLY_FW=1\nNFQWS2_ENABLE=1\n'
+    + DEFAULT_OPT
+)
+_KEY = "net-eth0-11_22_33_44_55_66"
+
+
+def _strategy_world(tmp_path: Path, *, active: bool, scope_ok: bool):
+    """Песочница для run(): фейковые ip/systemctl/blockcheck, без живых служб."""
+    env = _fake_tools(tmp_path, "eth0", "", "11:22:33:44:55:66")
+    bindir = tmp_path / "bin"
+    cfg = _write(tmp_path, "config", _WAN_CFG if scope_ok else _STALE_WAN_CFG)
+    hosts = tmp_path / "ipset" / "zapret-hosts-user.txt"
+    hosts.parent.mkdir()
+    hosts.write_text("example.org\n", encoding="utf-8")
+    active_file = tmp_path / "active"
+    if active:
+        active_file.touch()
+    calls = tmp_path / "calls"
+    calls.touch()
+    _stub(bindir, "id", "echo 0")
+    _stub(bindir, "sleep", "exit 0")
+    _stub(bindir, "pgrep", "exit 0")
+    _stub(bindir, "nft", "echo 'queue to 300'")
+    _stub(bindir, "systemctl", """
+case "$1" in
+  is-active) test -f "$ACTIVE" ;;
+  stop) echo stop >> "$CALLS"; rm -f -- "$ACTIVE" ;;
+  start) echo start >> "$CALLS"; touch "$ACTIVE" ;;
+  *) exit 99 ;;
+esac
+""")
+    # Прямые проверки не проходят: результат перебора в кэш идёт как no-strategy,
+    # но сам факт запуска службы виден по $CALLS.
+    _stub(bindir, "curl", "echo 503")
+    _stub(bindir, "yt-dlp", "exit 1")
+    _stub(tmp_path, "blockcheck2.sh", """
+echo '* COVERAGE'
+echo '2/2 : --filter-tcp=443 --filter-l7=tls --payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:tcp_md5'
+""")
+    state = tmp_path / "state"
+    state.mkdir()
+    env.update(ZAPRET_FORCE_VERSION="2", ZAPRET_DIR_OVERRIDE=str(tmp_path),
+               ZAPRET2_STATE_DIR=str(tmp_path / "etc"),
+               ZAPRET2_HOSTS_FILE=str(hosts), STATE_DIR=str(state),
+               LOG=str(tmp_path / "log"), LOCK=str(tmp_path / "lock"),
+               ACTIVE=str(active_file), CALLS=str(calls))
+    return env, cfg, calls, state
+
+
+def _starts(calls: Path) -> list[str]:
+    return [line for line in calls.read_text().splitlines() if line == "start"]
+
+
+def test_run_does_not_start_service_disabled_by_hand(tmp_path: Path):
+    """scope чинится, но выключенный вручную сервис не поднимается ни в run(), ни в переборе."""
+    env, cfg, calls, state = _strategy_world(tmp_path, active=False, scope_ok=False)
+
+    done = _run("rescan", env=env)
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "сервис был выключен до настройки WAN" in done.stdout
+    assert "сервис был выключен до перебора" in done.stdout
+    assert _starts(calls) == [], "выключенный вручную сервис запущен"
+    assert 'IFACE_WAN="eth0"' in cfg.read_text(), "scope не обновлён"
+    cached = (state / f"{_KEY}.conf").read_text()
+    assert "status=ok" in cached, "стратегия не сохранена в кэш"
+    assert "--lua-desync=" in cached
+
+
+def test_run_keeps_service_active_after_scope_update(tmp_path: Path):
+    """Работавший сервис возвращается: PENDING_ACTIVE=1 в run() и в переборе."""
+    env, cfg, calls, _state = _strategy_world(tmp_path, active=True, scope_ok=False)
+
+    done = _run("rescan", env=env)
+
+    assert "сервис был выключен до настройки WAN" not in done.stdout
+    # Запуски: ветка WAN в run(), затем перебор; третий — откат EXIT-трапом
+    # (прямые пробы в песочнице не проходят), это штатное восстановление.
+    assert len(_starts(calls)) >= 2, f"активный сервис не вернули: {_starts(calls)}"
+    assert 'IFACE_WAN="eth0"' in cfg.read_text(), "scope не обновлён"
+
+
+def test_run_with_correct_scope_leaves_disabled_service_off(tmp_path: Path):
+    """scope уже верный, служба выключена: run() только логирует и не запускает."""
+    env, cfg, calls, state = _strategy_world(tmp_path, active=False, scope_ok=True)
+
+    done = _run("rescan", env=env)
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "сервис zapret выключен — работаю без запуска" in done.stdout
+    assert "сервис был выключен до перебора" in done.stdout
+    assert _starts(calls) == []
+    assert "status=ok" in (state / f"{_KEY}.conf").read_text()
+
+
+def test_begin_change_reads_state_before_stop():
+    """PENDING_ACTIVE снимается до остановки, иначе выключение не отличить от работы."""
+    text = STRATEGY.read_text(encoding="utf-8")
+    scan = text.split("scan_and_apply() {", 1)[1].split("\nrun() {", 1)[0]
+    assert scan.index("begin_change") < scan.index('systemctl stop "$SERVICE"')
+    begin = text.split("begin_change() {", 1)[1].split("\n}\n", 1)[0]
+    assert '"$SERVICE"' in begin
+
+
 # --- zapret-setup: собственный бэкап-каталог не остаётся -------------------
 
 def test_setup_removes_own_backup_dir(tmp_path: Path):

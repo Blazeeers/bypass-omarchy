@@ -15,6 +15,10 @@ pragma ComponentBehavior: Bound
 // previewModel — демо-режим: {templates, profiles} подставляются вместо
 // invoke, правки меняют только локальный список. Ни агента, ни маршрутов
 // демо не трогает.
+//
+// Подвкладки: «Стандартные» (по умолчанию) — готовые маршруты Telegram,
+// YouTube, Discord, Re:filter и Telegram API карточками поверх snapshot;
+// «Мои» — прежний список профилей с формой, шаблонами и экспортом.
 import QtQuick
 import QtQuick.Controls
 import Quickshell
@@ -25,8 +29,12 @@ import "../components"
 Item {
   id: root
 
+  // Снимок агента: карточки «Стандартных» читают intent/telegram_path/health.
+  property var snapshot: ({})
   // { templates: [...], profiles: [...] } — демо вместо агента.
   property var previewModel: null
+  // Подвкладка: "standard" — готовые маршруты, "mine" — список профилей.
+  property string view: "standard"
 
   // Включение/выключение профиля (в т.ч. в демо) — чтобы граф мог обновиться.
   signal profileToggled(string id, bool enabled)
@@ -106,6 +114,7 @@ Item {
   readonly property color hoverFill: Style.hoverFillFor(root.fg, root.accent)
 
   readonly property string summary: {
+    if (root.view === "standard") return "маршруты по умолчанию · включены"
     if (root.loading) return "загружаю…"
     if (root.profiles.length === 0) return "пока пусто"
     return root.profiles.length + " " + root.plural(root.profiles.length)
@@ -876,9 +885,36 @@ Item {
       }
     }
 
+    // Подвкладки: «Стандартные» — витрина маршрутов, «Мои» — список профилей.
+    Segmented {
+      width: Math.min(parent.width, Style.space(260))
+      height: Style.space(26)
+      model: [
+        { value: "standard", label: "Стандартные" },
+        { value: "mine", label: "Мои" }
+      ]
+      value: root.view
+      foreground: root.fg
+      accent: root.accent
+      onSelected: function(value) { root.view = String(value) }
+    }
+
+    StandardRoutes {
+      width: parent.width
+      visible: root.view === "standard"
+      snapshot: root.snapshot
+      preview: root.preview
+      foreground: root.fg
+      accent: root.accent
+      urgent: root.urgent
+      warning: root.warning
+      muted: root.muted
+    }
+
     Row {
       width: parent.width
       spacing: Style.space(6)
+      visible: root.view === "mine"
 
       ActionButton {
         label: "＋ Добавить"
@@ -902,7 +938,7 @@ Item {
 
     Text {
       width: parent.width
-      visible: root.loadError !== ""
+      visible: root.view === "mine" && root.loadError !== ""
       text: root.loadError
       textFormat: Text.PlainText
       color: root.urgent
@@ -913,7 +949,7 @@ Item {
 
     Text {
       width: parent.width
-      visible: root.notice !== ""
+      visible: root.view === "mine" && root.notice !== ""
       text: root.notice
       textFormat: Text.PlainText
       color: root.accent
@@ -926,7 +962,7 @@ Item {
     Column {
       width: parent.width
       spacing: Style.space(5)
-      visible: root.templatesOpen
+      visible: root.view === "mine" && root.templatesOpen
 
       Text {
         width: parent.width
@@ -984,7 +1020,7 @@ Item {
     // --- подтверждение удаления -----------------------------------------
     Card {
       width: parent.width
-      visible: root.pendingDelete !== ""
+      visible: root.view === "mine" && root.pendingDelete !== ""
       title: "Удалить профиль?"
       icon: "!"
       foreground: root.fg
@@ -1041,7 +1077,7 @@ Item {
     // --- форма добавления/правки ----------------------------------------
     Card {
       width: parent.width
-      visible: root.formOpen
+      visible: root.view === "mine" && root.formOpen
       title: root.formTitle
       icon: root.formId === "" ? "＋" : "✎"
       foreground: root.fg
@@ -1205,7 +1241,7 @@ Item {
     // --- экспорт/импорт -------------------------------------------------
     Card {
       width: parent.width
-      visible: root.transferOpen
+      visible: root.view === "mine" && root.transferOpen
       title: "Экспорт и импорт"
       icon: "⇅"
       foreground: root.fg
@@ -1343,7 +1379,7 @@ Item {
     Flow {
       width: parent.width
       spacing: Style.space(5)
-      visible: root.profiles.length > 0
+      visible: root.view === "mine" && root.profiles.length > 0
 
       Repeater {
         model: root.categories
@@ -1359,7 +1395,8 @@ Item {
 
     Text {
       width: parent.width
-      visible: root.profiles.length > 0 && root.filteredProfiles.length === 0
+      visible: root.view === "mine" && root.profiles.length > 0
+        && root.filteredProfiles.length === 0
       text: "в категории «" + root.categoryLabel(root.categoryFilter) + "» пока пусто"
       textFormat: Text.PlainText
       color: root.dim
@@ -1371,7 +1408,7 @@ Item {
     // --- пустое состояние -----------------------------------------------
     Card {
       width: parent.width
-      visible: root.profiles.length === 0 && !root.loading
+      visible: root.view === "mine" && root.profiles.length === 0 && !root.loading
       title: "Профилей пока нет"
       icon: "◇"
       foreground: root.fg
@@ -1397,6 +1434,7 @@ Item {
       delegate: ProfileCard {
         required property var modelData
         width: column.width
+        visible: root.view === "mine"
         profile: modelData
         preview: root.preview
         busy: root.actionId === String(modelData.id)

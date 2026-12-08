@@ -149,6 +149,15 @@ SESSION = STATE / "liveness-session.json"
 
 SOCKS_PORT = 10808
 HTTP_PORT = 10809
+# Bot API (api.telegram.org) ходит не через SOCKS/HTTP-входы, а через свой
+# локальный HTTP-вход текущего Xray: разрешён ровно этот домен, всё остальное
+# закрыто block. Порт живёт только пока Xray запущен (fail-closed): нет Xray —
+# нет и входа, а не открытый direct. Тег уникален: подписка не должна приносить
+# свой inbound с тем же именем (такой вычищается в build_xray).
+TELEGRAM_API_PORT = 10810
+TELEGRAM_API_TAG = "telegram-api"
+TELEGRAM_API_DOMAIN = "api.telegram.org"
+TELEGRAM_API_BLOCK_TAG = "telegram-api-block"
 TUN_IFACE = "omavpn0"
 TUN_ADDR = "172.19.0.1/30"
 
@@ -3005,6 +3014,52 @@ def _fix_balancer_fallback(cfg: dict, node_tags: list[str]) -> list:
     return fixed
 
 
+def _is_telegram_api_rule(rule) -> bool:
+    """Правило маршрутизации, добавленное для входа Bot API."""
+    if not isinstance(rule, dict):
+        return False
+    tags = rule.get("inboundTag")
+    if tags == TELEGRAM_API_TAG:
+        return True
+    if isinstance(tags, list) and TELEGRAM_API_TAG in [str(t) for t in tags]:
+        return True
+    return rule.get("domain") == [TELEGRAM_API_DOMAIN]
+
+
+def _strip_telegram_api(cfg: dict) -> None:
+    """Убирает вход и правила Bot API из конфига временного Xray.
+
+    Такой Xray (проба ноды, замер) поднимается рядом с рабочим и занял бы тот же
+    10810 — второй экземпляр просто не стартует. Правила без своего входа
+    бессмысленны, глобальное правило домена временному Xray тоже не нужно: проба
+    меряет ноду своим URL. Свой block-выход без ссылок не удаляем, если он был
+    в подписке; удаляем только добавленный нами и только осиротевший.
+    """
+    cfg["inbounds"] = [inb for inb in (cfg.get("inbounds") or [])
+                       if not (isinstance(inb, dict)
+                               and (inb.get("tag") == TELEGRAM_API_TAG
+                                    or _num(inb.get("port"), 0) == TELEGRAM_API_PORT))]
+    routing = cfg.get("routing")
+    if not isinstance(routing, dict):
+        return
+    rules = routing.get("rules")
+    if isinstance(rules, list):
+        routing["rules"] = [rule for rule in rules if not _is_telegram_api_rule(rule)]
+        rules = routing["rules"]
+    outbounds = cfg.get("outbounds")
+    if not isinstance(outbounds, list):
+        return
+    referenced = set()
+    for rule in rules or []:
+        if isinstance(rule, dict):
+            referenced.add(str(rule.get("outboundTag") or ""))
+            referenced.add(str(rule.get("balancerTag") or ""))
+    cfg["outbounds"] = [o for o in outbounds
+                        if not (isinstance(o, dict)
+                                and o.get("tag") == TELEGRAM_API_BLOCK_TAG
+                                and TELEGRAM_API_BLOCK_TAG not in referenced)]
+
+
 def build_xray(profile_index: int, node_index: int) -> dict:
     configs = get_configs()
     if not (0 <= profile_index < len(configs)):
@@ -3013,12 +3068,25 @@ def build_xray(profile_index: int, node_index: int) -> dict:
             "список: `omavpn profiles`")
     cfg = copy.deepcopy(configs[profile_index])
 
-    for inb in cfg.get("inbounds", []):
+    for inb in cfg.get("inbounds") or []:
+        if not isinstance(inb, dict):
+            continue
         inb["listen"] = "127.0.0.1"
         if inb.get("protocol") == "socks":
             inb["port"] = SOCKS_PORT
         elif inb.get("protocol") == "http":
             inb["port"] = HTTP_PORT
+
+    # Отдельный вход Bot API. Подписка теоретически может принести свой inbound
+    # с тем же тегом или занятым портом — такой убираем, иначе xray не поднимется
+    # на занятом 10810 или «склеит» два входа с одним тегом.
+    inbounds = [inb for inb in (cfg.get("inbounds") or [])
+                if not (isinstance(inb, dict)
+                        and (inb.get("tag") == TELEGRAM_API_TAG
+                             or _num(inb.get("port"), 0) == TELEGRAM_API_PORT))]
+    inbounds.append({"tag": TELEGRAM_API_TAG, "listen": "127.0.0.1",
+                     "port": TELEGRAM_API_PORT, "protocol": "http"})
+    cfg["inbounds"] = inbounds
 
     # Выбор ноды. Индекс зажимаем: он приходит из settings.json, а после `update`
     # нод может стать меньше — IndexError здесь ломал бы каждый следующий запуск.
@@ -3071,6 +3139,54 @@ def build_xray(profile_index: int, node_index: int) -> dict:
     # хотя README и панель обещают выбор по задержке. Исключение — селектор,
     # не совпавший ни с одной нодой (см. проверку выше): тогда «Авто» честно
     # падает на первую ноду, а не отдаёт весь трафик в fallbackTag.
+
+    # Bot API (api.telegram.org) — свой вход в этом же Xray. Куда его вести,
+    # решает уже выбранный выход: явный тег ноды или балансировщик «Авто».
+    # Хардкодить "proxy" нельзя — теги приходят из подписки. Нет ни ноды, ни
+    # балансировщика — вход всё равно ставим, но только с block: пусть лучше
+    # порт закрыт, чем ходит напрямую мимо туннеля.
+    api_exit: dict = {}
+    if target:
+        api_exit = {"outboundTag": target}
+    else:
+        for rule in balancer_rules:
+            if isinstance(rule, dict) and rule.get("balancerTag"):
+                api_exit = {"balancerTag": str(rule["balancerTag"])}
+                break
+        if not api_exit and nd:
+            # «Авто», а балансировщика в подписке нет (или он не в правилах):
+            # balancerTag взять неоткуда. Без выхода правило API не создаётся,
+            # и вход закрыт в block — Bot API молча не работает на живом
+            # туннеле. Ведём его на первую ноду; глобальные правила подписки
+            # при этом не переписываются, это фолбэк только для API.
+            api_exit = {"outboundTag": nd[0]["tag"]}
+
+    outbounds = cfg.get("outbounds")
+    outbounds = outbounds if isinstance(outbounds, list) else []
+    block_tag = ""
+    for outbound in outbounds:
+        if (isinstance(outbound, dict) and outbound.get("protocol") == "blackhole"
+                and outbound.get("tag")):
+            block_tag = str(outbound["tag"])
+            break
+    if not block_tag:
+        block_tag = TELEGRAM_API_BLOCK_TAG
+        outbounds.append({"tag": block_tag, "protocol": "blackhole"})
+    cfg["outbounds"] = outbounds
+
+    # Порядок важен: сначала «этот вход + этот домен» → VPN, потом «всё
+    # остальное из этого входа» → block (иначе через вход пойдёт любой сайт), и
+    # только затем глобальное правило домена для остальных входов Xray.
+    api_rules: list[dict] = []
+    if api_exit:
+        api_rules.append({"inboundTag": [TELEGRAM_API_TAG],
+                          "domain": [TELEGRAM_API_DOMAIN], **api_exit})
+    api_rules.append({"inboundTag": [TELEGRAM_API_TAG], "outboundTag": block_tag})
+    if api_exit:
+        api_rules.append({"domain": [TELEGRAM_API_DOMAIN], **api_exit})
+    existing_rules = routing.get("rules")
+    routing["rules"] = api_rules + (existing_rules if isinstance(existing_rules, list) else [])
+    cfg["routing"] = routing
 
     cfg["log"] = {"loglevel": "warning", "error": str(XRAY_LOG), "access": "none"}
     return cfg
@@ -3416,6 +3532,43 @@ def current_telegram_outbound() -> str:
     return ""
 
 
+def telegram_links() -> dict:
+    """Ссылки для настройки клиента Telegram: MTProto (с маской) и SOCKS5.
+
+    Полный секрет в ссылку не попадает — та же маска, что в карточке панели.
+    SOCKS5 ведёт на вход Xray (``SOCKS_PORT``), а не на вход Bot API (10810):
+    это разные входы, путать их нельзя.
+    """
+    port = _tgws_port()
+    cfg = load_json(Path(TGWS_CONFIG_FILE), {})
+    secret = cfg.get("secret") if isinstance(cfg, dict) else None
+    mtproto = f"tg://proxy?server=127.0.0.1&port={port}"
+    if isinstance(secret, str) and secret.strip():
+        secret = secret.strip()
+        # dd — маркер MTProto, он не секрет; дальше только первые два символа.
+        mtproto += "&secret=dd" + (secret[:2] if len(secret) > 2 else "") + "…"
+    return {"mtproto": mtproto,
+            "socks": f"tg://socks?server=127.0.0.1&port={SOCKS_PORT}"}
+
+
+def telegram_api_endpoint() -> dict:
+    """Локальный HTTP-вход Bot API: адрес для клиента и для HTTPS_PROXY."""
+    proxy = f"http://127.0.0.1:{TELEGRAM_API_PORT}"
+    return {"api_proxy": proxy, "api_env": f"HTTPS_PROXY={proxy}"}
+
+
+def telegram_client_field(usage: str) -> str:
+    """Где подключается клиент Telegram: tgws | socks5 | direct | unknown.
+
+    ``usage`` — фактические соединения (``telegram_proxy_usage``); если их не
+    видно, решает действующее правило sing-box для процессов Telegram. Пустое
+    правило — судить не берусь.
+    """
+    if usage in ("tgws", "socks5"):
+        return usage
+    return "direct" if current_telegram_outbound() == "direct" else "unknown"
+
+
 def telegram_set(path: str, reason: str = "", restart: bool = True) -> dict:
     """Закрепить путь Telegram (или вернуть auto) и применить его при смене."""
     if path not in TELEGRAM_PATHS:
@@ -3451,16 +3604,17 @@ def telegram_path_field() -> dict:
     """Поле `telegram_path` для --json status: без сети и без проб.
 
     `omavpn status` опрашивает виджет панели; проба DC стоит до 7 с, поэтому в
-    статус идёт только настройка и последний сохранённый замер.
+    статус идёт только настройка и последний сохранённый замер. ``usage`` и
+    ``client`` — по активным соединениям Telegram (`ss`, без сети).
     """
     probe = load_json(TELEGRAM_PROBE_FILE, {})
     if not isinstance(probe, dict):
         probe = {}
     setting = telegram_setting()
+    usage = telegram_proxy_usage()
     if setting in ("direct", "proxy"):
         now, source = setting, "override"
     else:
-        usage = telegram_proxy_usage()
         if usage == "socks5":
             now, source = "proxy", "socks5"
         elif usage == "tgws":
@@ -3472,7 +3626,9 @@ def telegram_path_field() -> dict:
             "direct_ok": bool(probe.get("direct_ok")),
             "probed": bool(probe.get("probed")),
             "ts": _num(probe.get("ts"), 0),
-            "source": source}
+            "source": source,
+            "usage": usage,
+            "client": telegram_client_field(usage)}
 
 
 def telegram_path_field_safe() -> dict:
@@ -3482,7 +3638,8 @@ def telegram_path_field_safe() -> dict:
     except Exception as exc:  # noqa: BLE001
         warn(f"telegram_path: {type(exc).__name__}: {exc}")
         return {"setting": "auto", "now": "", "direct_ok": False,
-                "probed": False, "ts": 0, "source": "error"}
+                "probed": False, "ts": 0, "source": "error",
+                "usage": "", "client": "unknown"}
 
 
 def build_singbox(profile_index: int, strict: bool, stack: str | None = None,
@@ -3654,6 +3811,11 @@ def build_singbox(profile_index: int, strict: bool, stack: str | None = None,
             "rules": [
                 {"action": "sniff"},
                 {"protocol": "dns", "action": "hijack-dns"},
+                # Bot API (api.telegram.org) — в туннель до всех direct-правил:
+                # провайдер режет прямой доступ, а process-правило Telegram
+                # (Telegram Desktop, tg-ws-proxy) его не покрывает. Ставим ДО
+                # Re:filter, чтобы блок-лист не переиграл маршрут.
+                {"domain": [TELEGRAM_API_DOMAIN], "outbound": "proxy"},
                 # Страховка, а не необходимость: адреса самих DNS-серверов
                 # sing-box доставляет напрямую и без этого правила (проверено
                 # запуском). Правило оставлено на случай, если в будущей версии
@@ -3868,6 +4030,10 @@ def stop_proc(pidfile: Path, marker: str, timeout: float = 6.0) -> None:
 
 
 PORT_SETTLE = 0.4   # пауза, за которую успевший упасть процесс себя выдаст
+# Сколько ждать освобождения порта входа Bot API после остановки старого Xray:
+# SIGTERM освобождает сокет не мгновенно, а занимать 10810 чужим процессом
+# нельзя — тогда клиент Bot API молча попадёт в чужой прокси.
+TELEGRAM_API_FREE_WAIT = 5.0
 
 
 def _listen_inodes(port: int) -> set:
@@ -3951,6 +4117,23 @@ def wait_port(port: int, timeout: float, proc: subprocess.Popen | None = None) -
                 # порт держит кто-то другой — ждём, пока наш процесс займёт его сам
         time.sleep(0.2)
     return False
+
+
+def _wait_port_free(port: int, timeout: float) -> bool:
+    """Ждёт, пока порт перестанут слушать; False — его держат всё время.
+
+    Нужен перед стартом Xray: вход Bot API (``TELEGRAM_API_PORT``) живёт в том
+    же процессе, а после остановки старого Xray сокет освобождается не сразу.
+    Проверяем именно LISTEN через ``_listen_inodes`` (TIME_WAIT не мешает) и не
+    создаём свой сканер.
+    """
+    deadline = time.time() + timeout
+    while True:
+        if not _listen_inodes(port):
+            return True
+        if time.time() >= deadline:
+            return False
+        time.sleep(0.1)
 
 
 def wait_iface(iface: str, timeout: float, proc: subprocess.Popen | None = None) -> bool:
@@ -4271,6 +4454,14 @@ def _cmd_on(profile_index: int | None, node_index: int | None, mode: str | None,
 
     last_error = ""
     try:
+        # Вход Bot API (10810) — часть того же Xray. Если порт после остановки
+        # старого Xray держит кто-то ещё, наш Xray не сможет его занять, а
+        # клиент Bot API молча уйдёт в чужой прокси. Лучше отказаться с
+        # подсказкой, чем отдать VPN «включён» без рабочего API.
+        if not _wait_port_free(TELEGRAM_API_PORT, TELEGRAM_API_FREE_WAIT):
+            raise RuntimeError(
+                f"порт {TELEGRAM_API_PORT} занят посторонним процессом — "
+                f"освободите его: `ss -ltnp | grep :{TELEGRAM_API_PORT}`")
         xray_proc = spawn([str(XRAY_BIN), "run", "-c", str(XRAY_CFG)], XRAY_LOG, XRAY_PID,
                           env=_xray_env())
         if not wait_port(SOCKS_PORT, 6, xray_proc):
@@ -4281,6 +4472,17 @@ def _cmd_on(profile_index: int | None, node_index: int | None, mode: str | None,
                 hint = (f" — порт {SOCKS_PORT} слушает посторонний процесс, "
                         "завершите его или освободите порт")
             raise RuntimeError("Xray не открыл SOCKS-порт: " + log_tail(XRAY_LOG) + hint)
+        # SOCKS открылся, а вход Bot API — нет: профиль собрался не полностью.
+        # Нельзя оставлять «VPN включён» без API (fail closed) — гасим Xray,
+        # это делает общий except ниже, и отдаём хвост лога.
+        if not wait_port(TELEGRAM_API_PORT, 6, xray_proc):
+            hint = ""
+            if _listen_inodes(TELEGRAM_API_PORT):
+                hint = (f" — порт {TELEGRAM_API_PORT} слушает посторонний процесс, "
+                        f"проверьте: `ss -ltnp | grep :{TELEGRAM_API_PORT}`")
+            raise RuntimeError(
+                f"Xray не открыл вход Bot API 127.0.0.1:{TELEGRAM_API_PORT}: "
+                + log_tail(XRAY_LOG) + hint)
         if mode == "tun":
             # TUN может подняться, а outbound — нет: интерфейс есть, трафика нет.
             # Поэтому ждём не только wait_iface, но и реальный ответ через TUN,
@@ -4967,6 +5169,9 @@ def _probe_node_in(profile_index: int, node_index: int, probes: int, url: str,
     log_path = workdir / "node.log"
 
     cfg = build_xray(profile_index, node_index)
+    # вход Bot API (10810) и его правила временному Xray не нужны: порт занят
+    # рабочим экземпляром, а вторая пара «порт + block» только мешает проверке
+    _strip_telegram_api(cfg)
     # подписка может принести balancers/observatory — для одной ноды они лишние
     _strip_balancers(cfg)
     cfg["inbounds"] = [{"tag": "probe-in", "listen": "127.0.0.1", "port": port,
@@ -5942,9 +6147,13 @@ def main(argv: list) -> int:
                 # Проба ДО telegram_path_field: поле читает кэш с диска, и без
                 # этого в выводе был бы прошлый замер, а не только что снятый.
                 probe = telegram_probe()
-                res = {"ok": True, **telegram_path_field(), "probe": probe}
+                res = {"ok": True, **telegram_path_field(),
+                       **telegram_api_endpoint(), "links": telegram_links(),
+                       "probe": probe}
                 out = (f"путь: {res.get('now') or '—'} · настройка: {res['setting']}"
+                       f" · клиент: {res.get('client') or '—'}"
                        f" · прямой путь {'жив' if res['direct_ok'] else 'не проходит'}")
+                out += f"\napi.telegram.org → {res['api_proxy']} ({res['api_env']})"
                 if probe.get("dead"):
                     out += "\nмёртвые DC: " + " ".join(probe["dead"])
                 emit(res, out)

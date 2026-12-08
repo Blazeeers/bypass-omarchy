@@ -61,6 +61,16 @@ Item {
   readonly property string vpnMode: String((root.netmap && root.netmap.vpn_mode) || "tun")
   readonly property string vpnServer: String((root.netmap && root.netmap.vpn_server) || "")
   readonly property string tunIface: String((root.netmap && root.netmap.tun_iface) || "omavpn0")
+  // Фактический путь клиента Telegram (аддитивное поле netmap). Ветку и клики
+  // оно не меняет — только уточняет подпись: путь процесса ≠ маршрут правил.
+  readonly property string telegramVia: root.netmap
+    ? String(root.netmap.telegram_via || "") : ""
+  readonly property string telegramViaLabel: {
+    if (root.telegramVia === "tgws") return "мост"
+    if (root.telegramVia === "vpn") return "VPN"
+    if (root.telegramVia === "direct") return "прямо"
+    return ""
+  }
   // Активности: подбор стратегии (cyan) и подбор сервера VPN (violet).
   readonly property bool zapretTuning: root.netmap ? root.netmap.zapret_tuning === true : false
   readonly property bool vpnSelecting: root.netmap ? root.netmap.vpn_selecting === true : false
@@ -114,8 +124,8 @@ Item {
       return root.vpnOn ? "vpn" : "direct"
     }
     if (id === "blocked") {
+      // Re:filter маршрутизирует заблокированные через VPN, а не через DPI.
       if (intended === "direct") return "direct"
-      if (root.zapretOn) return "dpi"
       return root.vpnOn ? "vpn" : "direct"
     }
     if (intended === "direct") return "direct"
@@ -476,7 +486,12 @@ Item {
         var p = root.effectivePath(ti, String(t.id || ""))
         if (p !== lane.pathName) continue
         var doms = (t.domains && t.domains.length > 0) ? t.domains : []
-        top.push({ label: String(t.label || t.id || ""), count: Number(t.count || 0),
+        // У Telegram фактический путь клиента может отличаться от маршрута
+        // правил — уточняем подпись, клик и ветку не трогаем.
+        var label = String(t.label || t.id || "")
+        if (String(t.id || "") === "telegram" && root.telegramViaLabel !== "")
+          label += " · " + root.telegramViaLabel
+        top.push({ label: label, count: Number(t.count || 0),
                    path: p, intended: ti, domains: doms, id: String(t.id || ""),
                    // Намерение домена — из списка цели: общий intended у группы
                    // смешанного намерения принадлежит только первому домену.

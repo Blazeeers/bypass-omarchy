@@ -40,6 +40,9 @@ def vpn(sandbox, monkeypatch):
         "stop_proc": lambda *a: None,
         "spawn": lambda *a, **k: object(),
         "wait_port": lambda *a: True,
+        # 10810 может слушать настоящий Xray машины разработчика — тест не
+        # должен зависеть от этого (проверка свободного порта в `_cmd_on`).
+        "_listen_inodes": lambda port: set(),
         "wait_iface": lambda *a: True,
         "_proxy_ok": lambda: True,
         "_tun_ok": lambda: True,

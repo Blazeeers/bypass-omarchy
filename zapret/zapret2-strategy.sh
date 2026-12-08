@@ -507,6 +507,16 @@ scan_and_apply() { # $1 netkey
     return 1
   }
 
+  # Сервис был выключен до перебора (человек выключил обход вручную):
+  # стратегию сохраняем в кэш, но запуском не отменяем это решение.
+  # PENDING_BACKUP сбрасываем, чтобы rollback по EXIT не поднял сервис.
+  if [ "${PENDING_ACTIVE:-0}" != 1 ]; then
+    log "сервис был выключен до перебора — стратегия записана, запуск не делаю"
+    cache_put "$key" "ok" "$best" || true
+    PENDING_BACKUP=""
+    return 0
+  fi
+
   if ! start_service; then
     log "сервис не поднялся с новой стратегией — откат"
     if network_unchanged; then cache_put "$key" "no-strategy" ""; fi
@@ -561,10 +571,20 @@ run() { # $1 = force|normal
   trap 'exit 130' INT
   trap 'exit 143' TERM
   # Сначала привязка маршрутов, потом любые чтения кэша и пробы.
-  if ! zapret2_scope "$CFG" check || ! systemctl is-active --quiet "$SERVICE"; then
+  if ! zapret2_scope "$CFG" check; then
     begin_change && systemctl stop "$SERVICE" && network_unchanged &&
-      zapret2_scope "$CFG" update && start_service || die "не удалось применить WAN"
+      zapret2_scope "$CFG" update || die "не удалось применить WAN"
+    # Сервис возвращаем только если он работал до настройки: ручное выключение
+    # обхода таймер не отменяет (begin_change снял PENDING_ACTIVE до stop).
+    if [ "$PENDING_ACTIVE" = 1 ]; then
+      start_service || die "не удалось применить WAN"
+    else
+      log "сервис был выключен до настройки WAN — scope обновлён, запуск не делаю"
+    fi
     PENDING_BACKUP=""
+  elif ! systemctl is-active --quiet "$SERVICE"; then
+    # scope уже верный, но сервис выключен вручную: ничего не запускаем.
+    log "сервис zapret выключен — работаю без запуска"
   fi
   # Список доменов могли перезаписать обновлением пакета. Восстанавливаем до
   # любых проб: пустой hostlist означает «обход вроде есть, а трафика нет».

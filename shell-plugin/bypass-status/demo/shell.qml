@@ -55,6 +55,17 @@ ShellRoot {
   readonly property var sample: ({
     rev: 1841,
     updated: 1765000000,
+    // Намерение и пути сервисов: карточки «Стандартных» в «Профилях» читают
+    // их, чтобы быть активными без живого агента.
+    intent: {
+      desired: "on", autoconnect: true, autoheal: true, quiet: false,
+      theme: "auto", youtube_via_vpn: false, discord_via: "zapret",
+      blocked_list_enabled: true
+    },
+    telegram_path: {
+      setting: "auto", now: "direct", direct_ok: true, probed: true,
+      ts: 1764999900, source: "tgws", usage: "tgws", client: "tgws"
+    },
     icon: { level: "ok", busy: false },
     vpn: {
       installed: true, state: "on", mode: "tun", stack: "gvisor",
@@ -69,11 +80,13 @@ ShellRoot {
         { id: "youtube", name: "YouTube", state: "ok", detail: "страница + видео 1.2 МБ", ms: 840 },
         { id: "discord", name: "Discord", state: "ok", detail: "обход DPI", ms: 120 },
         { id: "deepseek", name: "DeepSeek", state: "warn", detail: "медленно", ms: 2400 },
-        { id: "telegram", name: "Telegram", state: "ok", detail: "WS 0 ошибок", ms: 60 }
+        { id: "telegram", name: "Telegram", state: "ok", detail: "WS 0 ошибок", ms: 60 },
+        { id: "telegram_api", name: "Telegram API (VPN)", state: "ok",
+          detail: "HTTP 200 · 0.2 с", ms: 200 }
       ]
     },
     netmap: {
-      vpn_on: true, zapret_active: true, tgws_on: true,
+      vpn_on: true, zapret_active: true, tgws_on: true, telegram_via: "tgws",
       vpn_mode: "tun", vpn_server: "Германия · auto", tun_iface: "omavpn0",
       targets: [
         { id: "youtube", label: "YouTube", path: "vpn", reason: "youtube_via_vpn",
@@ -230,6 +243,7 @@ ShellRoot {
     out.vpn_on = root.demoVpn
     out.zapret_active = root.demoZapret
     out.tgws_on = root.demoTgws
+    out.telegram_via = root.demoTgws ? "tgws" : (root.demoVpn ? "vpn" : "direct")
     return out
   }
   function onDemoToggle(kind) {
@@ -325,16 +339,24 @@ ShellRoot {
     ]
   })
 
-  // Telegram (Ф7b): SOCKS5 Xray, адрес и инструкция. Секрет не выводится.
+  // Telegram (Ф7b): SOCKS5 Xray, ссылка без секрета, вход Bot API и
+  // фактический путь клиента. Секрет не выводится: его отдаёт только
+  // telegram.secret по кнопке.
   readonly property var telegramPreview: ({
-    ok: true, mode: "xray",
-    socks_host: "127.0.0.1", socks_port: 10818,
+    ok: true, mode: "xray", client: "socks5",
+    socks_host: "127.0.0.1", socks_port: 10808,
+    socks_url: "tg://socks?server=127.0.0.1&port=10808",
     tg_host: "127.0.0.1", tg_port: 1443,
     tg_url: "tg://proxy?server=127.0.0.1&port=1443&secret=dd1f…",
+    mtproto_url: "tg://proxy?server=127.0.0.1&port=1443&secret=dd1f…",
+    api_proxy: "http://127.0.0.1:10810",
+    api_env: "HTTPS_PROXY=http://127.0.0.1:10810",
+    auto_switch_hint: "В Telegram Desktop добавьте оба прокси: MTProto 1443 "
+      + "первым, SOCKS5 10808 вторым, и включите автопереключение",
     secret_configured: true, tgws_running: false,
     instructions: [
       "Откройте Telegram Desktop → Настройки → Продвинутые → Тип подключения.",
-      "Выберите SOCKS5, сервер 127.0.0.1, порт 10818; логин и пароль не нужны.",
+      "Выберите SOCKS5, сервер 127.0.0.1, порт 10808; логин и пароль не нужны.",
       "SOCKS5 появится, когда VPN поднят: прокси слушает только при запущенном Xray.",
       "Если фото и видео не грузятся, очистите поле DC→IP в настройках прокси."
     ]
@@ -376,6 +398,7 @@ ShellRoot {
   }
   readonly property Component profilesPage: Component {
     ProfilesPage {
+      snapshot: root.shown
       previewModel: root.profilesPreview
       onProfileToggled: root.onDemoProfileToggled(id, enabled)
     }

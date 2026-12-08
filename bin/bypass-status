@@ -129,6 +129,10 @@ HEAL_MIN_GAP_SICK = 10 * 60
 # Пробы, по которым видно, что трафик не идёт. zapret и tg-ws-proxy сюда не
 # входят: это местные службы, за проходимость туннеля они не отвечают.
 TRAFFIC_PROBES = ("youtube", "discord", "deepseek", "telegram")
+# Тег локального входа Bot API в xray.json (его ставит CLI, см. build_xray).
+# Отдельная проба не входит в TRAFFIC_PROBES: строка Telegram API бывает idle
+# (VPN выключен), и «мёртвый туннель» из-за неё считать нельзя.
+TELEGRAM_API_TAG = "telegram-api"
 DISCORD_GATEWAY = "https://discord.com/api/v9/gateway"
 DEEPSEEK_URL = "https://api.deepseek.com/"
 
@@ -540,6 +544,11 @@ def vpn_status(cli: str) -> dict:
         # показать «настройки битые», а не молчать. str() обязателен: CLI может
         # положить сюда что угодно, а падать из-за нового поля нельзя.
         "settings_error": str(d.get("settings_error") or ""),
+        # Фактический путь клиента Telegram (tgws | socks5 | direct | unknown).
+        # Считает CLI по живым соединениям, сети здесь нет. Статус без поля
+        # (старая версия) — пустой словарь, а не ошибка.
+        "telegram_path": d.get("telegram_path")
+                          if isinstance(d.get("telegram_path"), dict) else {},
     }
 
 
@@ -1188,9 +1197,17 @@ def live_checks() -> dict:
 # комплексная проверка текущей конфигурации (монитор работоспособности)
 # --------------------------------------------------------------------------- #
 
-def _http(url: str, timeout: float = 10.0, proxy: str = "") -> tuple[int, float, str]:
-    """(код, секунды, тело[для коротких ответов]). proxy — http://host:port."""
-    cmd = ["curl", "-4", "-s", "-L", "-w", "\n%{http_code} %{time_total}", "--max-time", str(timeout)]
+def _http(url: str, timeout: float = 10.0, proxy: str = "",
+          follow: bool = True) -> tuple[int, float, str]:
+    """(код, секунды, тело[для коротких ответов]). proxy — http://host:port.
+
+    follow=False — не идти по редиректам. Профиль API разрешает только
+    api.telegram.org, а 302 уводит на core.telegram.org и блокируется
+    (curl вернул бы 000). Для YouTube/Discord редиректы нужны, умолчание True.
+    """
+    cmd = ["curl", "-4", "-s", "-w", "\n%{http_code} %{time_total}", "--max-time", str(timeout)]
+    if follow:
+        cmd.append("-L")
     if proxy:
         cmd += ["--proxy", proxy]
     cmd.append(url)
@@ -1220,15 +1237,21 @@ def _responsive(code: int) -> bool:
     return 0 < int(code) < 500
 
 
-def _inbound_port(app: str, protocol: str) -> int:
-    """Порт входящего прокси из xray.json (inbounds). 0 — нет такого/не прочитать."""
+def _xray_inbounds(app: str) -> list:
+    """Список inbounds из xray.json приложения; пусто — нет файла/не прочитать."""
     path = os.path.join(HOME, ".local", "state", app, "xray.json") if app else ""
     if not path:
-        return 0
+        return []
     cfg = _read_json(path)
     if not isinstance(cfg, dict):
-        return 0
-    for inb in cfg.get("inbounds") or []:
+        return []
+    inbounds = cfg.get("inbounds")
+    return inbounds if isinstance(inbounds, list) else []
+
+
+def _inbound_port(app: str, protocol: str) -> int:
+    """Порт входящего прокси из xray.json (inbounds). 0 — нет такого/не прочитать."""
+    for inb in _xray_inbounds(app):
         if not isinstance(inb, dict) or inb.get("protocol") != protocol:
             continue
         port = int(_num(inb.get("port")))
@@ -1237,11 +1260,25 @@ def _inbound_port(app: str, protocol: str) -> int:
     return 0
 
 
-def _proxy_port(app: str) -> int:
-    """Порт HTTP-прокси VPN для проверки Telegram API — реальный, из xray.json.
+def _telegram_api_port(app: str) -> int:
+    """Порт локального входа Bot API (тег telegram-api) из xray.json. 0 — входа нет.
 
-    Раньше обе ветки возвращали 10809 (бессмыслица): при смене порта в конфиге
-    проверка молча ходила в мёртвый порт и красила Telegram красным.
+    Порт берём из конфига, а не из константы: CLI может его сменить, и проба не
+    должна молча ходить в мёртвый порт. Нет тега — профиль не собран (старый
+    конфиг или Xray не наш), пробы по порту не будет.
+    """
+    for inb in _xray_inbounds(app):
+        if isinstance(inb, dict) and inb.get("tag") == TELEGRAM_API_TAG:
+            return int(_num(inb.get("port")))
+    return 0
+
+
+def _proxy_port(app: str) -> int:
+    """Порт HTTP-прокси VPN из xray.json (http, иначе socks, иначе 10809).
+
+    Health Bot API больше не пробует через общий HTTP-прокси: для этого есть
+    отдельный вход ``telegram-api`` (``_telegram_api_port``). Функция оставлена
+    ради совместимости: её подменяет ``tests/test_pr2_regressions.py``.
     """
     return _inbound_port(app, "http") or _inbound_port(app, "socks") or 10809
 
@@ -1524,46 +1561,82 @@ def health_items(app: str, cli: str) -> tuple[list, dict]:
                                 if not ds_code else
                                 "HTTP " + str(ds_code) + " — сервис сломан"})
 
-    # --- Telegram API и tg-ws-мост ----------------------------------------
-    # Telegram у пользователя идёт через локальный tg-ws-мост (если он поднят):
-    # тогда недоступность api.telegram.org через выход VPN ничего не значит и
-    # не должна красить health/FSM. Статус моста нужен раньше пробы.
+    # --- Telegram: фактический путь клиента --------------------------------
+    # Telegram у пользователя идёт через локальный tg-ws-мост (если он поднят).
+    # Эта строка — про клиент: куда он ходит на самом деле (`client` из
+    # `omavpn --json status`: tgws | socks5 | direct | unknown). Пробу Bot API
+    # делает отдельная строка telegram_api ниже: дублировать сеть незачем.
     running = bool(v.get("running"))
     mode = str(v.get("mode") or "")
     tg = tgwsproxy_status(tun_running=running and mode == "tun")
     tgws_on = bool(tg.get("listening"))
     tgws_working = tg.get("working")
-    use_proxy = running and mode == "proxy"
-    proxy = f"http://127.0.0.1:{_proxy_port(app)}" if use_proxy else ""
-    if tgws_on:
-        # Реальный путь Telegram — мост; api через выход VPN не пробуем
-        # (это и 10 с лишнего ждёт, и флапает по нодам).
-        tg_code = 0
+    client = str((v.get("telegram_path") or {}).get("client") or "")
+    data["telegram"] = {"client": client, "mode": mode, "tgws": tgws_on}
+    if client == "tgws":
+        tg_label = "Telegram: мост"
+    elif client == "socks5":
+        tg_label = "Telegram: VPN (fallback)"
     else:
-        tg_code, _, _ = _http("https://api.telegram.org/", 10, proxy)
-    data["telegram"] = {"code": tg_code, "proxy": bool(proxy), "mode": mode,
-                        "tgws": tgws_on}
-    via = " · через HTTP-прокси VPN" if use_proxy else (" · через туннель" if running else "")
+        tg_label = "Telegram: напрямую"
     if tgws_on and tgws_working is not True:
-        # Не подтверждаем работу по одному порту, но и не запускаем
-        # самовосстановление из-за непроверенного пути или блокировки WAN.
+        # Мост слушает, но работу не подтвердили: idle, не bad — иначе guard
+        # лечил бы неизлечимое (поведение 4.0.12 сохранено).
         tg_state = "idle"
-        tg_detail = "мост слушает, но " + str(tg.get("reason") or "работа не подтверждена")
-    elif tgws_on:
-        tg_state = "ok"
-        tg_detail = "работает через tg-ws (порт " + str(tg.get("port")) + ")"
-    elif _responsive(tg_code):
-        tg_state, tg_detail = "ok", "HTTP " + str(tg_code) + via
-    elif running:
-        # Ответ 5xx — это ответ, а не «нет ответа».
-        tg_state = "bad"
-        tg_detail = ("ответ HTTP " + str(tg_code) + via + " — сервер ошибся"
-                     if tg_code else "нет ответа" + via)
+        tg_detail = tg_label + " · " + str(tg.get("reason") or "работа моста не проверена")
+    elif client == "tgws":
+        if tgws_on:
+            tg_state, tg_detail = "ok", tg_label + " · порт " + str(tg.get("port"))
+        else:
+            tg_state, tg_detail = "idle", tg_label + " · мост не слушает"
+    elif client == "socks5":
+        tg_state = "ok" if running else "idle"
+        tg_detail = tg_label + (" · туннель поднят" if running else " · VPN выключен")
+    elif client == "direct":
+        # Прямой путь есть всегда; подтверждения из сети эта строка не даёт.
+        tg_state, tg_detail = "idle", tg_label
     else:
-        # без VPN Bot API в РФ и не должен открываться — это не поломка
-        tg_state, tg_detail = "idle", "нет ответа (нужен VPN — включится при подключении)"
-    items.append({"id": "telegram", "name": "Telegram API",
+        # Путь не определён (Telegram не запущен, правило пустое): не судим.
+        tg_state, tg_detail = "idle", tg_label + " · путь не подтверждён"
+    items.append({"id": "telegram", "name": "Telegram",
                   "state": tg_state, "detail": tg_detail})
+
+    # --- Telegram API (VPN): локальный вход Xray для api.telegram.org ------
+    # Порт живёт, только пока поднят Xray (fail-closed): нет VPN — нет входа.
+    # Порт N берём из xray.json, домен один — api.telegram.org.
+    api_port = _telegram_api_port(app)
+    api_code = 0
+    if not running:
+        api_state = "idle"
+        api_detail = "VPN выключен — профиль не слушает"
+    elif not api_port:
+        # Входа нет в xray.json: профиль собран старым CLI, а VPN ещё не
+        # перезапускали. Туннель при этом жив — это повод перезапустить, а не
+        # поломка, поэтому warn, а не bad.
+        api_state = "warn"
+        api_detail = "профиль старого образца — перезапустите VPN"
+    elif not port_open(api_port):
+        api_state = "bad"
+        api_detail = "профиль API не поднялся (порт " + str(api_port) + ")"
+    else:
+        # follow=False: 302 сам по себе — признак живого входа, а редирект на
+        # core.telegram.org профиль блокирует (получили бы 000 и ложный bad).
+        api_code, api_secs, _ = _http("https://api.telegram.org/", 10,
+                                      proxy=f"http://127.0.0.1:{api_port}",
+                                      follow=False)
+        if _ok_code(api_code) or 400 <= int(api_code) < 500:
+            # 4xx — сервер ответил: вход работает, пусть запрос и отклонён.
+            api_state = "ok"
+            api_detail = "HTTP " + str(api_code) + " · " + str(api_secs) + " с"
+        elif not api_code:
+            api_state = "bad"
+            api_detail = "нет ответа через профиль API (порт " + str(api_port) + ")"
+        else:
+            api_state = "bad"
+            api_detail = "HTTP " + str(api_code) + " — сервис ошибся (порт " + str(api_port) + ")"
+    data["telegram_api"] = {"port": api_port, "code": api_code}
+    items.append({"id": "telegram_api", "name": "Telegram API (VPN)",
+                  "state": api_state, "detail": api_detail})
 
     # --- tg-ws-proxy (статус уже снят выше) -------------------------------
     data["tgwsproxy"] = tg

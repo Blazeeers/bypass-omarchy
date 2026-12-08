@@ -29,6 +29,8 @@ __all__ = [
 ]
 
 _PATHS = ("direct", "dpi", "vpn")
+#: Клиентский путь Telegram (``telegram_path.client`` из CLI) → узел графа.
+_TELEGRAM_CLIENT_VIA = {"tgws": "tgws", "socks5": "vpn", "direct": "direct"}
 #: В режиме «весь трафик через VPN» эти адресаты идут в туннель, если он поднят.
 _ALL_MODE_TARGETS = ("youtube", "discord", "blocked", "telegram")
 #: Подписи категорий: домены одной категории в графе идут одной строкой.
@@ -437,11 +439,20 @@ def _youtube_path(state: dict, settings: dict, zapret_active: bool) -> tuple[str
     return ("dpi" if zapret_active else "direct"), "обход DPI"
 
 
-def _telegram_path(state: dict, tgws_working: bool | None = None) -> tuple[str, str]:
+def _telegram_entry(state: dict) -> dict:
+    """Запись о пути Telegram из снапшота: ``routes.telegram_path`` или ``direct.telegram``.
+
+    Обе копии кладёт status.py (одна для графа, другая для карточки); при ручном
+    снапшоте бывает только одна.
+    """
     routes = _dict(state.get("routes"))
-    current = _dict(routes.get("telegram_path")) or _dict(
+    return _dict(routes.get("telegram_path")) or _dict(
         _dict(state.get("direct")).get("telegram")
     )
+
+
+def _telegram_path(state: dict, tgws_working: bool | None = None) -> tuple[str, str]:
+    current = _telegram_entry(state)
     if entry_path(current.get("now")) == "vpn":
         if _text(current.get("source")).lower() == "socks5":
             return "vpn", "Telegram идёт через SOCKS5 (Xray/VPN)"
@@ -451,6 +462,19 @@ def _telegram_path(state: dict, tgws_working: bool | None = None) -> tuple[str, 
             return "direct", "мост tg-ws не проходит проверку Telegram"
         return "direct", "Telegram идёт напрямую (tg-ws)"
     return "direct", "нет данных о пути Telegram"
+
+
+def _telegram_client(state: dict, tgws_reason: str = "") -> tuple[str, str]:
+    """``(telegram_via, telegram_reason)`` — фактический путь клиента Telegram.
+
+    ``client`` пишет CLI по живым соединениям (``ss``): tgws | socks5 | direct.
+    Пусто или незнакомое значение — ``unknown``, а не «direct»: по догадке не
+    судим. Причина: сперва проба моста, затем источник записи (override/socks5).
+    """
+    current = _telegram_entry(state)
+    client = _text(current.get("client")).lower()
+    via = _TELEGRAM_CLIENT_VIA.get(client, "unknown")
+    return via, tgws_reason or _text(current.get("source"))
 
 
 def build_map(
@@ -479,6 +503,9 @@ def build_map(
     # None — не проверяли, тогда ведём себя как раньше (мост считается живым).
     tgws_working = tgws.get("working") if isinstance(tgws.get("working"), bool) else None
     tgws_reason = _text(tgws.get("reason"))
+    # Фактический клиентский путь Telegram (tgws | vpn | direct | unknown) —
+    # аддитивно к path/tg_path: QML-ветку Telegram это не меняет (C5).
+    telegram_via, telegram_reason = _telegram_client(snapshot, tgws_reason)
     tun_iface = _text(vpn.get("tun_iface")) or "omavpn0"
     routing_all = _text(source.get("routing_mode")).lower() == "all"
 
@@ -536,7 +563,8 @@ def build_map(
 
         Правило: для проблемных ресурсов сначала обход DPI (или свой мост —
         tg-ws для Telegram), а VPN берём лишь когда лёгкий инструмент выключен.
-        Если недоступно ничего — идём напрямую.
+        Если недоступно ничего — идём напрямую. Исключение — заблокированные:
+        их ведёт Re:filter, а он маршрутизирует через VPN, не через DPI.
         """
         # Пока идёт подбор стратегии, обход DPI остановлен намеренно: показываем
         # задуманный путь, а не «резерв», иначе граф мигал бы на VPN/напрямую.
@@ -560,11 +588,11 @@ def build_map(
                 return "dpi"
             return "vpn" if vpn_on else "direct"
         if target_id == "blocked":
-            # Заблокированные: сперва DPI, затем VPN, иначе напрямую.
+            # Заблокированные ведёт Re:filter: его маршрутизация — туннель
+            # (полиси-роутинг Re:filter), а не обход DPI. Поэтому при
+            # включённом списке путь только VPN; без туннеля — напрямую.
             if path == "direct":
                 return "direct"  # Re:filter выключен — ведём напрямую
-            if zapret_active:
-                return "dpi"
             return "vpn" if vpn_on else "direct"
         if path == "direct":
             return "direct"
@@ -774,6 +802,11 @@ def build_map(
         # ветку tg-ws тревожным цветом, когда мост жив, а Telegram недоступен.
         "tgws_working": tgws_working,
         "tgws_reason": tgws_reason,
+        # Куда ходит сам клиент Telegram (по живым соединениям, поле client из
+        # `omavpn --json status`): tgws | vpn | direct | unknown. Причина —
+        # проба моста, иначе источник записи (override/socks5/...).
+        "telegram_via": telegram_via,
+        "telegram_reason": telegram_reason,
         "vpn_mode": _text(vpn.get("mode")) or "tun",
         "vpn_server": _text(vpn.get("node_name")) or "",
         "tun_iface": tun_iface,

@@ -82,6 +82,13 @@ grep -m1 NFQWS_OPT /opt/zapret/config
 - Если `blockcheck` не находит ничего — в этой сети обход zapret невозможен,
   правильный режим `vpn`.
 
+Ручное выключение обхода не отменяется: если `zapret2.service` остановлен
+(`systemctl stop zapret2` или действие `zapret.stop` из панели), таймер
+`zapret2-strategy.timer` и автоподбор больше его не поднимают. Сервис был
+выключен до прогона — новая стратегия и привязка WAN сохраняются (в конфиг и
+кэш), но запуска нет. Вернуть обход можно только явно: `zapret.start` /
+`sudo systemctl start zapret2`.
+
 ---
 
 ## VPN не поднимается / медленный
@@ -147,6 +154,10 @@ tail -30 ~/.config/TgWsProxy/proxy.log
   `~/.config/TgWsProxy/config.json`).
 - Фото/видео не грузятся — поправь DC→IP в настройках прокси Telegram (см.
   [telegram.md](telegram.md)).
+- Бот/скрипт не достучался до `api.telegram.org` — нужен VPN: Bot API идёт через
+  встроенный вход Xray `127.0.0.1:10810` (`HTTPS_PROXY`), а он поднимается только
+  вместе с туннелем. Занятый порт виден так: `ss -ltnp | grep :10810`; health-строка
+  «Telegram API (VPN)» объясняет причину.
 
 ---
 

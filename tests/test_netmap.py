@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from omavpn_core.netmap import build_map, entry_path
 
 
@@ -68,12 +70,13 @@ def test_discord_via_vpn_is_vpn():
     assert _target(result, "discord")["path"] == "vpn"
 
 
-def test_blocked_prefers_dpi_when_zapret_on():
+def test_blocked_goes_vpn_when_zapret_and_vpn_on():
+    """Re:filter маршрутизирует заблокированные через VPN, а не через DPI."""
     result = build_map(_state(), {"youtube_via_vpn": True})
 
     blocked = _target(result, "blocked")
     assert blocked["intended"] == "vpn"
-    assert blocked["path"] == "dpi"
+    assert blocked["path"] == "vpn"
 
 
 def test_blocked_goes_vpn_when_zapret_off():
@@ -131,6 +134,74 @@ def test_entry_path_normalizes_cli_values():
     assert entry_path(None) == "direct"
 
 
+# --- telegram_via: фактический клиентский путь (аддитивно к path) ---------
+
+@pytest.mark.parametrize("client, via", [
+    ("tgws", "tgws"),
+    ("socks5", "vpn"),
+    ("direct", "direct"),
+    # Пусто и незнакомое значение — не догадка: «unknown».
+    ("", "unknown"),
+    ("weird", "unknown"),
+])
+def test_telegram_via_follows_client(client, via):
+    state = _state()
+    state["routes"]["telegram_path"] = {"client": client, "source": "socks5"}
+
+    result = build_map(state, {"youtube_via_vpn": True})
+
+    assert result["telegram_via"] == via
+
+
+def test_telegram_via_unknown_without_snapshot_path():
+    result = build_map(_state(), {})
+
+    assert result["telegram_via"] == "unknown"
+    assert result["telegram_reason"] == ""
+
+
+def test_telegram_via_does_not_change_path():
+    """Новые поля не переигрывают существующий путь Telegram."""
+    state = _state()
+    state["routes"]["telegram_path"] = {"setting": "auto", "now": "proxy",
+                                        "client": "socks5", "source": "socks5"}
+
+    result = build_map(state, {"youtube_via_vpn": True})
+
+    assert _target(result, "telegram")["path"] == "vpn"
+    assert result["telegram_via"] == "vpn"
+
+
+def test_telegram_via_falls_back_to_direct_copy():
+    """При ручном снапшоте путь бывает только в direct.telegram."""
+    state = _state(direct={"telegram": {"client": "tgws", "source": "tgws"}})
+
+    result = build_map(state, {})
+
+    assert result["telegram_via"] == "tgws"
+    assert result["telegram_reason"] == "tgws"
+
+
+def test_telegram_reason_prefers_bridge_probe():
+    state = _state(tgwsproxy={"running": True, "working": None,
+                              "reason": "прямой Telegram недоступен"})
+    state["routes"]["telegram_path"] = {"client": "tgws", "source": "tgws"}
+
+    result = build_map(state, {})
+
+    assert result["telegram_reason"] == "прямой Telegram недоступен"
+
+
+def test_telegram_reason_falls_back_to_source():
+    state = _state(tgwsproxy={"running": False})
+    state["routes"]["telegram_path"] = {"client": "direct", "source": "override"}
+
+    result = build_map(state, {})
+
+    assert result["telegram_via"] == "direct"
+    assert result["telegram_reason"] == "override"
+
+
 def test_active_profiles_listed_and_domains_not_duplicated():
     state = _state()
     state["routes"]["entries"] = [
@@ -182,10 +253,11 @@ def test_youtube_falls_back_to_direct_when_vpn_and_zapret_off():
     assert yt["path"] == "direct"
 
 
-def test_blocked_falls_back_to_dpi_when_vpn_off():
+def test_blocked_direct_when_vpn_off_even_with_zapret():
+    """Zapret активен, но заблокированные идут через Re:filter: без VPN — напрямую."""
     blocked = _target(build_map(_state_vpn_off(), {}), "blocked")
     assert blocked["intended"] == "vpn"
-    assert blocked["path"] == "dpi"
+    assert blocked["path"] == "direct"
 
 
 def test_blocked_direct_when_vpn_and_zapret_off():

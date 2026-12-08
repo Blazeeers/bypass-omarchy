@@ -1289,9 +1289,12 @@ class Api:
     # --- готовый конфиг Telegram (Ф7b, G2) --------------------------------
     #: SOCKS5 Xray по умолчанию; реальный порт берётся из снапшота.
     SOCKS_HOST = "127.0.0.1"
-    SOCKS_PORT = 10818
+    SOCKS_PORT = 10808
     TGWS_HOST = "127.0.0.1"
     TGWS_PORT = 1443
+    #: Локальный HTTP-вход Xray только для api.telegram.org (Bot API).
+    #: Живёт, пока запущен Xray: нет туннеля — нет и входа.
+    TELEGRAM_API_PORT = 10810
 
     def _tgws_settings(self) -> tuple[bool, int, str]:
         """``(running, port, secret)`` из состояния и конфига tg-ws-proxy.
@@ -1325,8 +1328,9 @@ class Api:
     def _telegram_call(self, method: str, params: dict[str, Any]) -> Any:
         """Готовый конфиг Telegram и ключ MTProto для локальной настройки.
 
-        ``telegram.config`` отдаёт режим, адреса, ссылку с маской и шаги —
-        секрет в нём не появляется. ``telegram.secret`` — явное исключение:
+        ``telegram.config`` отдаёт режим, адреса, ссылки с маской, фактический
+        путь клиента и вход Bot API; секрет в нём не появляется.
+        ``telegram.secret`` — явное исключение:
         реальный ключ и полная ``tg://proxy``-ссылка для того же пользователя.
         Чтение — без сети и без записи.
         """
@@ -1360,6 +1364,23 @@ class Api:
             socks_port = self.SOCKS_PORT
         mode = "tgws" if running else "xray"
 
+        # Фактический путь клиента пишет CLI в telegram_path (usage по ss).
+        # Поля может не быть (старый снапшот) — тогда решает лишь статус моста.
+        # В снапшоте агента путь лежит в routes.telegram_path (status.py кладёт
+        # его туда); верхний уровень проверяем на случай ручного снапшота.
+        path = snapshot.get("telegram_path")
+        if not isinstance(path, dict):
+            path = snapshot.get("routes")
+            path = path.get("telegram_path") if isinstance(path, dict) else None
+        path = path if isinstance(path, dict) else {}
+        if "client" in path:
+            client = path.get("client")
+            # `direct` — штатный путь (Telegram ходит напрямую): карточка умеет
+            # свою подпись для него, поэтому не глушим его в пусто.
+            client = client if client in ("tgws", "socks5", "direct") else ""
+        else:
+            client = "tgws" if running else ""
+
         tg_url = "tg://proxy?server={host}&port={port}".format(
             host=self.TGWS_HOST, port=tg_port
         )
@@ -1368,6 +1389,21 @@ class Api:
             # символа, чтобы человек узнал свой ключ, но не прочитал его.
             head = secret[:2] if len(secret) > 2 else ""
             tg_url += "&secret=dd" + head + secrets.MASK
+
+        # SOCKS5-ссылка без секрета: вход Xray живёт, только пока поднят VPN.
+        socks_url = "tg://socks?server={host}&port={port}".format(
+            host=self.SOCKS_HOST, port=socks_port
+        )
+        # Bot API (api.telegram.org) ходит через отдельный локальный вход Xray,
+        # а не через SOCKS5: клиенту хватает HTTPS_PROXY.
+        api_proxy = f"http://{self.SOCKS_HOST}:{self.TELEGRAM_API_PORT}"
+        api_env = f"HTTPS_PROXY={api_proxy}"
+        auto_switch_hint = (
+            "В Telegram Desktop добавьте оба прокси: MTProto {tg} первым, "
+            "SOCKS5 {socks} вторым, и включите автопереключение".format(
+                tg=tg_port, socks=socks_port
+            )
+        )
 
         instructions = [
             "Откройте Telegram Desktop → Настройки → Продвинутые → Тип подключения.",
@@ -1396,9 +1432,16 @@ class Api:
             "mode": mode,
             "socks_host": self.SOCKS_HOST,
             "socks_port": socks_port,
+            "socks_url": socks_url,
             "tg_host": self.TGWS_HOST,
             "tg_port": tg_port,
             "tg_url": tg_url,
+            # То же значение под именем, которое просит карточка клиента.
+            "mtproto_url": tg_url,
+            "client": client,
+            "api_proxy": api_proxy,
+            "api_env": api_env,
+            "auto_switch_hint": auto_switch_hint,
             "secret_configured": bool(secret),
             "tgws_running": running,
             "instructions": instructions,

@@ -537,7 +537,7 @@ class _Handler(socketserver.StreamRequestHandler):
         if mode == "telegram":
             if method == "telegram.config":
                 return {"ok": True, "mode": "xray", "secret_configured": True,
-                        "socks_host": "127.0.0.1", "socks_port": 10818,
+                        "socks_host": "127.0.0.1", "socks_port": 10808,
                         "tgws_running": False}
             if method == "telegram.secret":
                 return {"ok": True, "secret": "deadbeef"}

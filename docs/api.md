@@ -61,6 +61,37 @@ updates, jobs, net, fsm, netmap, degraded`. Секреты (ссылки `vless:
 | `youtube.via_vpn {value}`, `telegram.mode {auto|direct|proxy}`, `discord.via {zapret|vpn}` | маршруты сервисов |
 | `telegram.config` | готовый конфиг прокси (секрет маскирован) |
 
+### Telegram: конфиг клиента, путь и Bot API
+
+`telegram.config` (уровень `read_only`, секрет маскирован) отвечает
+`{ok, mode, …}`; с 4.1.0 добавлены поля для настройки клиента:
+
+| Поле | Смысл |
+|---|---|
+| `mode` | `tgws`, если поднят мост, иначе `xray` |
+| `tg_host`, `tg_port`, `tg_url` | MTProto-прокси моста (`127.0.0.1:1443`); `tg_url` — `tg://proxy` с маской секрета, прежнее имя сохранено |
+| `mtproto_url` | то же значение, что `tg_url`, под именем, которое просит карточка |
+| `socks_host`, `socks_port`, `socks_url` | вход Xray `127.0.0.1:10808` и ссылка `tg://socks` без секрета (запасной путь через VPN) |
+| `client` | фактический путь клиента по живым соединениям: `tgws`, `socks5` или пусто (неизвестен) |
+| `api_proxy`, `api_env` | локальный вход Bot API `http://127.0.0.1:10810` и готовая строка `HTTPS_PROXY=…` |
+| `auto_switch_hint` | готовая подсказка: MTProto первым, SOCKS5 вторым, автопереключение |
+| `secret_configured`, `tgws_running`, `instructions` | как раньше |
+
+`omavpn telegram status` (CLI, не RPC) печатает те же `client`, ссылки
+`mtproto`/`socks`, `api_proxy`/`api_env` и дополнительно строку
+`api.telegram.org → http://127.0.0.1:10810 (HTTPS_PROXY=…)`.
+
+В снапшоте `telegram_path` (секция `routes`, копия — в `direct.telegram`)
+появились `usage` (`tgws|socks5|""`) и `client` (`tgws|socks5|direct|unknown`) —
+по `ss`, без сети. В графе `netmap` им соответствует `telegram_via`
+(`tgws | vpn | direct | unknown`) и `telegram_reason`; это **аддитивно** к
+`tg_path`, ветка Telegram в графе не менялась, а неизвестный путь даёт
+`unknown`, не `direct`.
+
+В health две строки: `id=telegram` («Telegram») — фактический путь клиента, и
+`id=telegram_api` («Telegram API (VPN)») — ответ `api.telegram.org` через
+локальный вход Xray; без VPN она `idle`.
+
 ### Профили, сценарии, мастер, перенос
 | Метод | Назначение |
 |---|---|

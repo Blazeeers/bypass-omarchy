@@ -695,7 +695,7 @@ def test_mark_pending_apply_requires_ok_and_changed(sandbox, monkeypatch):
 def test_telegram_config_masks_secret(agent):
     """Готовый конфиг Telegram: секрет MTProto наружу целиком не уходит."""
     snapshot = state_mod.initial_state()
-    snapshot["vpn"]["socks_port"] = 10818
+    snapshot["vpn"]["socks_port"] = 10808
     snapshot["tgwsproxy"].update({"installed": True, "running": True, "port": 1443})
     state_mod.save_state(snapshot)
     tgws_dir = Path(os.environ["OMAVPN_ROOT"]) / ".config" / "TgWsProxy"
@@ -709,13 +709,54 @@ def test_telegram_config_masks_secret(agent):
     assert result["ok"] is True
     assert result["mode"] == "tgws"
     assert result["socks_host"] == "127.0.0.1"
-    assert result["socks_port"] == 10818
+    assert result["socks_port"] == 10808
     assert result["tg_url"].startswith("tg://proxy?")
     assert result["secret_configured"] is True
     assert len(result["instructions"]) >= 2
     # Секрет не отдаётся ни в каком виде; остаётся только маска.
     assert secret not in json.dumps(result, ensure_ascii=False)
     assert "secret=dd" in result["tg_url"] and "…" in result["tg_url"]
+
+
+def test_telegram_config_has_client_links_and_api_proxy(agent):
+    """Карточка получает обе ссылки, путь клиента и вход Bot API."""
+    snapshot = state_mod.initial_state()
+    snapshot["vpn"]["socks_port"] = 10808
+    snapshot["tgwsproxy"].update({"installed": True, "running": True, "port": 1443})
+    # Панель берёт путь из routes.telegram_path — так его кладёт status.py.
+    snapshot.setdefault("routes", {})["telegram_path"] = {"client": "socks5"}
+    state_mod.save_state(snapshot)
+    tgws_dir = Path(os.environ["OMAVPN_ROOT"]) / ".config" / "TgWsProxy"
+    tgws_dir.mkdir(parents=True)
+    secret = "0123456789abcdef0123456789abcdef"
+    (tgws_dir / "config.json").write_text(
+        json.dumps({"secret": secret, "port": 1443}), encoding="utf-8"
+    )
+
+    result = rpc(agent.socket_path, "telegram.config")["result"]
+
+    assert result["client"] == "socks5"
+    assert result["mtproto_url"] == result["tg_url"]
+    assert result["socks_url"] == "tg://socks?server=127.0.0.1&port=10808"
+    assert result["api_proxy"] == "http://127.0.0.1:10810"
+    assert result["api_env"] == "HTTPS_PROXY=http://127.0.0.1:10810"
+    assert "MTProto 1443" in result["auto_switch_hint"]
+    assert "SOCKS5 10808" in result["auto_switch_hint"]
+    # Полного секрета нет ни в одной ссылке, в том числе в новой mtproto_url.
+    assert secret not in json.dumps(result, ensure_ascii=False)
+    assert result["mtproto_url"].count(secret[:2]) == 1
+
+
+def test_telegram_config_keeps_direct_client(agent):
+    """`client="direct"` доходит до карточки как есть, а не глушится в пусто."""
+    snapshot = state_mod.initial_state()
+    snapshot.setdefault("routes", {})["telegram_path"] = {"client": "direct"}
+    state_mod.save_state(snapshot)
+
+    result = rpc(agent.socket_path, "telegram.config")["result"]
+
+    assert result["ok"] is True
+    assert result["client"] == "direct"
 
 
 def test_telegram_config_falls_back_to_socks5(agent):
@@ -725,6 +766,9 @@ def test_telegram_config_falls_back_to_socks5(agent):
     assert result["mode"] == "xray"
     assert result["secret_configured"] is False
     assert result["tg_url"].startswith("tg://proxy?")
+    # Снапшота о пути нет, мост не запущен — клиент не определён.
+    assert result["client"] == ""
+    assert result["socks_url"] == "tg://socks?server=127.0.0.1&port=10808"
     assert any("SOCKS5" in line for line in result["instructions"])
 
 

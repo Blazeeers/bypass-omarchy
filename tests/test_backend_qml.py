@@ -12,6 +12,23 @@ import pytest
 
 
 BACKEND = Path(__file__).resolve().parents[1] / "shell-plugin/bypass-status/components/Backend.qml"
+TELEGRAM_CARD = (Path(__file__).resolve().parents[1]
+                 / "shell-plugin/bypass-status/components/TelegramCard.qml")
+
+
+def test_telegram_rpc_method_names_are_unchanged_and_generic():
+    """Карточка зовёт те же «telegram.config»/«telegram.secret».
+
+    Backend.invoke передаёт метод как есть: списка разрешённых методов в QML
+    нет, поэтому новые поля ответа не требуют правок транспорта.
+    """
+    card = TELEGRAM_CARD.read_text(encoding="utf-8")
+    for method in ("telegram.config", "telegram.secret"):
+        assert f'Backend.invoke("{method}"' in card, f"карточка не зовёт {method}"
+    backend = BACKEND.read_text(encoding="utf-8")
+    assert "function invoke(method, params, callback)" in backend
+    for method in ("telegram.config", "telegram.secret"):
+        assert f'"{method}"' not in backend, f"Backend.qml знает про {method}"
 
 
 @pytest.fixture

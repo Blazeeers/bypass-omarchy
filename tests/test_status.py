@@ -309,3 +309,60 @@ def test_missing_scripts_are_degraded(monkeypatch):
     assert "vpn_cli" in result["degraded"]
     assert result["vpn"]["mode"] == "tun"
     assert result["refilter"]["enabled"] is True
+
+
+# --- telegram_path: новые поля доезжают без срезки -------------------------
+
+def test_telegram_path_client_and_usage_pass_through(monkeypatch):
+    """``usage``/``client`` из CLI попадают в routes и direct как есть."""
+    status = dict(OMAVPN_STATUS)
+    status["telegram_path"] = {
+        "setting": "auto", "now": "proxy", "direct_ok": False,
+        "probed": True, "ts": 1796490000, "source": "socks5",
+        "usage": "socks5", "client": "socks5",
+    }
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        _fake_run(
+            {
+                "--json": BYPASS,
+                "--json status": status,
+                "--json route list": ROUTES,
+                "--json refilter status": REFILTER,
+            }
+        ),
+    )
+
+    result = status_mod.collect_state({}, scripts=_paths(), now=1796500400.0)
+
+    assert result["degraded"] == []
+    routes_path = result["routes"]["telegram_path"]
+    assert routes_path["client"] == "socks5"
+    assert routes_path["usage"] == "socks5"
+    assert routes_path["now"] == "proxy"
+    # Вторая копия (для карточки Telegram) — тот же словарь целиком.
+    assert result["direct"]["telegram"]["client"] == "socks5"
+    assert result["direct"]["telegram"]["usage"] == "socks5"
+
+
+def test_telegram_path_missing_or_broken_status_is_safe(monkeypatch):
+    """Пустой и битый ``--json status`` не роняют сбор и не выдумывают поля."""
+    for payload in ({}, "<html>error</html>"):
+        def runner(command, **kwargs):
+            args = [str(part) for part in command]
+            if " ".join(args[1:]) == "--json status":
+                stdout = payload if isinstance(payload, str) else json.dumps(payload)
+            else:
+                table = {"--json": BYPASS, "--json route list": ROUTES,
+                         "--json refilter status": REFILTER}
+                stdout = json.dumps(table[" ".join(args[1:])], ensure_ascii=False)
+            return SimpleNamespace(returncode=0, stdout=stdout, stderr="")
+
+        monkeypatch.setattr(subprocess, "run", runner)
+
+        result = status_mod.collect_state({}, scripts=_paths(), now=1.0)
+
+        assert result["routes"]["telegram_path"] == {}
+        assert result["direct"]["telegram"] == {}
+        assert isinstance(result["vpn"], dict)
