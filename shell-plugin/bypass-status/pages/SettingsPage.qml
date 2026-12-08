@@ -53,6 +53,9 @@ Item {
   property string transferText: ""
   property bool transferBusy: false
   property var transferReport: null
+  // Экспорт с адресом подписки: это ключ доступа, поэтому только явным
+  // тумблером и с предупреждением рядом.
+  property bool transferSecrets: false
   // Предпросмотр импорта: разбор на клиенте до записи и подтверждение.
   property bool importConfirm: false
   property var importPreview: null
@@ -462,7 +465,7 @@ Item {
         version: 1,
         app: "omavpn",
         exported_at: Math.floor(Date.now() / 1000),
-        secrets_included: false,
+        secrets_included: root.transferSecrets,
         settings: root.currentSettings()
       }
       root.setTransferText(JSON.stringify(sample, null, 2))
@@ -470,7 +473,8 @@ Item {
       return
     }
     root.transferBusy = true
-    Backend.invoke("transfer.export", {}, function(result, error) {
+    Backend.invoke("transfer.export", { include_secrets: root.transferSecrets },
+                   function(result, error) {
       root.transferBusy = false
       if (error) {
         root.notice = error
@@ -478,10 +482,19 @@ Item {
       }
       if (result && result.ok === false) {
         root.notice = String(result.error || "экспорт не удался")
+          + (result.hint ? " — " + String(result.hint) : "")
         return
       }
       root.setTransferText(JSON.stringify(result, null, 2))
       root.notice = "экспорт готов: скопируйте текст или сохраните в файл"
+      if (result && result.secrets_included === true) {
+        root.notice += "; в файле адрес подписки — это ключ доступа, "
+          + "храните его как секрет"
+      }
+      var warnings = (result && Array.isArray(result.warnings)) ? result.warnings : []
+      if (warnings.length > 0) {
+        root.notice += "; " + warnings.join("; ")
+      }
     })
   }
 
@@ -892,14 +905,28 @@ Item {
 
       Text {
         width: parent.width
-        text: "Экспорт без секретов: адрес подписки в файл не попадает. "
-          + "Импорт сначала показывает список ключей, пишет только после "
-          + "подтверждения и делает бэкап перед записью."
+        text: "Без тумблера адрес подписки в файл не попадает. Импорт сначала "
+          + "показывает список ключей, пишет только после подтверждения и "
+          + "делает бэкап перед записью."
         textFormat: Text.PlainText
         color: root.dim
         font.family: root.fontFamily
         font.pixelSize: Style.font.caption
         wrapMode: Text.WordWrap
+      }
+
+      SettingRow {
+        width: parent.width
+        title: "Включить адрес подписки"
+        subtitle: root.transferSecrets
+          ? "Файл содержит ключ доступа — храните и передавайте его как секрет"
+          : "Подписка останется на этом устройстве"
+        toggle: true
+        checked: root.transferSecrets
+        foreground: root.fg
+        accent: root.accent
+        muted: root.muted
+        onChanged: function(value) { root.transferSecrets = value === true }
       }
 
       TextArea {

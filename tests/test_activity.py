@@ -148,3 +148,53 @@ def test_skipped_heal_messages_are_not_heals(sandbox):
 
     assert {row["kind"] for row in rows} == {"guard"}
     assert history.summary(activity=rows, hours=24, now=moment)["heals"] == 0
+
+
+def test_other_no_action_vpn_lines_are_guard(sandbox):
+    """«Остаётся VPN» и «VPN не поднять» — наблюдения, не восстановления."""
+    from omavpn_core import paths
+
+    moment = time.time()
+    guard_dir = paths.state_dir().parent / "omavpn-guard"
+    guard_dir.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(moment - 60))
+    (guard_dir / "guard.log").write_text(
+        "\n".join(
+            [
+                f"{stamp} возврат YouTube: обход пока не пропускает — остаётся VPN",
+                f"{stamp} возврат YouTube: прямой путь не проверен — остаётся VPN",
+                f"{stamp} крайняя мера (оверрайд в VPN) недоступна: VPN не поднять",
+                f"{stamp} VPN не поднимается",
+                f"{stamp} VPN-шаги пропущены: (нет cap_net_admin/sing-box)",
+                f"{stamp} tg-ws-proxy не ожил — проверю через VPN",
+                f"{stamp} перебор не помог — пробую VPN",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    rows = ActivityJournal(clock=lambda: moment).collect()
+
+    assert rows
+    assert {row["kind"] for row in rows} == {"guard"}
+
+
+def test_successful_rescan_is_a_heal(sandbox):
+    """«Помог перебор стратегий» — лечение, хотя слова «VPN» в строке нет."""
+    from omavpn_core import history, paths
+
+    moment = time.time()
+    guard_dir = paths.state_dir().parent / "omavpn-guard"
+    guard_dir.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(moment - 60))
+    (guard_dir / "guard.log").write_text(
+        f"{stamp} помог перебор стратегий\n"
+        f"{stamp} помогла нода 3\n",
+        encoding="utf-8",
+    )
+
+    rows = ActivityJournal(clock=lambda: moment).collect()
+
+    assert {row["kind"] for row in rows} == {"heal"}
+    assert history.summary(activity=rows, hours=24, now=moment)["heals"] == 2

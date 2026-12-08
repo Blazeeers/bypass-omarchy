@@ -681,3 +681,82 @@ def test_import_disabled_process_only_is_stored_without_route(sandbox):
     assert saved["process_only"] is True and saved["enabled"] is False
     assert report["routes_applied"] == []
     assert not paths.route_overrides_path().exists()
+
+
+def test_import_mixed_profile_list_does_not_partially_replace(sandbox):
+    """Один битый элемент отменяет всё поле: частичный список стёр бы остальных."""
+    good = {
+        "id": "office",
+        "name": "Office",
+        "kind": "game",
+        "path": "direct",
+        "domains": ["example.com"],
+        "enabled": True,
+    }
+    _saved({"profiles": [good]})
+    _write_overrides(
+        {"example.com": {"path": "direct", "reason": "profile:office", "ts": 1}}
+    )
+    second = {
+        "id": "twitch",
+        "name": "Twitch",
+        "kind": "stream",
+        "path": "proxy",
+        "domains": ["twitch.tv"],
+        "enabled": False,
+    }
+
+    report = transfer.import_settings(
+        config.load_settings().data,
+        {"version": 1, "app": "omavpn", "settings": {"profiles": [second, {}]}},
+        root=sandbox,
+    )
+
+    assert report["ok"] is True
+    assert report["applied"] == []
+    assert "profiles" in report["skipped"]
+    assert "профиль #2" in report["skipped_reasons"]["profiles"]
+    assert [item["id"] for item in config.load_settings().data["profiles"]] == ["office"]
+    assert set(_overrides()) == {"example.com"}
+
+
+def test_export_with_corrupt_subscription_reports_warning(sandbox):
+    """Нечитаемая подписка не отменяет экспорт остальных настроек."""
+    _saved({"mtu": 1400})
+    subscription = paths.subscription_path()
+    subscription.parent.mkdir(parents=True, exist_ok=True)
+    subscription.write_bytes(b"https://example.invalid/\xff\xfe")
+
+    payload = transfer.export(
+        config.load_settings().data, include_secrets=True, root=sandbox
+    )
+
+    assert payload["secrets_included"] is True
+    assert "subscription_url" not in payload["settings"]
+    assert payload["settings"]["mtu"] == 1400
+    assert payload["warnings"] and "не в UTF-8" in payload["warnings"][0]
+
+
+def test_import_with_secrets_repairs_corrupt_subscription(sandbox):
+    """Валидный URL из файла переноса чинит испорченный файл подписки."""
+    _saved({})
+    subscription = paths.subscription_path()
+    subscription.parent.mkdir(parents=True, exist_ok=True)
+    subscription.write_bytes(b"\xff\xfe broken")
+
+    report = transfer.import_settings(
+        config.load_settings().data,
+        {
+            "version": 1,
+            "app": "omavpn",
+            "secrets_included": True,
+            "settings": {"subscription_url": "https://example.invalid/demo"},
+        },
+        root=sandbox,
+    )
+
+    assert report["ok"] is True
+    assert "subscription_url" in report["applied"]
+    assert subscription.read_text(encoding="utf-8").strip() == (
+        "https://example.invalid/demo"
+    )

@@ -103,3 +103,14 @@ def test_settings_import_reports_pending_apply():
     assert "pending_apply" in block
     assert "requires_restart" in block
     assert "при перезапуске VPN" in block
+
+
+def test_settings_export_can_include_subscription_behind_toggle():
+    text = _text("pages/SettingsPage.qml")
+    block = _function_block(text, "function exportSettings")
+    assert "include_secrets: root.transferSecrets" in block
+    assert "warnings" in block
+    assert 'title: "Включить адрес подписки"' in text
+    assert "property bool transferSecrets" in text
+    # Тумблер включён по умолчанию не должен быть: это ключ доступа.
+    assert "property bool transferSecrets: false" in text

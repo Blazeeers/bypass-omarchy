@@ -603,6 +603,15 @@ def subscription_get(*, root: str | os.PathLike[str] | None = None) -> dict[str,
         text = file_path.read_text(encoding="utf-8").strip()
     except FileNotFoundError:
         return {"ok": True, "url": "", "file": str(file_path), "source": ""}
+    except UnicodeDecodeError as exc:
+        # Битая кодировка — такая же порча, как нечитаемый файл: не роняем
+        # экспорт настроек, а честно сообщаем, что подписки нет.
+        return {
+            "ok": False,
+            "url": "",
+            "file": str(file_path),
+            "error": f"файл подписки не в UTF-8: {exc}",
+        }
     except OSError as exc:
         return {"ok": False, "url": "", "file": str(file_path), "error": f"не читается: {exc}"}
     return {"ok": True, "url": text, "file": str(file_path), "source": "file" if text else ""}
@@ -633,6 +642,10 @@ def subscription_set(
     try:
         previous = file_path.read_text(encoding="utf-8").strip()
     except FileNotFoundError:
+        previous = ""
+    except UnicodeDecodeError:
+        # Файл был испорчен (не UTF-8): валидный URL из файла переноса его
+        # чинит, а не блокирует импорт. «changed» будет True, как и должно.
         previous = ""
     except OSError as exc:
         return {"ok": False, "error": f"не читается файл подписки: {exc}"}
