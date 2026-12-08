@@ -795,13 +795,14 @@ def _system_bin() -> Path:
     return Path(os.environ.get("OMAVPN_SYSTEM_BIN", "").strip() or _SYSTEM_BIN_DEFAULT)
 
 
-def _xray_manual_reason(system_xray: Path) -> str:
-    """Почему обновление xray-core из агента невозможно: ядро root-owned."""
-    return (
-        f"ядро root-owned ({system_xray}): обнови вручную "
-        "`sudo ./install.sh` из свежего репозитория — запись "
-        "пользовательской копии на работу не повлияет"
-    )
+#: Что обязано лежать рядом с бинарником Xray: без гео-баз конфиг с
+#: ``geosite:category-ru`` не проходит проверку. Ставим комплект целиком.
+_XRAY_ASSETS = ("geosite.dat", "geoip.dat")
+#: Ядро обновляется на диске, но работающий процесс остаётся прежним: VPN не
+#: перезапускаем (это оборвало бы трафик без спроса), о чём и говорим честно.
+XRAY_RESTART_NOTE = (
+    "Установлено; работающий VPN использует прежнее ядро до перезапуска"
+)
 
 
 def _work_dir(root: str | os.PathLike[str] | None) -> Path:
@@ -977,7 +978,7 @@ def _update_lock(
         handle.close()
 
 
-def _install_file(source: Path, target: Path) -> None:
+def _install_file(source: Path, target: Path, mode: int = 0o755) -> None:
     """Поставить файл атомарно: старый бинарь не пропадает до успешной копии."""
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=f".{target.name}.", dir=str(target.parent))
@@ -985,7 +986,7 @@ def _install_file(source: Path, target: Path) -> None:
     try:
         shutil.copy2(source, tmp)
         try:
-            os.chmod(tmp, 0o755)
+            os.chmod(tmp, mode)
         except OSError:
             pass
         os.replace(tmp, target)
@@ -1014,22 +1015,29 @@ def _default_installer(
         # контракта — manual-отказ, а не вторая реализация обновления.
         raise UpdateError(TGWS_MANUAL_REASON)
     if name == "xray-core":
-        system_xray = _system_bin() / "xray"
-        if system_xray.is_file():
-            # bin/omavpn запускает root-owned SYSTEM_BIN/xray, если он есть
-            # (bin/omavpn:_preferred_bin). Запись в share/bin обновила бы
-            # только теневую копию: панель сказала бы «обновлено», а работало
-            # бы прежнее ядро. Честный manual-отказ, как у tgws.
-            return {"ok": False, "manual": True,
-                    "error": _xray_manual_reason(system_xray)}
+        # Полный комплект обязателен: бинарник без geosite/geoip валит проверку
+        # конфига, а частичная установка (новый xray + старые базы) — смесь
+        # версий. Поэтому сначала проверяем архив, цели не трогаем до этого.
         staging = Path(tempfile.mkdtemp(prefix="omavpn-xray-", dir=str(_work_dir(root))))
+        wanted = ("xray", *_XRAY_ASSETS)
         try:
             with zipfile.ZipFile(artifact) as archive:
                 _safe_members_zip(archive, staging)
-            found = next((path for path in staging.rglob("xray") if path.is_file()), None)
-            if found is None:
-                raise UpdateError("в архиве нет бинарника xray")
-            _install_file(found, share / "bin" / "xray")
+            found: dict[str, Path] = {}
+            for path in sorted(staging.rglob("*")):
+                if path.is_file() and path.name in wanted and path.name not in found:
+                    found[path.name] = path
+            missing = [asset for asset in wanted if asset not in found]
+            if missing:
+                raise UpdateError(
+                    "в архиве Xray нет полного комплекта: нет "
+                    + ", ".join(missing)
+                    + " — установка отменена"
+                )
+            target = share / "bin"
+            _install_file(found["xray"], target / "xray", mode=0o755)
+            for asset in _XRAY_ASSETS:
+                _install_file(found[asset], target / asset, mode=0o644)
         finally:
             shutil.rmtree(staging, ignore_errors=True)
         return {"ok": True, "version": ""}
@@ -1197,12 +1205,13 @@ def _default_verify(
     """Проверка запуска после установки: бинарь отвечает, пакет импортируется."""
     share = _share_dir(root)
     if name == "xray-core":
-        if (_system_bin() / "xray").is_file():
-            # Рабочее ядро root-owned. Теневая копия в share/bin запускается
-            # только при его отсутствии — успех по ней был бы ложным.
-            return False
+        # Проверяем именно рабочий путь (bin/omavpn предпочитает
+        # пользовательскую копию): корневая копия рядом не участвует, её
+        # наличие не делает проверку ложной.
         binary = share / "bin" / "xray"
-        return _binary_answers(binary, ["version"])
+        if not _binary_answers(binary, ["version"]):
+            return False
+        return all((share / "bin" / asset).is_file() for asset in _XRAY_ASSETS)
     if name == "tgws":
         # Проверять share/bin бессмысленно: рабочий путь другой. Агент этот
         # компонент не обновляет (TGWS_MANUAL_REASON), поэтому «успех» здесь
@@ -1241,6 +1250,87 @@ def _binary_answers(binary: Path, args: list[str]) -> bool:
     return done.returncode == 0
 
 
+def _binary_version(binary: Path) -> str:
+    """Версия из ``<бинарь> version``: первое число с точками.
+
+    ``Xray 26.11.9 (…)`` → ``26.11.9``: в снимке версий должно лежать
+    разбираемое число, иначе :func:`_is_outdated` видит «неизвестно» и
+    компонент никогда не считается устаревшим. Пусто — бинарь не ответил.
+    """
+    if not binary.is_file() or not os.access(binary, os.X_OK):
+        return ""
+    try:
+        done = subprocess.run(
+            [str(binary), "version"],
+            capture_output=True,
+            text=True,
+            timeout=_VERIFY_TIMEOUT,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    text = (done.stdout or "").strip() or (done.stderr or "").strip()
+    first = next((line.strip() for line in text.splitlines() if line.strip()), "")
+    match = re.search(r"\d+(?:\.\d+)+", first)
+    return match.group(0) if match else ""
+
+
+def _record_xray_version(
+    version: str,
+    root: str | os.PathLike[str] | None = None,
+) -> None:
+    """Записать фактическую версию Xray в снимок и кэши проверки.
+
+    ``<state>/versions.json`` — источник :func:`installed_versions` и панели;
+    ``<state>/updates.json`` — кэш проверки; ``<cache>/updater.json`` — кэш
+    CLI-таймера (его панель читает, когда канонического кэша нет). Меняем
+    только поле xray: адреса/хеши и строки других компонентов остаются как
+    были. Кэшей, которых нет, не создаём — проверка обновлений сделает это
+    сама. Сбой записи пробрасывается: вызывающий решает, как о нём сказать.
+    """
+    version = str(version or "").strip()
+    if not version:
+        return
+
+    snapshot = paths.ensure_dir(paths.state_dir(root)) / "versions.json"
+    versions = _versions_file(snapshot)
+    legacy_key = "xray" in versions
+    if versions.get("xray-core") != version or (
+        legacy_key and versions.get("xray") != version
+    ):
+        versions["xray-core"] = version
+        if legacy_key:
+            versions["xray"] = version
+        store.save_json(snapshot, versions)
+
+    cache = cache_path(root)
+    data = store.load_json(cache, default=None).data
+    if isinstance(data, dict) and isinstance(data.get("components"), dict):
+        entry = data["components"].get("xray-core")
+        if not isinstance(entry, dict):
+            entry = {}
+            data["components"]["xray-core"] = entry
+        # Установили из этого кэша — компонент актуален; ошибка прошлой
+        # проверки больше не про него.
+        entry["installed"] = version
+        entry["outdated"] = False
+        entry["update"] = False
+        entry.pop("error", None)
+        data["outdated"] = [
+            name for name in data.get("outdated") or [] if name != "xray-core"
+        ]
+        store.save_json(cache, data)
+
+    cli_cache = _cli_cache_path(root)
+    cli = store.load_json(cli_cache, default=None).data
+    if isinstance(cli, dict) and isinstance(cli.get("updates"), dict):
+        item = cli["updates"].get("xray")
+        if isinstance(item, dict):
+            item["installed"] = version
+            item["update"] = _is_outdated(version, str(item.get("pinned") or ""))
+            item.pop("error", None)
+            store.save_json(cli_cache, cli)
+
+
 def _component_targets(
     name: str,
     root: str | os.PathLike[str] | None,
@@ -1255,7 +1345,12 @@ def _component_targets(
     if name == "tgws":
         return [share / "bin" / "tg-ws-proxy"]
     if name == "xray-core":
-        return [share / "bin" / "xray"]
+        # Комплект: бинарник и обе гео-базы. Откат обязан вернуть каждый файл
+        # к прежнему виду — или удалить его, если раньше его не было.
+        return [
+            share / "bin" / "xray",
+            *(share / "bin" / asset for asset in _XRAY_ASSETS),
+        ]
     if name == "zapret":
         return [share / "zapret"]
     if name == "program":
@@ -1267,8 +1362,9 @@ def _component_targets(
         # «новый CLI + старый пакет» вместо прежней установки.
         # Root-копия $SYS_BIN/omavpn сюда НЕ входит: она root-owned, апдейтер
         # её не меняет и откатить не может. bin/omavpn предпочитает именно её,
-        # поэтому после отката человек обязан запустить sudo ./install.sh —
-        # об этом говорит и текст сообщения об откате.
+        # поэтому после отката человек обязан запустить ./install.sh (root он
+        # запросит сам, только для своей части) — об этом говорит и текст
+        # сообщения об откате.
         return [
             home / ".local" / "lib" / "omavpn_core",
             home / ".local" / "bin" / "omavpn",
@@ -1601,16 +1697,6 @@ def _update_component_locked(
         # До url/кэша/скачивания/бэкапа/записи: ложный успех недопустим.
         return _failure(name, TGWS_MANUAL_REASON, manual=True)
 
-    if name == "xray-core" and installer is None:
-        # Та же причина, что у tgws, и тоже ДО скачивания: при root-копии
-        # ядра запись в share/bin ничего не изменит, а артефакт и бэкап были
-        # бы напрасной работой с ложным «обновлено» в панели.
-        # Только штатный путь: подменённый установщик (тесты, внешние вызовы)
-        # сам отвечает за запись, иначе не проверить бэкап и откат.
-        system_xray = _system_bin() / "xray"
-        if system_xray.is_file():
-            return _failure(name, _xray_manual_reason(system_xray), manual=True)
-
     if name == "program" and installer is None:
         script = _project_root() / "install.sh"
         if not script.is_file():
@@ -1731,6 +1817,21 @@ def _update_component_locked(
         "rolled_back": [],
         "errors": {},
     }
+    messages: list[str] = []
+    if name == "xray-core":
+        # Версию берём у фактически установленного файла, а не из тега: тег и
+        # сборка могут расходиться. Сбой записи метаданных не делает установку
+        # неудачной (ядро уже на диске и отвечает), но и молчать о нём нельзя.
+        try:
+            version = _binary_version(_share_dir(root) / "bin" / "xray")
+            _record_xray_version(version, root)
+            if not version:
+                messages.append("версия xray не прочиталась — снимок версий не обновлён")
+        except Exception as exc:  # noqa: BLE001 - метаданные не условие установки
+            messages.append(f"версия xray не записана: {type(exc).__name__}: {exc}")
+        messages.append(XRAY_RESTART_NOTE)
+    if messages:
+        result["messages"] = messages
     if name == "program":
         # install.sh уже зовёт zapret2-установщик; агент второй раз его не
         # запускает, только читает состояние. Провал zapret2 не делает
@@ -1767,7 +1868,7 @@ def _rollback(
             # молчаливая смесь версий.
             reason += (
                 f"; root-копия в {_system_bin()} не откатывается — "
-                "после отката запусти sudo ./install.sh"
+                "после отката запусти ./install.sh (root он запросит сам)"
             )
     return _failure(name, reason, rolled_back=rolled)
 

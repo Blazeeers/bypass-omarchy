@@ -1277,18 +1277,26 @@ def _plugin_version() -> str:
 def versions_item() -> dict:
     """Сверка копий, которые обновляются врозь: CLI, ядро, программа и плагин.
 
-    root-копия обновляется install.sh под sudo, пользовательская — апдейтером;
-    ядро в SYSTEM_BIN — приоритетный путь bin/omavpn, а share/bin/xray — тень.
+    Рабочее ядро выбирается той же логикой, что у ``bin/omavpn._preferred_bin``:
+    пользовательский ``~/.local/share/omavpn/bin/xray``, если он существует и
+    исполняем; иначе ``SYSTEM_BIN/xray``, если исполняем; иначе ядра нет.
+    Наличие файла без ``X_OK`` рабочим ядром не считается: такой xray не
+    запустится, и статус не должен называть его выбранным. В ``detail`` — путь
+    фактически выбранного бинарника и его версия.
+
+    Legacy root-копия — не рассинхрон. Если рабочим выбран пользовательский
+    бинарник, про неё говорим нейтрально; если пришлось взять системную,
+    прямо объясняем почему (пользовательская копия не исполняема). Сверка CLI
+    и «программа против плагина» остаётся: их по-прежнему обновляют врозь.
 
     Рассинхрон здесь не ломает обход, поэтому state не бывает ни ``bad``, ни
-    ``warn``. Оба состояния участвуют в вердикте: ``health_items()`` даёт
-    ``verdict="warn"`` → :func:`health_level` → ``degraded``, а супервизор
-    лечит на ``down``/``degraded``. Штатный дрейф (root-копия отстала после
-    обновления апдейтером) запускал бы оздоровление зря, поэтому расхождение
-    нейтрально — ``idle``, а что именно разошлось, видно в ``detail``.
+    ``warn``: ``health_items()`` даёт ``verdict="warn"`` → :func:`health_level`
+    → ``degraded``, а супервизор лечил бы штатный дрейф. «Сверять нечего»
+    пишем только если не нашлось ни одной проверяемой копии.
     """
     diffs: list[str] = []
     checked: list[str] = []
+    notes: list[str] = []
 
     local_cli = os.path.join(HOME, ".local", "bin", "omavpn")
     system_cli = os.path.join(SYSTEM_BIN, "omavpn")
@@ -1301,15 +1309,31 @@ def versions_item() -> dict:
         if not same:
             diffs.append("CLI: root-копия ≠ ~/.local/bin/omavpn")
 
+    def _runnable(path: str) -> bool:
+        return os.path.isfile(path) and os.access(path, os.X_OK)
+
     user_xray = os.path.join(HOME, ".local", "share", "omavpn", "bin", "xray")
     system_xray = os.path.join(SYSTEM_BIN, "xray")
-    user_xray_ver = _version_line(user_xray)
-    system_xray_ver = _version_line(system_xray)
-    if user_xray_ver and system_xray_ver:
-        checked.append("ядро")
-        if user_xray_ver != system_xray_ver:
-            diffs.append("ядро: root «" + system_xray_ver + "» ≠ local «"
-                         + user_xray_ver + "»")
+    user_runs = _runnable(user_xray)
+    system_runs = _runnable(system_xray)
+    kernel = user_xray if user_runs else system_xray if system_runs else ""
+    if kernel:
+        kernel_ver = _version_line(kernel)
+        if kernel_ver:
+            checked.append("ядро")
+        notes.append("ядро: " + kernel
+                     + (" (" + kernel_ver + ")" if kernel_ver else " — не отвечает"))
+        if user_runs:
+            if os.path.isfile(system_xray):
+                notes.append("root-копия " + system_xray + " не используется")
+        elif os.path.isfile(user_xray):
+            notes.append("пользовательская копия " + user_xray
+                         + " не исполняема — используется root-копия")
+        else:
+            notes.append("пользовательской копии нет — используется root-копия")
+    elif os.path.isfile(user_xray) or os.path.isfile(system_xray):
+        notes.append("ядро: ни одна копия xray не исполняема (" + user_xray
+                     + ", " + system_xray + ")")
 
     program_ver = _program_version()
     plugin_ver = _plugin_version()
@@ -1321,12 +1345,22 @@ def versions_item() -> dict:
 
     if diffs:
         return {"id": "versions", "name": "Версии", "state": "idle",
-                "detail": "; ".join(diffs)}
+                "detail": "; ".join(diffs + notes)}
     if not checked:
+        # Отдельной подписи о ядре мало: сверять нечего, но и не поломка.
+        detail = "сверять нечего: нет root-копии, ядра или плагина"
+        if notes:
+            detail = "; ".join(notes) + ". " + detail
         return {"id": "versions", "name": "Версии", "state": "idle",
-                "detail": "сверять нечего: нет root-копии, ядра или плагина"}
+                "detail": detail}
+    # «Совпадают» — только про сравнения копий; путь ядра и его версия — в notes.
+    compared = [name for name in checked if name != "ядро"]
+    parts: list[str] = []
+    if compared:
+        parts.append(", ".join(compared) + ": совпадают")
+    parts.extend(notes)
     return {"id": "versions", "name": "Версии", "state": "ok",
-            "detail": ", ".join(checked) + ": совпадают"}
+            "detail": "; ".join(parts)}
 
 
 def health_items(app: str, cli: str) -> tuple[list, dict]:

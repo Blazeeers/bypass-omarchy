@@ -74,11 +74,13 @@
 
 | Что ставится от root | Зачем |
 |---|---|
-| копии `omavpn`, `xray`, `sing-box` — `root:root 0755` в `/usr/local/libexec/omavpn` | движки и CLI, которые нельзя подменить из домашнего каталога |
+| копии `omavpn` и `sing-box` — `root:root 0755` в `/usr/local/libexec/omavpn` | CLI и движок TUN, которые нельзя подменить из домашнего каталога |
 | `setcap cap_net_admin,cap_net_raw+ep` на `/usr/local/libexec/omavpn/sing-box`; с пользовательского `~/.local/share/omavpn/bin/sing-box` caps снимаются | поднять TUN-туннель |
 | `/etc/NetworkManager/dispatcher.d/95-omavpn-net` (root:root 0755) | пересобрать TUN после смены сети |
 | `/usr/lib/systemd/system-sleep/omavpn-net` (root:root 0755) | пересобрать TUN после выхода из сна |
 | `/etc/polkit-1/rules.d/49-omavpn.rules` | не спрашивать пароль при перезапуске VPN (только `omavpn0` и `resolve1.*`) |
+
+**Xray запускается из пользовательского каталога** — `~/.local/share/omavpn/bin/xray` вместе с `geosite.dat` и `geoip.dat`. Root-копия ядра не создаётся, а оставшаяся от прежних установок `/usr/local/libexec/omavpn/xray` удаляется установщиком (только если пользовательский комплект на месте). Панель обновляет ядро прямо в этом каталоге; после такого обновления работающий VPN продолжает использовать прежнее ядро до перезапуска.
 
 Хуки и polkit-правило в домашний каталог не пишут — только в journal (`journalctl -t omavpn-net`).
 

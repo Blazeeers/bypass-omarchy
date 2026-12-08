@@ -12,12 +12,23 @@ set -uo pipefail
 HOME_DIR="${HOME:?}"
 RUNTIME="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 MARK="$RUNTIME/omavpn-net.last"
-SBLOG="$HOME_DIR/.local/state/omavpn/singbox.log"
-OMAVPN=/usr/local/libexec/omavpn/omavpn
-[ -x "$OMAVPN" ] || OMAVPN="$HOME_DIR/.local/bin/omavpn"
+# OMAVPN_ROOT (песочница) сдвигает все файлы CLI: состояние и CLI ищем там же,
+# иначе worker читал бы настоящий $HOME, а перезапускал копию из песочницы.
+BASE="${OMAVPN_ROOT:-$HOME_DIR}"
+SYS_BIN="${OMAVPN_SYSTEM_BIN:-/usr/local/libexec/omavpn}"
+SBLOG="$BASE/.local/state/omavpn/singbox.log"
+# Рабочий CLI — пользовательский: его обновляет панель. Root-копия — fallback
+# для установок, где пользовательского бинарника нет.
+OMAVPN="$BASE/.local/bin/omavpn"
+[ -x "$OMAVPN" ] || OMAVPN="$SYS_BIN/omavpn"
 PROBE="https://www.cloudflare.com/cdn-cgi/trace"
 
 log() { logger -t omavpn-net -- "$*" 2>/dev/null || true; }
+
+if [ ! -x "$OMAVPN" ]; then
+  log "CLI не найден: $BASE/.local/bin/omavpn и $SYS_BIN/omavpn — не восстанавливаю"
+  exit 0
+fi
 
 now=$(date +%s)
 log "старт: пересборка TUN после события сети/сна"
@@ -38,7 +49,7 @@ fi
 # обычном переподключении Wi-Fi, а `omavpn restart` безусловно запускает
 # туннель. Живой туннель (running=true) восстанавливаем даже без сессии —
 # так чинятся установки, где state.json остался от прежнего запуска.
-SESSION="$HOME_DIR/.local/state/omavpn/liveness-session.json"
+SESSION="$BASE/.local/state/omavpn/liveness-session.json"
 running=$("$OMAVPN" --json status 2>/dev/null | jq -r '.running // false' 2>/dev/null || echo false)
 session=$(jq -r '.state // empty' "$SESSION" 2>/dev/null || true)
 if [ "$running" != "true" ] && [ "$session" != "on" ]; then

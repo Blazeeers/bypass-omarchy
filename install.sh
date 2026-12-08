@@ -317,8 +317,25 @@ fi
 mkdir -p "$BIN_DIR" "$LOCAL_BIN" "$HOME_DIR/.config/omavpn" "$HOME_DIR/.local/state/omavpn" "$HOME_DIR/.cache/omavpn"
 
 # --- Xray -------------------------------------------------------------------
+# Ядро живёт в пользовательском BIN_DIR: его обновляет панель, и именно его
+# запускает bin/omavpn. Повторный install (в том числе FORCE=1 из
+# самообновления) не должен понижать установленное ядро до закреплённого в
+# этом архиве: свежее могла поставить панель.
+XRAY_INSTALLED_VER=""
+if [ -x "$BIN_DIR/xray" ]; then
+  XRAY_INSTALLED_VER="$(timeout 5 "$BIN_DIR/xray" version 2>/dev/null \
+    | head -n 1 | grep -oE '[0-9]+(\.[0-9]+)+' | head -n 1 || true)"
+fi
+# $1 новее $2? sort -V понимает «26.11.9» > «26.3.27».
+version_gt() {
+  [ "$1" = "$2" ] && return 1
+  [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n 1)" = "$1" ]
+}
 if [ -x "$BIN_DIR/xray" ] && [ -z "${FORCE:-}" ]; then
   say "Xray уже установлен ($("$BIN_DIR/xray" version | head -1))"
+elif [ -n "$XRAY_INSTALLED_VER" ] && version_gt "$XRAY_INSTALLED_VER" "$XRAY_VER"; then
+  say "Xray $XRAY_INSTALLED_VER новее закреплённого $XRAY_VER — оставляю установленный"
+  warn "  прежнее ядро не понижаю; переустановить можно вручную из архива нужной версии"
 else
   say "Скачиваю Xray…"
   TMP="$(mktemp -d)"
@@ -328,6 +345,18 @@ else
 import sys, zipfile, os, shutil, tempfile
 zf = zipfile.ZipFile(sys.argv[1])
 dest = sys.argv[2]
+required = ("xray", "geosite.dat", "geoip.dat")
+
+# Сначала только смотрим список членов: неполный архив не должен оставить
+# установленным новый бинарник без гео-баз (смесь версий/незапускаемый xray).
+members = {}
+for name in zf.namelist():
+    base = os.path.basename(name)
+    if base in required and base not in members:
+        members[base] = name
+missing = [base for base in required if base not in members]
+if missing:
+    sys.exit("в архиве Xray нет полного комплекта: нет " + ", ".join(missing))
 
 def install_member(member, base, mode):
     """Работающий файл занят ядром (ETXTBSY): пишем рядом и подменяем rename."""
@@ -346,22 +375,9 @@ def install_member(member, base, mode):
         raise
 
 # Xray ищет geosite.dat/geoip.dat рядом со своим executable; без них
-# правила geosite:category-ru валят проверку конфига. Достаём и базы.
-assets = {"geosite.dat", "geoip.dat"}
-seen = set()
-for name in zf.namelist():
-    base = os.path.basename(name)
-    if base == "xray":
-        install_member(name, base, 0o755)
-        seen.add(base)
-    elif base in assets:
-        install_member(name, base, 0o644)
-        seen.add(base)
-if "xray" not in seen:
-    sys.exit("xray не найден в архиве")
-for missing in sorted(assets - seen):
-    print(f"[!] {missing} нет в архиве Xray — гео-правила могут не работать",
-          file=sys.stderr)
+# правила geosite:category-ru валят проверку конфига. Ставим комплект целиком.
+for base, mode in (("xray", 0o755), ("geosite.dat", 0o644), ("geoip.dat", 0o644)):
+    install_member(members[base], base, mode)
 PY
   rm -rf "$TMP"
 fi
@@ -379,19 +395,28 @@ if [ -x "$BIN_DIR/xray" ] \
 import sys, zipfile, os, shutil, tempfile
 zf = zipfile.ZipFile(sys.argv[1])
 dest = sys.argv[2]
+required = [base for base in ("geosite.dat", "geoip.dat")
+            if not os.path.exists(os.path.join(dest, base))]
+if not required:
+    sys.exit(0)
+
+# Проверяем архив до копирования: нечего докачивать — не пишем ничего.
+members = {}
 for name in zf.namelist():
     base = os.path.basename(name)
-    if base not in ("geosite.dat", "geoip.dat"):
-        continue
-    out = os.path.join(dest, base)
-    if os.path.exists(out):
-        continue
+    if base in required and base not in members:
+        members[base] = name
+missing = [base for base in required if base not in members]
+if missing:
+    sys.exit("в архиве Xray нет гео-баз: нет " + ", ".join(missing))
+
+for base in required:
     fd, tmp = tempfile.mkstemp(prefix="." + base + ".", dir=dest)
     try:
-        with os.fdopen(fd, "wb") as dst, zf.open(name) as src:
+        with os.fdopen(fd, "wb") as dst, zf.open(members[base]) as src:
             shutil.copyfileobj(src, dst)
         os.chmod(tmp, 0o644)
-        os.replace(tmp, out)
+        os.replace(tmp, os.path.join(dest, base))
     except BaseException:
         try:
             os.unlink(tmp)
@@ -743,48 +768,204 @@ say "Ставлю системные хуки и polkit-правило (root): N
 HOOK_NM=/etc/NetworkManager/dispatcher.d/95-omavpn-net
 HOOK_SLEEP=/usr/lib/systemd/system-sleep/omavpn-net
 SYS_BIN=/usr/local/libexec/omavpn
-HOOK_RENDERED="$(mktemp)"
-sed -e "s|@USER@|$(id -un)|g" -e "s|@UID@|$(id -u)|g" \
-  "$HERE/system/95-omavpn-net" >"$HOOK_RENDERED"
+# Содержимое хуков и polkit-правила фиксируется в пользовательском процессе
+# (sed по шаблонам) и передаётся root-команде аргументами. Root не читает
+# пользовательские temp-файлы: подмена файла в окне ожидания sudo/pkexec
+# больше не даёт ни root-кода, ни подменённой политики.
+if [ ! -f "$HERE/system/omavpn-net-sleep" ]; then
+  warn "нет system/omavpn-net-sleep — установка без sleep-хука невозможна"
+  exit 1
+fi
+HOOK_CONTENT="$(sed -e "s|@USER@|$(id -un)|g" -e "s|@UID@|$(id -u)|g" "$HERE/system/95-omavpn-net")"
+SLEEP_CONTENT="$(cat "$HERE/system/omavpn-net-sleep")"
 # Те же четыре запроса аутентификации, что при каждом перезапуске VPN:
 # systemd-resolved вызывает resolve1.* на omavpn0. Правило снимает их,
 # не давая пользователю прав на другие интерфейсы.
 POLKIT_DEST=/etc/polkit-1/rules.d/49-omavpn.rules
-POLKIT_RENDERED="$(mktemp)"
-sed -e "s|{{USER}}|$(id -un)|g" "$HERE/system/49-omavpn.rules" >"$POLKIT_RENDERED"
+POLKIT_CONTENT="$(sed -e "s|{{USER}}|$(id -un)|g" "$HERE/system/49-omavpn.rules")"
 HOOK_OK=0
-# Код root-части — фиксированный, пути передаются отдельными аргументами.
-# Строка с подстановкой $HOME раньше собиралась в sh -c: путь с кавычкой или
-# shell-синтаксисом исполнялся привилегированной оболочкой. Теперь код не
-# зависит от значений, а "$1"…"$9" приходят как данные.
+# Код root-side копировщика — фиксированная строка этого файла, а не файл в
+# /tmp: root исполняет `python3 -c "$helper_code"`, поэтому подменить код
+# после аутентификации нельзя. Источники-бинарники передаются путями, но
+# открываются с O_NOFOLLOW; симлинк или не-обычный файл — отказ.
+HELPER_CODE="$(cat <<'PY'
+import os
+import shutil
+import stat
+import sys
+import tempfile
+
+
+def fail(message):
+    """Отказ до установки: код 2 и понятный текст в stderr."""
+    sys.stderr.write("root-copy: " + message + "\n")
+    raise SystemExit(2)
+
+
+args = sys.argv[1:]
+if not args or len(args) % 4:
+    fail("нужны четвёрки KIND VALUE DST MODE")
+plan = []
+for index in range(0, len(args), 4):
+    kind, value, target, mode_text = args[index:index + 4]
+    if kind not in ("file", "text"):
+        fail("неизвестный тип источника: " + kind)
+    try:
+        mode = int(mode_text, 8)
+    except ValueError:
+        fail("неверный режим: " + mode_text)
+    if not target:
+        fail("пустая цель")
+    if kind == "file":
+        try:
+            info = os.lstat(value)
+        except OSError as exc:
+            fail("нет источника " + value + ": " + str(exc))
+        if stat.S_ISLNK(info.st_mode):
+            fail("источник — симлинк: " + value)
+        if not stat.S_ISREG(info.st_mode):
+            fail("источник не обычный файл: " + value)
+    plan.append((kind, value, target, mode))
+
+staged = []
+committed = []
+temporary_files = []
+backup_files = []
+kept_backups = []
+
+
+def cleanup(paths):
+    for path in paths:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+try:
+    # Фаза 1: все данные — в temp-файлы рядом с целями. Ни одна цель ещё не
+    # тронута, поэтому сбой здесь не меняет установку.
+    for kind, value, target, mode in plan:
+        directory = os.path.dirname(target) or "."
+        os.makedirs(directory, mode=0o755, exist_ok=True)
+        fd, temporary = tempfile.mkstemp(
+            prefix="." + os.path.basename(target) + ".", dir=directory)
+        try:
+            with os.fdopen(fd, "wb") as out:
+                if kind == "file":
+                    handle = os.open(value, os.O_RDONLY | os.O_NOFOLLOW)
+                    with os.fdopen(handle, "rb") as stream:
+                        while True:
+                            chunk = stream.read(1024 * 1024)
+                            if not chunk:
+                                break
+                            out.write(chunk)
+                else:
+                    data = value if value.endswith("\n") else value + "\n"
+                    out.write(data.encode("utf-8"))
+                out.flush()
+                os.fsync(out.fileno())
+            os.chmod(temporary, mode)
+        except BaseException:
+            cleanup([temporary])
+            raise
+        staged.append((temporary, target))
+        temporary_files.append(temporary)
+
+    # Фаза 2: бэкап существующей цели → подмена. Сбой на любой цели
+    # откатывает все уже подменённые (в обратном порядке).
+    for index, (temporary, target) in enumerate(staged):
+        backup = ""
+        if os.path.lexists(target):
+            if os.path.isdir(target) and not os.path.islink(target):
+                raise OSError("цель — каталог: " + target)
+            backup = os.path.join(
+                os.path.dirname(target) or ".",
+                "." + os.path.basename(target) + ".bak-"
+                + str(os.getpid()) + "-" + str(index))
+            if os.path.islink(target):
+                os.symlink(os.readlink(target), backup)
+            else:
+                shutil.copy2(target, backup)
+            backup_files.append(backup)
+        os.replace(temporary, target)
+        committed.append((target, backup))
+
+except BaseException:
+    for target, backup in reversed(committed):
+        try:
+            if backup:
+                os.replace(backup, target)
+            else:
+                os.unlink(target)
+        except OSError as exc:
+            sys.stderr.write(
+                "root-copy: не удалось откатить " + target + ": " + str(exc) + "\n")
+            # Бэкап неудавшегося отката не удаляем: иначе восстановить вручную
+            # будет нечем. Путь печатаем в finally ниже.
+            if backup and os.path.lexists(backup):
+                kept_backups.append(backup)
+    raise
+finally:
+    cleanup(temporary_files)
+    cleanup([path for path in backup_files if path not in kept_backups])
+    for path in kept_backups:
+        sys.stderr.write("root-copy: бэкап сохранён: " + path + "\n")
+PY
+)"
+# Граница доверия: до sudo/pkexec родитель фиксирует в argv и код хелпера, и
+# содержимое хуков; root ничего не читает из пользовательских файлов, кроме
+# бинарников/гео-баз по путям (O_NOFOLLOW). Подмена файлов после
+# аутентификации не даёт root-кода.
 HOOK_CMD=(sh -c '
 set -e
 sys_bin=$1
 local_bin=$2
 bin_dir=$3
-hook_rendered=$4
-here=$5
-polkit_rendered=$6
+hook_content=$4
+sleep_content=$5
+polkit_content=$6
 hook_nm=$7
 hook_sleep=$8
 polkit_dest=$9
-install -d -o root -g root -m 0755 "$sys_bin"
-install -o root -g root -m 0755 "$local_bin/omavpn" "$sys_bin/omavpn"
-install -o root -g root -m 0755 "$bin_dir/xray" "$sys_bin/xray"
-install -o root -g root -m 0755 "$bin_dir/sing-box" "$sys_bin/sing-box"
-# Xray ищет гео-базы рядом со своим executable. Без них правила geosite/
-# geoip валят конфиг. Файла может не быть (старая установка) — не роняем всю
-# root-часть, runtime-фолбэк всё равно подскажет BIN.
-( [ -f "$bin_dir/geosite.dat" ] && install -o root -g root -m 0644 "$bin_dir/geosite.dat" "$sys_bin/geosite.dat" || true )
-( [ -f "$bin_dir/geoip.dat" ] && install -o root -g root -m 0644 "$bin_dir/geoip.dat" "$sys_bin/geoip.dat" || true )
+helper_code=${10}
+# Один вызов хелпера на все записи: сначала staging всех temp-файлов, затем
+# commit с бэкапами. Симлинк или не-обычный источник отменяет всю root-часть,
+# сбой на середине — откатывает уже подменённые цели.
+set -- file "$local_bin/omavpn" "$sys_bin/omavpn" 0755 \
+  file "$bin_dir/sing-box" "$sys_bin/sing-box" 0755 \
+  text "$hook_content" "$hook_nm" 0755 \
+  text "$sleep_content" "$hook_sleep" 0755 \
+  text "$polkit_content" "$polkit_dest" 0644
+# Root-owned остаются CLI и sing-box (caps). Гео-базы копируем в системный
+# каталог: их может использовать явный XRAY_LOCATION_ASSET, и они не мешают
+# пользовательскому комплекту. Файла может не быть (старая установка).
+if [ -e "$bin_dir/geosite.dat" ] || [ -L "$bin_dir/geosite.dat" ]; then
+  set -- "$@" file "$bin_dir/geosite.dat" "$sys_bin/geosite.dat" 0644
+fi
+if [ -e "$bin_dir/geoip.dat" ] || [ -L "$bin_dir/geoip.dat" ]; then
+  set -- "$@" file "$bin_dir/geoip.dat" "$sys_bin/geoip.dat" 0644
+fi
+python3 -c "$helper_code" "$@"
 setcap cap_net_admin,cap_net_raw+ep "$sys_bin/sing-box"
 setcap -r "$bin_dir/sing-box" 2>/dev/null || true
-install -o root -g root -m 0755 "$hook_rendered" "$hook_nm"
-install -o root -g root -m 0755 "$here/system/omavpn-net-sleep" "$hook_sleep"
-install -D -o root -g root -m 0644 "$polkit_rendered" "$polkit_dest"
 systemctl try-restart polkit >/dev/null 2>&1 || true
-' sh "$SYS_BIN" "$LOCAL_BIN" "$BIN_DIR" "$HOOK_RENDERED" "$HERE" \
-  "$POLKIT_RENDERED" "$HOOK_NM" "$HOOK_SLEEP" "$POLKIT_DEST")
+# Последним шагом: legacy root-копия xray удаляется, только когда root-часть
+# уже выполнена и пользовательский комплект полный. Любой сбой выше (set -e)
+# оставляет fallback на месте. Удаляется ТОЛЬКО точный "$sys_bin/xray": путь
+# приходит аргументом, env не читается, рекурсии нет.
+missing_user=""
+[ -x "$bin_dir/xray" ] || missing_user="$missing_user xray"
+[ -f "$bin_dir/geosite.dat" ] || missing_user="$missing_user geosite.dat"
+[ -f "$bin_dir/geoip.dat" ] || missing_user="$missing_user geoip.dat"
+if [ -z "$missing_user" ]; then
+  rm -f "$sys_bin/xray"
+else
+  printf "[!] пользовательский комплект Xray неполный (нет:%s) — legacy %s/xray оставлен\n" \
+    "$missing_user" "$sys_bin" >&2
+fi
+' sh "$SYS_BIN" "$LOCAL_BIN" "$BIN_DIR" "$HOOK_CONTENT" "$SLEEP_CONTENT" \
+  "$POLKIT_CONTENT" "$HOOK_NM" "$HOOK_SLEEP" "$POLKIT_DEST" "$HELPER_CODE")
 if sudo -n "${HOOK_CMD[@]}" 2>/dev/null; then
   HOOK_OK=1
 elif [ -t 0 ] && [ -t 1 ] && sudo "${HOOK_CMD[@]}"; then
@@ -793,7 +974,6 @@ elif command -v pkexec >/dev/null 2>&1 &&
      timeout 120 pkexec "${HOOK_CMD[@]}"; then
   HOOK_OK=1
 fi
-rm -f "$HOOK_RENDERED" "$POLKIT_RENDERED"
 if [ "$HOOK_OK" = 1 ]; then
   say "хук и polkit-правило стоят: $HOOK_NM, $HOOK_SLEEP, $POLKIT_DEST"
   if command -v getcap >/dev/null 2>&1; then
@@ -816,24 +996,9 @@ else
   warn "Caps: sudo setcap cap_net_admin,cap_net_raw+ep $SYS_BIN/sing-box"
 fi
 
-# Root-копия ядра и пользовательская не всегда совпадают: install мог
-# скопировать старый файл (не докачался релиз, остался бинарь от прежней
-# установки), либо root-часть вообще не выполнялась, а $SYS_BIN/xray остался
-# от прошлой установки. bin/omavpn запускает именно $SYS_BIN/xray, поэтому
-# «ядро обновлено» по пользовательской копии было бы враньём. Сверка стоит
-# ВНЕ if [ "$HOOK_OK" = 1 ]: внутри ветки сразу после копирования файлы
-# заведомо идентичны и warn недостижим. Нет xray (или он не запускается) —
-# пропускаем молча; код возврата установки не меняется.
-if [ -x "$SYS_BIN/xray" ] && [ -x "$BIN_DIR/xray" ]; then
-  SYS_XRAY_VER="$(timeout 5 "$SYS_BIN/xray" version 2>/dev/null | head -n 1 || true)"
-  USR_XRAY_VER="$(timeout 5 "$BIN_DIR/xray" version 2>/dev/null | head -n 1 || true)"
-  if [ -n "$SYS_XRAY_VER" ] && [ -n "$USR_XRAY_VER" ] &&
-     [ "$SYS_XRAY_VER" != "$USR_XRAY_VER" ]; then
-    warn "ядро в $SYS_BIN/xray отличается от $BIN_DIR/xray — проверь установку"
-    warn "  root: $SYS_XRAY_VER"
-    warn "  user: $USR_XRAY_VER"
-  fi
-fi
+# Root-копия ядра больше не ставится: bin/omavpn запускает пользовательский
+# xray, а legacy-файл "$SYS_BIN/xray" удаляет root-часть выше (если
+# пользовательский комплект на месте). Сверять тут нечего.
 
 # --- Плагин панели -----------------------------------------------------------
 if ! install_panel_plugin; then

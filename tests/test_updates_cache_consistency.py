@@ -7,6 +7,8 @@
 
 from __future__ import annotations
 
+import hashlib
+
 from omavpn_core import api, paths, status, store, updater
 
 
@@ -117,3 +119,46 @@ def test_collect_state_adds_legacy_update_key_and_tolerates_missing_program(
     assert result["components"]["zapret"]["outdated"] is True
     assert result["components"]["zapret"]["update"] is True
     assert "program" not in result, "отсутствующий program не выдумываем"
+
+
+# --- метаданные после установки Xray ----------------------------------------
+
+def test_record_xray_version_updates_cli_cache(tmp_path):
+    """Canonical кэша нет — версия ложится в CLI-кэш, остальное не теряется."""
+    _write_cli_cache(tmp_path)
+
+    updater._record_xray_version("26.11.9", tmp_path)
+
+    result = updater.cached(tmp_path)
+    assert result["source"] == "cli-cache"
+    xray = result["components"]["xray-core"]
+    assert xray["installed"] == "26.11.9"
+    assert xray["outdated"] is False and xray["update"] is False
+    assert "xray-core" not in result["outdated"]
+    assert "zapret" in result["outdated"]
+    assert result["components"]["tgws"]["installed"] == "1.13.0"
+    assert result["program"]["installed"] == "4.0.0-rc.1"
+
+    raw = store.load_json(paths.cache_dir(tmp_path) / "updater.json").data
+    assert raw["updates"]["xray"]["latest"] == "26.4.0"
+    assert raw["updates"]["zapret"]["latest"] == "1.0.1"
+    assert raw["updates"]["widget"]["installed"] == "4.0.0-rc.1"
+
+
+def test_updates_get_shows_installed_version_after_install(tmp_path):
+    """Сквозной контракт: установка видна и в updates.get, и в versions.json."""
+    from test_updater import _download, _seed_updates_cache, _xray_payload
+
+    data = _xray_payload(tmp_path)
+    _seed_updates_cache(tmp_path)
+
+    updater.update_component(
+        "xray-core", root=tmp_path, url="https://example.invalid/xray.zip",
+        sha256=hashlib.sha256(data).hexdigest(), downloader=_download(data),
+    )
+
+    result = api.Api(root=tmp_path).call("updates.get")
+    assert result["components"]["xray-core"]["installed"] == "26.11.9"
+    assert result["components"]["xray-core"]["outdated"] is False
+    assert "xray-core" not in result["outdated"]
+    assert updater.installed_versions(tmp_path)["xray-core"] == "26.11.9"

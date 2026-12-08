@@ -95,15 +95,18 @@ STEP_SPECS: dict[str, dict[str, Any]] = {
         "level": "needs_confirmation",
         "ask": (
             "Установить bypass-omarchy из этого репозитория? Установщик попросит "
-            "пароль sudo один раз: скопирует omavpn, xray и sing-box в "
+            "пароль sudo один раз: скопирует omavpn и sing-box в "
             "/usr/local/libexec/omavpn (root-owned), поставит setcap на root-owned "
             "sing-box, два системных хука и polkit-правило; файлы появятся в ~/.local "
-            "и ~/.config/omarchy/plugins."
+            "и ~/.config/omarchy/plugins. Ядро Xray ставится только в "
+            "~/.local/share/omavpn/bin (вместе с geosite.dat и geoip.dat), legacy "
+            "root-копия /usr/local/libexec/omavpn/xray при этом удаляется."
         ),
         "impact": (
-            "копируются бинари, lib, CLI, агент, юниты и панель; включаются "
-            "таймеры; root нужен только для root-owned бинарников, setcap, хуков "
-            "NetworkManager/sleep и polkit-правила"
+            "копируются lib, CLI, агент, юниты и панель; Xray и его гео-базы живут в "
+            "~/.local/share/omavpn/bin; включаются таймеры; root нужен только для "
+            "root-owned CLI и sing-box, setcap, хуков NetworkManager/sleep и "
+            "polkit-правила"
         ),
         "reversible": "uninstall.sh из того же репозитория (удаляет установленное)",
         "prerequisites": ["preflight"],

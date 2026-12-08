@@ -186,3 +186,59 @@ def test_cli_constants_keep_home_without_root(tmp_path, monkeypatch):
     _assert_under(bypass.HEALTH_LOCK, home)
     _assert_under(omavpn.STATE, home)
     _assert_under(updater.CACHE_DIR, home)
+
+
+def test_system_bin_follows_env_in_all_readers(sandbox):
+    """SYSTEM_BIN одинаков у CLI, статуса, агента и CLI-обновлятора."""
+    omavpn = _load(OMAVPN, "omavpn_cli_sysbin_env")
+    updater_cli = _load(UPDATER, "omavpn_updater_sysbin_env")
+
+    assert omavpn.SYSTEM_BIN == sandbox / "system-bin"
+    assert updater_cli.SYSTEM_BIN == str(sandbox / "system-bin")
+    from omavpn_core import updater as agent_updater
+
+    assert agent_updater._system_bin() == sandbox / "system-bin"
+
+
+def test_engine_path_is_isolated_and_user_first(sandbox):
+    """Проверка версий ядра читает файлы песочницы: xray — user, sing-box — root."""
+    updater_cli = _load(UPDATER, "omavpn_updater_engine_isolation")
+    _assert_under(updater_cli.SHARE_BIN, sandbox)
+    for binary in ("xray", "sing-box"):
+        path = updater_cli._engine_path(binary)
+        assert Path(path).is_relative_to(sandbox) or path.startswith(
+            os.environ["OMAVPN_SYSTEM_BIN"]
+        ), f"{binary}: {path} вне песочницы"
+
+    # Файлов нет — xray называет пользовательский путь, sing-box fallback'ом
+    # тоже уходит в пользовательский (системного файла в песочнице нет).
+    assert updater_cli._engine_path("xray") == os.path.join(updater_cli.SHARE_BIN, "xray")
+    assert updater_cli._engine_path("sing-box") == os.path.join(
+        updater_cli.SHARE_BIN, "sing-box"
+    )
+
+
+def test_empty_system_bin_means_default_not_cwd(monkeypatch):
+    """Пустой OMAVPN_SYSTEM_BIN — дефолт /usr/local/libexec/omavpn, не ''."""
+    monkeypatch.setenv("OMAVPN_SYSTEM_BIN", "  ")
+    omavpn = _load(OMAVPN, "omavpn_cli_sysbin_empty")
+    status = _load(BYPASS_STATUS, "bypass_status_sysbin_empty")
+    updater_cli = _load(UPDATER, "omavpn_updater_sysbin_empty")
+    from omavpn_core import updater as agent_updater
+
+    assert omavpn.SYSTEM_BIN == Path("/usr/local/libexec/omavpn")
+    assert status.SYSTEM_BIN == "/usr/local/libexec/omavpn"
+    assert updater_cli.SYSTEM_BIN == "/usr/local/libexec/omavpn"
+    assert agent_updater._system_bin() == Path("/usr/local/libexec/omavpn")
+
+
+def test_net_rebuild_prefers_user_cli_and_honours_sandbox():
+    """Worker после сна запускает пользовательский CLI, а не root-копию."""
+    text = (REPO_ROOT / "bin" / "omavpn-net-rebuild").read_text(encoding="utf-8")
+
+    assert 'BASE="${OMAVPN_ROOT:-$HOME_DIR}"' in text
+    assert 'SYS_BIN="${OMAVPN_SYSTEM_BIN:-/usr/local/libexec/omavpn}"' in text
+    assert 'OMAVPN="$BASE/.local/bin/omavpn"' in text
+    assert text.index('OMAVPN="$BASE/.local/bin/omavpn"') < text.index('$SYS_BIN/omavpn')
+    assert 'SBLOG="$BASE/.local/state/omavpn/singbox.log"' in text
+    assert 'SESSION="$BASE/.local/state/omavpn/liveness-session.json"' in text

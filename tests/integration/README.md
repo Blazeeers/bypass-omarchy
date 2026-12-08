@@ -2,7 +2,10 @@
 
 `smoke_live.sh` проверяет уже установленный bypass на реальной машине:
 
-- root-owned `/usr/local/libexec/omavpn/{omavpn,xray,sing-box}`;
+- Xray запускается из `~/.local/share/omavpn/bin/xray` (рядом `geosite.dat` и
+  `geoip.dat`); root-owned остаются CLI `/usr/local/libexec/omavpn/omavpn` и
+  `sing-box`, legacy-копия `/usr/local/libexec/omavpn/xray` удаляется
+  установщиком и не используется;
 - `cap_net_admin` только на root-owned `sing-box`, не на пользовательском;
 - агент отвечает, VPN `on`, health `ok`;
 - IP серверов из `route_exclude_address` не уходят в `omavpn0`;

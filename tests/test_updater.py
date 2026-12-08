@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import hashlib
+import zipfile
+from pathlib import Path
 
 import pytest
 
-from omavpn_core import paths, updater
+from omavpn_core import paths, store, updater
 
 COMPS = list(updater.COMPONENTS)
 
@@ -301,3 +303,145 @@ def test_update_all_attaches_zapret2_when_program_updated(tmp_path, monkeypatch)
     assert result["zapret2"]["phase"] == "failed"
     assert result["notes"] and "провал" in result["notes"][0]
     assert mocks["calls"] == ["program"]
+
+
+# --- xray: пользовательский рантайм, версия в снимке и кэше -------------------
+
+XRAY_STUB = b"#!/bin/sh\necho 'Xray 26.11.9 (test)'\n"
+BIN_REL = Path(".local") / "share" / "omavpn" / "bin"
+
+
+def _xray_payload(tmp_path: Path) -> bytes:
+    archive = tmp_path / "payload.zip"
+    with zipfile.ZipFile(archive, "w") as handle:
+        handle.writestr("xray", XRAY_STUB)
+        handle.writestr("geosite.dat", b"new-geosite")
+        handle.writestr("geoip.dat", b"new-geoip")
+    return archive.read_bytes()
+
+
+def _download(data: bytes):
+    def downloader(url, dest):
+        Path(dest).parent.mkdir(parents=True, exist_ok=True)
+        Path(dest).write_bytes(data)
+        return dest
+
+    return downloader
+
+
+def _seed_updates_cache(root, *, installed: str = "26.3.27") -> None:
+    """Кэш проверки, как его пишет check(): url/sha и чужие компоненты."""
+    store.save_json(
+        paths.ensure_dir(paths.state_dir(root)) / "updates.json",
+        {
+            "checked": 1_796_500_000.0,
+            "outdated": ["xray-core", "zapret"],
+            "components": {
+                "xray-core": {
+                    "installed": installed,
+                    "latest": "v26.11.9",
+                    "outdated": True,
+                    "update": True,
+                    "url": "https://example.invalid/xray.zip",
+                    "sha256": "a" * 64,
+                },
+                "zapret": {
+                    "installed": "1.0.0",
+                    "latest": "v1.0.8",
+                    "outdated": True,
+                    "update": True,
+                    "url": "https://example.invalid/zapret2.tar.gz",
+                    "sha256": "b" * 64,
+                },
+                "tgws": {"installed": "1.13.0", "latest": "v1.13.0", "outdated": False},
+            },
+            "program": {"installed": "4.0.9", "latest": "v4.0.10", "outdated": True},
+            "error": "",
+        },
+    )
+
+
+def test_xray_install_records_version_and_keeps_other_components(tmp_path):
+    """После установки снимок и кэш показывают новую версию, чужие строки целы."""
+    data = _xray_payload(tmp_path)
+    _seed_updates_cache(tmp_path)
+
+    result = updater.update_component(
+        "xray-core", root=tmp_path, url="https://example.invalid/xray.zip",
+        sha256=hashlib.sha256(data).hexdigest(), downloader=_download(data),
+    )
+
+    assert result["ok"] is True, result
+    assert any("прежнее ядро" in text for text in result.get("messages") or []), result
+    assert updater.installed_versions(tmp_path)["xray-core"] == "26.11.9"
+
+    cached = updater.cached(tmp_path)
+    xray = cached["components"]["xray-core"]
+    assert xray["installed"] == "26.11.9"
+    assert xray["outdated"] is False and xray["update"] is False
+    assert "xray-core" not in cached["outdated"]
+    assert "zapret" in cached["outdated"]
+    zapret = cached["components"]["zapret"]
+    assert zapret["url"] == "https://example.invalid/zapret2.tar.gz"
+    assert zapret["sha256"] == "b" * 64
+    assert cached["program"]["latest"] == "v4.0.10"
+    assert cached["components"]["tgws"]["installed"] == "1.13.0"
+
+
+def test_xray_rollback_keeps_previous_version(tmp_path):
+    """Провал verify: рабочий комплект и снимок версий остаются прежними."""
+    bin_dir = tmp_path / BIN_REL
+    bin_dir.mkdir(parents=True)
+    old = bin_dir / "xray"
+    old.write_bytes(b"#!/bin/sh\necho 'Xray 26.3.27 (old)'\n")
+    old.chmod(0o755)
+    (bin_dir / "geosite.dat").write_bytes(b"old-geosite")
+    store.save_json(
+        paths.ensure_dir(paths.state_dir(tmp_path)) / "versions.json",
+        {"xray-core": "26.3.27", "zapret": "1.0.0"},
+    )
+    _seed_updates_cache(tmp_path)
+    data = _xray_payload(tmp_path)
+
+    result = updater.update_component(
+        "xray-core", root=tmp_path, url="https://example.invalid/xray.zip",
+        sha256=hashlib.sha256(data).hexdigest(), downloader=_download(data),
+        verify=lambda name, root: {"ok": False, "error": "версия не запустилась"},
+    )
+
+    assert result["ok"] is False, result
+    assert result["rolled_back"] == ["xray-core"], result
+    assert b"26.3.27" in old.read_bytes()
+    assert (bin_dir / "geosite.dat").read_bytes() == b"old-geosite"
+    assert not (bin_dir / "geoip.dat").exists()
+    assert updater.installed_versions(tmp_path)["xray-core"] == "26.3.27"
+    assert updater.cached(tmp_path)["components"]["xray-core"]["installed"] == "26.3.27"
+
+
+def test_xray_metadata_error_does_not_fail_install(tmp_path, monkeypatch):
+    """Сбой записи версии — сообщение, но не откат уже установленного ядра."""
+    data = _xray_payload(tmp_path)
+
+    def broken(version, root=None):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(updater, "_record_xray_version", broken)
+
+    result = updater.update_component(
+        "xray-core", root=tmp_path, url="https://example.invalid/xray.zip",
+        sha256=hashlib.sha256(data).hexdigest(), downloader=_download(data),
+    )
+
+    assert result["ok"] is True, result
+    assert result["rolled_back"] == []
+    assert any("версия xray не записана" in text
+               for text in result.get("messages") or []), result
+    assert (tmp_path / BIN_REL / "xray").is_file()
+
+
+def test_binary_version_extracts_number(tmp_path):
+    binary = tmp_path / "xray"
+    binary.write_text("#!/bin/sh\necho 'Xray 26.11.9 (test)'\n", encoding="utf-8")
+    binary.chmod(0o755)
+    assert updater._binary_version(binary) == "26.11.9"
+    assert updater._binary_version(tmp_path / "absent") == ""

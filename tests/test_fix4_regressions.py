@@ -81,7 +81,8 @@ def test_restore_failure_of_one_component_keeps_other_and_backup(tmp_path):
     assert backup.is_dir(), f"backup пропал: {backup}"
     assert (backup / "manifest.json").is_file()
     saved = json.loads((backup / "manifest.json").read_text(encoding="utf-8"))
-    assert [t["existed"] for t in saved["targets"]] == [True]
+    # xray был, гео-баз не было: откат обязан помнить и то, и другое.
+    assert [t["existed"] for t in saved["targets"]] == [True, False, False]
     assert (backup / "files" / "0").read_bytes() == b"OLD-XRAY"
     assert other.read_bytes() == b"ZAPRET-UNTOUCHED", "чужой компонент изменён"
     assert xray.read_bytes() == new, "состояние честно неполное: в цели новая версия"
@@ -203,10 +204,20 @@ def test_tgws_direct_installer_and_verify_do_not_claim_success(tmp_path):
 CLI_NAMES = ("omavpn", "omavpn-net-rebuild", "bypass-status",
              "omavpn-updater", "omavpn-guard")
 
+#: Заглушка ядра: verify запускает её с `version`, версия разбирается в снимок.
+XRAY_VERSION_PAYLOAD = b"#!/bin/sh\necho 'Xray 26.11.9 (test)'\n"
 
-def _xray_zip(archive: Path, payload: bytes) -> Path:
+
+def _xray_zip(archive: Path, payload: bytes | None = None, *,
+              assets: bool = True) -> Path:
+    """Архив релиза Xray: бинарник и (по умолчанию) обе гео-базы."""
+    if payload is None:
+        payload = XRAY_VERSION_PAYLOAD
     with zipfile.ZipFile(archive, "w") as handle:
         handle.writestr("xray", payload)
+        if assets:
+            handle.writestr("geosite.dat", b"geosite-bytes")
+            handle.writestr("geoip.dat", b"geoip-bytes")
     return archive
 
 
@@ -217,57 +228,154 @@ def _script(path: Path, line: str) -> Path:
     return path
 
 
-def test_xray_root_copy_makes_installer_manual(tmp_path, monkeypatch):
-    """Root-копия ядра: запись в share/bin её не обновит — честный manual."""
+def test_xray_root_copy_does_not_block_install(tmp_path, monkeypatch):
+    """Root-копия ядра не мешает: рабочий комплект ставится пользователю."""
     system = tmp_path / "sys"
     system.mkdir()
-    (system / "xray").write_bytes(b"#!/bin/sh\n")
+    root_xray = system / "xray"
+    root_xray.write_bytes(b"ROOT-XRAY")
     monkeypatch.setenv("OMAVPN_SYSTEM_BIN", str(system))
-
-    result = core._default_installer("xray-core", tmp_path / "missing.zip", tmp_path)
-    assert result["ok"] is False and result["manual"] is True, result
-    assert str(system / "xray") in result["error"]
-    assert core._default_verify("xray-core", tmp_path) is False
-
-
-def test_xray_without_root_copy_still_installs_shadow(tmp_path, monkeypatch):
-    """Без SYSTEM_BIN/bin/xray прежнее поведение: распаковка в share/bin и verify."""
-    monkeypatch.setenv("OMAVPN_SYSTEM_BIN", str(tmp_path / "no-sys"))
-    payload = b"#!/bin/sh\necho 'Xray 26.3.27'\n"
+    payload = XRAY_VERSION_PAYLOAD
     archive = _xray_zip(tmp_path / "xray.zip", payload)
 
     result = core._default_installer("xray-core", archive, tmp_path)
     assert result["ok"] is True and not result.get("manual"), result
     target = tmp_path / SHARE_REL / "bin" / "xray"
     assert target.read_bytes() == payload
+    assert (target.parent / "geosite.dat").is_file()
+    assert (target.parent / "geoip.dat").is_file()
+    assert core._default_verify("xray-core", tmp_path) is True
+    assert root_xray.read_bytes() == b"ROOT-XRAY", "системную копию трогать нельзя"
+
+
+def test_xray_installer_writes_working_copy_and_verify(tmp_path, monkeypatch):
+    """Без root-копии установщик пишет рабочий комплект с нужными правами."""
+    monkeypatch.setenv("OMAVPN_SYSTEM_BIN", str(tmp_path / "no-sys"))
+    payload = XRAY_VERSION_PAYLOAD
+    archive = _xray_zip(tmp_path / "xray.zip", payload)
+
+    result = core._default_installer("xray-core", archive, tmp_path)
+    assert result["ok"] is True and not result.get("manual"), result
+    target = tmp_path / SHARE_REL / "bin" / "xray"
+    assert target.read_bytes() == payload
+    assert os.stat(target).st_mode & 0o777 == 0o755
+    for asset in ("geosite.dat", "geoip.dat"):
+        path = target.parent / asset
+        assert path.is_file()
+        assert os.stat(path).st_mode & 0o777 == 0o644
     assert core._default_verify("xray-core", tmp_path) is True
 
 
-def test_xray_root_copy_refused_before_download(tmp_path, monkeypatch):
-    """Root-копия ядра: manual-отказ до скачивания, бэкапа и записи в share."""
+def test_xray_update_succeeds_with_root_copy(tmp_path, monkeypatch):
+    """Сквозной путь: при наличии root-копии обновление идёт в user, не manual."""
     system = tmp_path / "sys"
     system.mkdir()
-    (system / "xray").write_bytes(b"#!/bin/sh\n")
+    root_xray = system / "xray"
+    root_xray.write_bytes(b"ROOT-XRAY")
     monkeypatch.setenv("OMAVPN_SYSTEM_BIN", str(system))
 
-    calls: list[str] = []
-
-    def forbidden(label):
-        def callback(*args, **kwargs):
-            calls.append(label)
-            raise AssertionError(f"вызван {label}: отказ должен быть до него")
-        return callback
-
     root = tmp_path / "root"
+    data = _xray_zip(tmp_path / "payload.zip").read_bytes()
+
+    def downloader(url, dest):
+        Path(dest).parent.mkdir(parents=True, exist_ok=True)
+        Path(dest).write_bytes(data)
+        return dest
+
     result = core.update_component(
         "xray-core", root=root, url="https://example.invalid/xray.zip",
-        sha256="0" * 64, downloader=forbidden("download"),
-        backup=forbidden("backup"), verify=forbidden("verify"),
+        sha256=hashlib.sha256(data).hexdigest(), downloader=downloader,
     )
-    assert result["ok"] is False and result["manual"] is True, result
-    assert calls == [], calls
-    assert str(system / "xray") in result["errors"]["xray-core"]
-    assert not _xray(root).exists(), "писать в share/bin при отказе нельзя"
+    assert result["ok"] is True, result
+    assert result["updated"] == ["xray-core"]
+    assert not result.get("manual"), result
+    assert (root / SHARE_REL / "bin" / "xray").is_file()
+    assert root_xray.read_bytes() == b"ROOT-XRAY", "системную копию трогать нельзя"
+    assert any("прежнее ядро" in text for text in result.get("messages") or []), result
+
+
+def test_xray_incomplete_archive_installs_nothing(tmp_path, monkeypatch):
+    """Неполный архив (нет гео-баз): ошибка без частичной установки."""
+    monkeypatch.setenv("OMAVPN_SYSTEM_BIN", str(tmp_path / "no-sys"))
+    target = tmp_path / SHARE_REL / "bin" / "xray"
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"OLD-XRAY")
+    (target.parent / "geosite.dat").write_bytes(b"OLD-GEOSITE")
+    archive = _xray_zip(tmp_path / "partial.zip", assets=False)
+
+    with pytest.raises(core.UpdateError) as excinfo:
+        core._default_installer("xray-core", archive, tmp_path)
+    message = str(excinfo.value)
+    assert "geosite.dat" in message and "geoip.dat" in message
+    assert target.read_bytes() == b"OLD-XRAY", "частичная установка недопустима"
+    assert (target.parent / "geosite.dat").read_bytes() == b"OLD-GEOSITE"
+    assert not (target.parent / "geoip.dat").exists()
+
+
+def _zip_downloader(archive: Path):
+    data = archive.read_bytes()
+
+    def downloader(url, dest):
+        Path(dest).parent.mkdir(parents=True, exist_ok=True)
+        Path(dest).write_bytes(data)
+        return dest
+
+    return downloader, hashlib.sha256(data).hexdigest()
+
+
+def test_xray_verify_failure_rolls_back_full_set(tmp_path, monkeypatch):
+    """Новая версия не запустилась: откат возвращает бинарник и базы."""
+    monkeypatch.setenv("OMAVPN_SYSTEM_BIN", str(tmp_path / "no-sys"))
+    root = tmp_path / "root"
+    target = _xray(root)
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"OLD-XRAY")
+    target.chmod(0o755)
+    (target.parent / "geosite.dat").write_bytes(b"OLD-GEOSITE")
+    # geoip раньше не было — откат обязан его удалить, а не оставить новым.
+    downloader, digest = _zip_downloader(_xray_zip(tmp_path / "payload.zip"))
+
+    result = core.update_component(
+        "xray-core", root=root, url="https://example.invalid/xray.zip",
+        sha256=digest, downloader=downloader,
+        verify=lambda name, r: {"ok": False, "error": "версия не запустилась"},
+    )
+    assert result["ok"] is False, result
+    assert result["rolled_back"] == ["xray-core"], result
+    assert target.read_bytes() == b"OLD-XRAY"
+    assert (target.parent / "geosite.dat").read_bytes() == b"OLD-GEOSITE"
+    assert not (target.parent / "geoip.dat").exists()
+
+
+def test_xray_partial_install_rolls_back_everything(tmp_path, monkeypatch):
+    """Сбой посередине: откат восстанавливает старые файлы и удаляет новые."""
+    monkeypatch.setenv("OMAVPN_SYSTEM_BIN", str(tmp_path / "no-sys"))
+    root = tmp_path / "root"
+    target = _xray(root)
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"OLD-XRAY")
+    target.chmod(0o755)
+    (target.parent / "geosite.dat").write_bytes(b"OLD-GEOSITE")
+    downloader, digest = _zip_downloader(_xray_zip(tmp_path / "payload.zip"))
+
+    def installer(name, artifact, root_dir):
+        dest = _xray(Path(root_dir))
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        for file_name, payload in (("xray", b"NEW-XRAY"),
+                                   ("geosite.dat", b"NEW-GEOSITE"),
+                                   ("geoip.dat", b"NEW-GEOIP")):
+            (dest.parent / file_name).write_bytes(payload)
+        raise RuntimeError("инъекция: сбой посередине установки")
+
+    result = core.update_component(
+        "xray-core", root=root, url="https://example.invalid/xray.zip",
+        sha256=digest, downloader=downloader, installer=installer,
+    )
+    assert result["ok"] is False, result
+    assert result["rolled_back"] == ["xray-core"], result
+    assert target.read_bytes() == b"OLD-XRAY"
+    assert (target.parent / "geosite.dat").read_bytes() == b"OLD-GEOSITE"
+    assert not (target.parent / "geoip.dat").exists()
 
 
 def test_program_targets_cover_all_cli_copies(tmp_path):
@@ -336,10 +444,11 @@ def test_update_core_launches_installer_when_cli_matches(sandbox, monkeypatch):
 
 
 def test_health_versions_idle_on_any_mismatch(sandbox, monkeypatch):
-    """Разные CLI, ядро и версия программы против плагина — одна строка idle.
+    """Разные CLI и версия программы против плагина — одна строка idle.
 
-    Не warn: ``degraded`` в вердикте запускал бы оздоровление на штатном
-    рассинхроне версий (root-копия отстала после обновления апдейтером).
+    Ядро сравнивать с root-копией больше не нужно: рабочий путь —
+    пользовательский, legacy-копия не используется. Такое «расхождение» не
+    рассинхрон и не повод для оздоровления.
     """
     system = sandbox / "sysbin"
     system.mkdir()
@@ -349,7 +458,7 @@ def test_health_versions_idle_on_any_mismatch(sandbox, monkeypatch):
     (sandbox / ".local" / "bin").mkdir(parents=True)
     (sandbox / ".local" / "bin" / "omavpn").write_text("local-cli", encoding="utf-8")
     (system / "omavpn").write_text("root-cli", encoding="utf-8")
-    _script(sandbox / ".local/share/omavpn/bin/xray", "Xray 1.0.0")
+    user_xray = _script(sandbox / ".local/share/omavpn/bin/xray", "Xray 1.0.0")
     _script(system / "xray", "Xray 2.0.0")
     init = sandbox / ".local/lib/omavpn_core/__init__.py"
     init.parent.mkdir(parents=True)
@@ -362,8 +471,12 @@ def test_health_versions_idle_on_any_mismatch(sandbox, monkeypatch):
     item = status.versions_item()
     assert item["id"] == "versions" and item["name"] == "Версии"
     assert item["state"] == "idle", item
-    for part in ("CLI", "ядро", "программа"):
-        assert part in item["detail"]
+    assert "CLI" in item["detail"] and "программа" in item["detail"]
+    # Показан рабочий путь и нейтральное пояснение про legacy-копию.
+    assert str(user_xray) in item["detail"]
+    assert "не используется" in item["detail"]
+    # Версии root-копии в строке нет: её больше не сравниваем.
+    assert "2.0.0" not in item["detail"]
 
 
 def test_health_versions_ok_when_copies_match(sandbox, monkeypatch):

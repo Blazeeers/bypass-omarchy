@@ -72,13 +72,49 @@ UPDATE_LOCK = os.path.join(_LOCK_CACHE, APP, "update.lock")
 LOCK_HELD_ENV = "OMAVPN_UPDATE_LOCK_HELD"
 EXIT_BUSY = 75  # EX_TEMPFAIL: «занято, повторите позже» — не ошибка установки
 SHARE_BIN = os.path.join(HOME, ".local", "share", APP, "bin")
-SYSTEM_BIN = "/usr/local/libexec/omavpn"
-BIN_DIR = (
-    SYSTEM_BIN
-    if all(os.path.isfile(os.path.join(SYSTEM_BIN, name))
-           for name in ("xray", "sing-box"))
-    else SHARE_BIN
-)
+# Root-owned копии ядер (install.sh под root). Env читают bin/omavpn,
+# bin/bypass-status и агент; CLI обязан видеть тот же путь, иначе он смотрел бы
+# не туда, где реально лежит системный fallback.
+SYSTEM_BIN = (os.environ.get("OMAVPN_SYSTEM_BIN", "").strip()
+              or "/usr/local/libexec/omavpn")
+
+
+def _has_file_caps(path: str) -> bool:
+    """Есть ли на файле security.capability (Linux xattr)."""
+    try:
+        return bool(os.getxattr(path, "security.capability"))
+    except (OSError, AttributeError):
+        return False
+
+
+def _engine_path(binary: str) -> str:
+    """Путь того файла ядра, который действительно запускает bin/omavpn.
+
+    Контракт совпадает с рантаймом, а не с фактом наличия файла:
+    * xray — пользовательский SHARE_BIN, если он исполняем; иначе системный,
+      если исполняем; иначе пользовательский (по нему видно, чего не хватает);
+    * sing-box — системный, если он исполняем и несёт ``security.capability``
+      (без caps TUN не поднимется); иначе пользовательский.
+    Раньше проверка шла по одному ``isfile``: неисполняемый user-xray
+    считался рабочим, и панель показывала версию не того файла.
+    """
+    system = os.path.join(SYSTEM_BIN, binary)
+    user = os.path.join(SHARE_BIN, binary)
+
+    def runs(path: str) -> bool:
+        return os.path.isfile(path) and os.access(path, os.X_OK)
+
+    if binary == "xray":
+        if runs(user):
+            return user
+        if runs(system):
+            return system
+        return user
+    if runs(system) and _has_file_caps(system):
+        return system
+    return user
+
+
 LOCAL_BIN = os.path.join(HOME, ".local", "bin")
 LIB_DIR = os.path.join(HOME, ".local", "lib", "omavpn_core")  # установленный пакет
 SHARE_DIR = os.path.join(HOME, ".local", "share", APP)
@@ -420,18 +456,22 @@ def _gather_updates() -> dict:
 
         latest — только информация: обновляемся до проверенной (pinned), иначе
         можно поймать релиз без проверки sha256 и с другим поведением TUN.
+        Проверяем именно рабочий путь: у xray и sing-box он разный, и ошибка
+        обязана называть фактически проверенный файл.
         """
-        installed_ver = _bin_version(os.path.join(BIN_DIR, binary), prefix)
+        path = _engine_path(binary)
+        installed_ver = _bin_version(path, prefix)
         pinned = _pinned_from_install(install_text, var)
         entry = {
             "installed": installed_ver,
             "pinned": pinned,
             "latest": latest,
             "update": bool(pinned and _ver_tuple(pinned) > _ver_tuple(installed_ver)),
+            "path": path,
         }
         problems = []
         if not installed_ver:
-            problems.append(f"{name} не установлен в ~/.local/share/omavpn/bin")
+            problems.append(f"{name} не установлен: {path}")
         if not pinned:
             problems.append(f"не прочитан {var} из install.sh")
         if not latest:

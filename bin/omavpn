@@ -51,11 +51,13 @@ def _home() -> Path:
 HOME = _home()
 SHARE = HOME / ".local/share/omavpn"
 BIN = SHARE / "bin"
-# Root-owned binaries (install.sh кладёт их сюда) — приоритетный путь. Они
-# недоступны на запись пользователю, поэтому setcap на них не даёт захватить
-# CAP_NET_ADMIN подменой файла. Пользовательский BIN остаётся fallback'ом для
-# установки без root.
-SYSTEM_BIN = Path(os.environ.get("OMAVPN_SYSTEM_BIN", "/usr/local/libexec/omavpn"))
+# Root-owned binaries (install.sh кладёт их сюда) — legacy-путь. Они недоступны
+# на запись пользователю, поэтому setcap на них не даёт захватить CAP_NET_ADMIN
+# подменой файла. Пользовательский BIN — приоритетный (его обновляет панель),
+# root-копия остаётся fallback'ом для установки без пользовательской.
+SYSTEM_BIN = Path(
+    os.environ.get("OMAVPN_SYSTEM_BIN", "").strip() or "/usr/local/libexec/omavpn"
+)
 CONF = HOME / ".config/omavpn"
 STATE = HOME / ".local/state/omavpn"
 CACHE = HOME / ".cache/omavpn"
@@ -70,14 +72,29 @@ def _has_file_caps(path: Path) -> bool:
 
 
 def _preferred_bin(name: str) -> Path:
+    """Рабочий путь бинарника: пользовательский первым, root-owned — fallback.
+
+    Xray обновляет панель, поэтому рабочим должен быть тот файл, который она
+    реально пишет: ``~/.local/share/omavpn/bin/xray``. Root-копия в SYSTEM_BIN
+    остаётся для установок без пользовательской (и как доверенный путь).
+    Без обеих возвращаем пользовательский путь — по ошибке запуска видно, чего
+    не хватает, а не чужой каталог.
+
+    sing-box — отдельный контракт: его обновляет только root-шаг (caps
+    ``cap_net_admin``), поэтому приоритет у root-копии, а без caps лучше
+    пользовательская копия, чем заведомо нерабочий TUN.
+    """
+    user = BIN / name
     system = SYSTEM_BIN / name
-    if system.is_file() and os.access(system, os.X_OK):
-        # sing-box без caps не поднимет TUN. Если root-шаг не смог выдать
-        # caps, лучше откатиться на пользовательский бинарник (там caps мог
-        # выставить старый установщик), чем запускать заведомо нерабочий.
-        if name != "sing-box" or _has_file_caps(system):
+    if name == "sing-box":
+        if system.is_file() and os.access(system, os.X_OK) and _has_file_caps(system):
             return system
-    return BIN / name
+        return user
+    if user.is_file() and os.access(user, os.X_OK):
+        return user
+    if system.is_file() and os.access(system, os.X_OK):
+        return system
+    return user
 
 
 XRAY_BIN = _preferred_bin("xray")
@@ -85,14 +102,20 @@ SB_BIN = _preferred_bin("sing-box")
 
 
 def _xray_asset_dir() -> Path | None:
-    """Каталог с geosite.dat/geoip.dat для Xray.
+    """Каталог с geosite.dat и geoip.dat для Xray.
 
-    Xray ищет гео-базы рядом со своим executable, поэтому root-копия в
-    SYSTEM_BIN без dat падает на `geosite:category-ru`. Ищем первый каталог из
-    приоритетных, где база действительно есть: сначала рядом с выбранным
-    бинарником, затем пользовательский BIN, затем системный.
+    Xray ищет гео-базы рядом со своим executable. Полный комплект (обе базы)
+    важнее порядка каталогов: root-копия без dat падает на
+    `geosite:category-ru`, поэтому её каталог не должен перебивать
+    пользовательский, где базы лежат. Порядок: рядом с выбранным бинарником,
+    затем пользовательский BIN, затем системный. Если полного комплекта нет ни
+    в одном — прежний фолбэк: первый каталог хотя бы с одной базой.
     """
-    for directory in (XRAY_BIN.parent, BIN, SYSTEM_BIN):
+    directories = (XRAY_BIN.parent, BIN, SYSTEM_BIN)
+    for directory in directories:
+        if (directory / "geosite.dat").is_file() and (directory / "geoip.dat").is_file():
+            return directory
+    for directory in directories:
         if (directory / "geosite.dat").is_file() or (directory / "geoip.dat").is_file():
             return directory
     return None

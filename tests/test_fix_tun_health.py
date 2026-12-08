@@ -217,7 +217,12 @@ def test_tgws_proxy_is_unverified_when_telegram_goes_via_tun(
     assert "не проверена" in result["reason"]
 
 
-def test_preferred_bin_uses_root_owned_copy(tmp_path, cli, monkeypatch):
+def test_preferred_bin_prefers_user_xray(tmp_path, cli, monkeypatch):
+    """xray — из пользовательского BIN (его обновляет панель), root — fallback.
+
+    Матрица: обе копии / только user / только system / user не исполняемый.
+    sing-box остаётся на прежнем контракте: root-копия с caps приоритетна.
+    """
     system = tmp_path / "system"
     user = tmp_path / "user"
     system.mkdir()
@@ -230,15 +235,59 @@ def test_preferred_bin_uses_root_owned_copy(tmp_path, cli, monkeypatch):
     monkeypatch.setattr(cli, "SYSTEM_BIN", system)
     monkeypatch.setattr(cli, "BIN", user)
     monkeypatch.setattr(cli, "_has_file_caps", lambda path: path == system / "sing-box")
-    assert cli._preferred_bin("xray") == system / "xray"
+
+    # Обе копии: рабочий xray — пользовательский, sing-box — root с caps.
+    assert cli._preferred_bin("xray") == user / "xray"
     assert cli._preferred_bin("sing-box") == system / "sing-box"
+
+    # Только system/xray — fallback на root-копию.
+    (user / "xray").unlink()
+    assert cli._preferred_bin("xray") == system / "xray"
+
+    # Только user/xray — системная не перебивает рабочую копию.
+    (system / "xray").unlink()
+    (user / "xray").write_text("#!/bin/sh\n", encoding="utf-8")
+    (user / "xray").chmod(0o755)
+    assert cli._preferred_bin("xray") == user / "xray"
+
+    # Ни одной рабочей копии — отдаём пользовательский путь для диагностики.
+    (user / "xray").unlink()
+    assert cli._preferred_bin("xray") == user / "xray"
+
+    # Не исполняемый пользовательский файл не выбран, пока есть системный.
+    (user / "xray").write_text("#!/bin/sh\n", encoding="utf-8")
+    (system / "xray").write_text("#!/bin/sh\n", encoding="utf-8")
+    (system / "xray").chmod(0o755)
+    assert cli._preferred_bin("xray") == system / "xray"
 
     # Без caps на root-owned sing-box — откат на пользовательский бинарник.
     monkeypatch.setattr(cli, "_has_file_caps", lambda path: False)
     assert cli._preferred_bin("sing-box") == user / "sing-box"
 
-    (system / "xray").unlink()
-    assert cli._preferred_bin("xray") == user / "xray"
+
+def test_xray_asset_dir_prefers_full_asset_set(tmp_path, cli, monkeypatch):
+    """Комплект geosite+geoip важнее порядка: root без dat не перебивает user."""
+    system = tmp_path / "system"
+    user = tmp_path / "user"
+    system.mkdir()
+    user.mkdir()
+    monkeypatch.setattr(cli, "SYSTEM_BIN", system)
+    monkeypatch.setattr(cli, "BIN", user)
+    # Рабочий xray — пользовательский, но базы лежат только в системном каталоге
+    # и неполные: полного комплекта нет нигде — прежний фолбэк (одна база).
+    (user / "xray").write_text("#!/bin/sh\n", encoding="utf-8")
+    (user / "xray").chmod(0o755)
+    monkeypatch.setattr(cli, "XRAY_BIN", user / "xray")
+    (system / "geoip.dat").write_text("geoip", encoding="utf-8")
+    assert cli._xray_asset_dir() == system
+
+    (system / "geosite.dat").write_text("geosite", encoding="utf-8")
+    assert cli._xray_asset_dir() == system
+
+    # Полный комплект в пользовательском каталоге — он и выигрывает.
+    (user / "geoip.dat").write_text("geoip", encoding="utf-8")
+    (user / "geosite.dat").write_text("geosite", encoding="utf-8")
+    assert cli._xray_asset_dir() == user
 
 
 def test_update_component_refuses_missing_sha(tmp_path):
@@ -324,13 +373,57 @@ def test_gather_updates_uses_release_commit_for_manifest_and_install(
     monkeypatch.setattr(updater_cli, "_bin_version", lambda *a, **k: "1.0.0")
     monkeypatch.setattr(updater_cli, "HOME", str(sandbox))
     monkeypatch.setattr(updater_cli, "PLUGIN_DIR", str(sandbox / "plugin"))
-    monkeypatch.setattr(updater_cli, "BIN_DIR", str(sandbox / "bin"))
+    monkeypatch.setattr(updater_cli, "SHARE_BIN", str(sandbox / "bin"))
+    monkeypatch.setattr(updater_cli, "SYSTEM_BIN", str(sandbox / "sysbin"))
 
     updates = updater_cli._gather_updates()
     raw = f"{updater_cli.RAW_BY_SHA}{sha}"
     assert f"{raw}/manifest.json" in seen
     assert f"{raw}/install.sh" in seen
     assert updates["widget"]["release"] == "v4.0.0-rc.2"
+
+
+def test_engine_path_matches_runtime_contract(sandbox, monkeypatch):
+    """Проверка версий выбирает файл по контракту рантайма, а не по isfile.
+
+    xray — user, если исполняем, иначе system; sing-box — system только с
+    security.capability, иначе пользовательский.
+    """
+    mod = _load("omavpn_updater_engine_path", "bin/omavpn-updater")
+    share = sandbox / "share-bin"
+    system = sandbox / "sysbin"
+    share.mkdir()
+    system.mkdir()
+    monkeypatch.setattr(mod, "SHARE_BIN", str(share))
+    monkeypatch.setattr(mod, "SYSTEM_BIN", str(system))
+    monkeypatch.setattr(mod, "_has_file_caps", lambda path: False)
+
+    # Только root-копии, обе исполняемы: xray fallback на систему, sing-box
+    # без caps не годится для TUN — берём пользовательский путь.
+    for name in ("xray", "sing-box"):
+        (system / name).write_text("", encoding="utf-8")
+        (system / name).chmod(0o755)
+    assert mod._engine_path("xray") == str(system / "xray")
+    assert mod._engine_path("sing-box") == str(share / "sing-box")
+
+    # Системный sing-box с caps — рабочий путь он.
+    monkeypatch.setattr(mod, "_has_file_caps", lambda path: path == str(system / "sing-box"))
+    assert mod._engine_path("sing-box") == str(system / "sing-box")
+
+    # Пользовательский xray не исполняем — рабочим остаётся системный.
+    user_xray = share / "xray"
+    user_xray.write_text("", encoding="utf-8")
+    user_xray.chmod(0o644)
+    assert mod._engine_path("xray") == str(system / "xray")
+
+    # Исполняемый пользовательский xray перебивает системный.
+    user_xray.chmod(0o755)
+    assert mod._engine_path("xray") == str(share / "xray")
+
+    # Ничего нет — путь называет каталог, который проверяли (для ошибки).
+    user_xray.unlink()
+    (system / "xray").unlink()
+    assert mod._engine_path("xray") == str(share / "xray")
 
 
 # --------------------------------------------------------------------------- #
