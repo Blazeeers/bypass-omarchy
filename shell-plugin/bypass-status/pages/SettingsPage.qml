@@ -53,6 +53,11 @@ Item {
   property string transferText: ""
   property bool transferBusy: false
   property var transferReport: null
+  // Предпросмотр импорта: разбор на клиенте до записи и подтверждение.
+  property bool importConfirm: false
+  property var importPreview: null
+  // Точный payload, который пользователь подтвердил в предпросмотре.
+  property string importPayload: ""
 
   // Удаление (Ф7b): только план, никаких удалений.
   property bool uninstallWithSettings: false
@@ -60,6 +65,11 @@ Item {
   property bool uninstallConfirm: false
   property var uninstallPlan: null
   property string uninstallError: ""
+
+  // Мастер: сброс прогресса только после подтверждения. Ответ wizard.reset
+  // кладём в override, чтобы строка не показывала старый прогресс.
+  property bool wizardConfirm: false
+  property var wizardOverride: null
 
   readonly property int sectionCount: 8
 
@@ -220,7 +230,7 @@ Item {
         ? "мастер ждёт шага: " + root.wizardStepLabel(String(w.step || ""))
         : "мастер " + root.wizardStepLabel(String(w.step || ""))
     }
-    var state = root.snap.wizard
+    var state = root.wizardOverride !== null ? root.wizardOverride : root.snap.wizard
     if (!state || typeof state !== "object")
       return root.preview ? "мастер ещё не запускался" : "состояние мастера пока неизвестно"
     if (state.needed === true)
@@ -228,18 +238,64 @@ Item {
     return "мастер " + root.wizardStepLabel(String(state.step || ""))
   }
 
+  function shortList(list, limit) {
+    var items = Array.isArray(list) ? list : []
+    var count = limit || 6
+    var shown = items.slice(0, count)
+    var text = shown.join(", ")
+    if (items.length > shown.length) text += " и ещё " + (items.length - shown.length)
+    return text
+  }
+
   readonly property string reportText: {
     var r = root.transferReport
     if (!r || typeof r !== "object") return ""
     if (r.ok === false) return "Импорт не применён: " + String(r.error || "ошибка")
       + (r.hint ? " — " + String(r.hint) : "")
-    var applied = Array.isArray(r.applied) ? r.applied.length : 0
-    var skipped = Array.isArray(r.skipped) ? r.skipped.length : 0
-    var dropped = Array.isArray(r.dropped) ? r.dropped.length : 0
-    var text = "Применено: " + applied + " · пропущено: " + skipped
-      + " · отброшено: " + dropped
+    var applied = Array.isArray(r.applied) ? r.applied : []
+    var skipped = Array.isArray(r.skipped) ? r.skipped : []
+    var dropped = Array.isArray(r.dropped) ? r.dropped : []
+    var text = "Применено: " + applied.length
+    if (applied.length > 0) text += " (" + root.shortList(applied) + ")"
+    text += " · пропущено: " + skipped.length
+    if (skipped.length > 0) text += " (" + root.shortList(skipped) + ")"
+    text += " · отброшено: " + dropped.length
     if (r.backup) text += "\nБэкап: " + String(r.backup)
     return text
+  }
+
+  // Текст подтверждения импорта: сколько ключей и какие затронуты.
+  readonly property string importConfirmText: {
+    var p = root.importPreview
+    if (!p || p.ok !== true) return ""
+    var keys = Array.isArray(p.applied) ? p.applied : []
+    var text = "Импортировать настройки: ключей " + keys.length
+    if (keys.length > 0) text += " (" + root.shortList(keys) + ")"
+    text += "?\nБэкап текущих настроек будет создан, если импорт что-то изменит."
+    return text
+  }
+
+  // Подтверждение удаления: сколько файлов, что с настройками и почему.
+  readonly property string uninstallConfirmText: {
+    var plan = root.uninstallPlan
+    if (!plan || typeof plan !== "object") return "План удаления не получен."
+    var files = Array.isArray(plan.files) ? plan.files : []
+    var text = "Будет снято файлов: " + files.length + "."
+    if (root.uninstallWithSettings) {
+      var settings = (plan.settings && typeof plan.settings === "object")
+        ? plan.settings : ({})
+      if (settings.remove === true) {
+        var dirs = Array.isArray(settings.dirs) ? settings.dirs : []
+        text += "\nНастройки будут удалены: "
+          + (dirs.length > 0 ? dirs.join(", ") : "каталогов нет")
+      } else {
+        text += "\nНастройки не будут тронуты: "
+          + String(settings.reason || "причина не указана")
+      }
+    } else {
+      text += " Общие настройки сохранятся."
+    }
+    return text + "\nДействие необратимо."
   }
 
   function findPreset(id) {
@@ -313,17 +369,15 @@ Item {
   }
 
   // --- отдельные настройки ----------------------------------------------
-  function setValue(key, value) {
+  function restoreValue(key, hadPrevious, previous) {
     var map = {}
     for (const name in root.values) map[name] = root.values[name]
-    map[key] = value
+    if (hadPrevious) map[key] = previous
+    else delete map[key]
     root.values = map
-    root.notice = ""
-    if (root.preview) {
-      root.notice = "демо: " + root.keyLabel(key) + " → " + String(value)
-      return
-    }
+  }
 
+  function setValue(key, value) {
     var method = ""
     var params = {}
     if (key === "theme") {
@@ -341,14 +395,30 @@ Item {
       return
     }
 
+    // Значение запоминаем до правки: при отказе агента вернём прежнее.
+    var hadPrevious = Object.prototype.hasOwnProperty.call(root.values, key)
+    var previous = root.values[key]
+    var map = {}
+    for (const name in root.values) map[name] = root.values[name]
+    map[key] = value
+    root.values = map
+    root.notice = ""
+    if (root.preview) {
+      root.notice = "демо: " + root.keyLabel(key) + " → " + String(value)
+      return
+    }
+
     Backend.invoke(method, params, function(result, error) {
       if (error) {
-        root.notice = error
+        root.restoreValue(key, hadPrevious, previous)
+        root.notice = "не сохранено: " + root.keyLabel(key) + " — " + String(error)
         return
       }
       if (result && result.ok === false) {
-        root.notice = "агент ещё не умеет «" + method + "» ("
-          + String(result.error || "Ф7") + ")"
+        root.restoreValue(key, hadPrevious, previous)
+        var reason = result.error || result.reason || result.hint
+        root.notice = "не сохранено: " + root.keyLabel(key)
+          + (reason ? " — " + String(reason) : "")
         return
       }
       root.notice = "сохранено: " + root.keyLabel(key)
@@ -366,8 +436,20 @@ Item {
     return settings
   }
 
+  // Сбросить подтверждение импорта: текст изменился или импорт уже отправлен.
+  function invalidateImportConfirmation(message) {
+    var had = root.importConfirm || root.importPreview !== null
+      || root.importPayload !== ""
+    root.importConfirm = false
+    root.importPreview = null
+    root.importPayload = ""
+    if (had && message) root.notice = message
+  }
+
   function setTransferText(value) {
     root.transferText = String(value || "")
+    // Экспорт/очистка не должны оставлять висящее подтверждение.
+    root.invalidateImportConfirmation("")
     transferArea.text = root.transferText
   }
 
@@ -422,13 +504,53 @@ Item {
     }
   }
 
-  function importSettings() {
+  // Первый клик «Импорт»: разбор на клиенте и подтверждение, без записи.
+  function requestImport() {
     if (root.transferBusy) return
     root.transferReport = null
+    root.invalidateImportConfirmation("")
     root.notice = ""
     var payload = String(root.transferText || "")
     if (payload.trim() === "") {
       root.notice = "вставьте JSON файла переноса"
+      return
+    }
+    var preview = root.previewImport(payload)
+    root.importPreview = preview
+    if (preview.ok !== true) {
+      root.notice = preview.error === "invalid_json"
+        ? "файл не является JSON" : "в файле нет раздела settings"
+      return
+    }
+    if (root.preview) {
+      root.transferReport = preview
+      root.notice = "демо: импорт разобран"
+      return
+    }
+    // Подтверждаем ровно этот текст: правка поля сбросит подтверждение.
+    root.importPayload = payload
+    root.importConfirm = true
+  }
+
+  function confirmImport() {
+    root.importConfirm = false
+    root.importSettings()
+  }
+
+  function cancelImport() {
+    root.invalidateImportConfirmation("")
+  }
+
+  function importSettings() {
+    if (root.transferBusy) return
+    root.transferReport = null
+    root.notice = ""
+    root.importConfirm = false
+    // Отправляем подтверждённый payload, а не текущее содержимое поля.
+    var payload = String(root.importPayload || "")
+    root.importPayload = ""
+    if (payload.trim() === "") {
+      root.notice = "подтверждение устарело — нажмите «Импорт» снова"
       return
     }
     if (root.preview) {
@@ -457,6 +579,8 @@ Item {
         root.values = ({})
         root.loadPresetState()
       }
+      root.importPreview = null
+      root.importPayload = ""
     })
   }
 
@@ -473,8 +597,31 @@ Item {
 
   function requestUninstall() {
     if (root.uninstallBusy) return
-    root.uninstallConfirm = true
     root.uninstallError = ""
+    root.uninstallConfirm = false
+    if (root.preview) {
+      root.uninstallConfirm = true
+      return
+    }
+    // Сначала план (read-only): без него подтверждения нет.
+    root.uninstallPlan = null
+    root.uninstallBusy = true
+    Backend.invoke("app.uninstall_plan",
+                   { with_settings: root.uninstallWithSettings },
+      function(result, error) {
+        root.uninstallBusy = false
+        if (error) {
+          root.uninstallError = error
+          return
+        }
+        if (!result || typeof result !== "object" || result.ok === false) {
+          root.uninstallError = "план удаления не получен"
+            + (result && result.error ? ": " + String(result.error) : "")
+          return
+        }
+        root.uninstallPlan = result
+        root.uninstallConfirm = true
+      })
   }
 
   function cancelUninstall() {
@@ -502,12 +649,40 @@ Item {
         }
         var removed = Array.isArray(result.removed) ? result.removed.length : 0
         var skipped = Array.isArray(result.skipped) ? result.skipped.length : 0
+        root.uninstallPlan = null
         root.notice = "удалено: " + removed + " · пропущено: " + skipped
       })
   }
 
   // --- мастер -----------------------------------------------------------
   function requestWizard() {
+    root.notice = ""
+    root.loadError = ""
+    root.wizardConfirm = true
+  }
+
+  function cancelWizard() {
+    root.wizardConfirm = false
+  }
+
+  function applyWizardStatus(result) {
+    if (!result || typeof result !== "object") return false
+    if (result.wizard && typeof result.wizard === "object") {
+      root.wizardOverride = result.wizard
+      return true
+    }
+    if (result.step !== undefined) {
+      root.wizardOverride = {
+        needed: result.needed === true,
+        step: String(result.step || "")
+      }
+      return true
+    }
+    return false
+  }
+
+  function runWizard() {
+    root.wizardConfirm = false
     root.notice = ""
     root.loadError = ""
     if (root.preview) {
@@ -519,9 +694,16 @@ Item {
         root.notice = error
         return
       }
-      if (result && result.ok === false) {
-        root.notice = String(result.error || "мастер не сброшен")
+      if (!result || typeof result !== "object" || result.ok === false) {
+        root.notice = (result && result.error)
+          ? String(result.error) : "мастер не сброшен"
         return
+      }
+      if (!root.applyWizardStatus(result)) {
+        // Ответ без состояния — перечитываем статус, чтобы строка не врала.
+        Backend.invoke("wizard.status", {}, function(status, statusError) {
+          if (!statusError) root.applyWizardStatus(status)
+        })
       }
       root.wizardRequested()
     })
@@ -696,7 +878,8 @@ Item {
       Text {
         width: parent.width
         text: "Экспорт без секретов: адрес подписки в файл не попадает. "
-          + "Импорт проверяет каждый ключ и делает бэкап перед записью."
+          + "Импорт сначала показывает список ключей, пишет только после "
+          + "подтверждения и делает бэкап перед записью."
         textFormat: Text.PlainText
         color: root.dim
         font.family: root.fontFamily
@@ -721,7 +904,11 @@ Item {
         topPadding: Style.space(6)
         bottomPadding: Style.space(6)
         onTextChanged: {
-          if (root.transferText !== text) root.transferText = text
+          if (root.transferText !== text) {
+            root.transferText = text
+            // Ручной ввод/вставка после предпросмотра отменяет подтверждение.
+            root.invalidateImportConfirmation("текст изменился — проверьте снова")
+          }
         }
         background: Rectangle {
           radius: Style.cornerRadius > 0 ? Style.space(7) : 0
@@ -744,13 +931,40 @@ Item {
           label: "Импорт"
           primary: true
           enabled: !root.transferBusy && root.transferText.trim() !== ""
-          onActivated: root.importSettings()
+          onActivated: root.requestImport()
         }
 
         ActionButton {
           label: "Очистить"
           enabled: !root.transferBusy
           onActivated: root.clearTransfer()
+        }
+      }
+
+      Text {
+        width: parent.width
+        visible: root.importConfirm
+        text: root.importConfirmText
+        textFormat: Text.PlainText
+        color: root.fg
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.bodySmall
+        wrapMode: Text.WordWrap
+      }
+
+      Row {
+        spacing: Style.space(8)
+        visible: root.importConfirm
+
+        ActionButton {
+          label: "Импортировать"
+          primary: true
+          onActivated: root.confirmImport()
+        }
+
+        ActionButton {
+          label: "Отмена"
+          onActivated: root.cancelImport()
         }
       }
 
@@ -788,7 +1002,35 @@ Item {
 
       ActionButton {
         label: "Пройти заново"
+        visible: !root.wizardConfirm
         onActivated: root.requestWizard()
+      }
+
+      Text {
+        width: parent.width
+        visible: root.wizardConfirm
+        text: "Сбросить прогресс и открыть мастер?"
+        textFormat: Text.PlainText
+        color: root.urgent
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.bodySmall
+        wrapMode: Text.WordWrap
+      }
+
+      Row {
+        spacing: Style.space(8)
+        visible: root.wizardConfirm
+
+        ActionButton {
+          label: "Сбросить и открыть"
+          primary: true
+          onActivated: root.runWizard()
+        }
+
+        ActionButton {
+          label: "Отмена"
+          onActivated: root.cancelWizard()
+        }
       }
     }
 
@@ -804,8 +1046,10 @@ Item {
 
       Text {
         width: parent.width
-        text: "Удаляет установленную версию 4 (агент, unit, плагин). "
-          + "Рабочий omavpn 3.x и чужие файлы не затрагиваются."
+        text: "Удаляет артефакты версии 4: omavpn-agent, omavpnctl и unit "
+          + "omavpn-agent.service. Чужие файлы без маркера v4 не трогаются. "
+          + "Общие настройки (~/.config/omavpn, ~/.local/state/omavpn) — только "
+          + "по галочке и только если другой версии не найдено."
         textFormat: Text.PlainText
         color: root.dim
         font.family: root.fontFamily
@@ -830,7 +1074,7 @@ Item {
         visible: !root.uninstallConfirm
 
         ActionButton {
-          label: root.uninstallBusy ? "удаляю…" : "Удалить"
+          label: root.uninstallBusy ? "работаю…" : "Удалить"
           primary: true
           enabled: !root.uninstallBusy
           onActivated: root.requestUninstall()
@@ -840,8 +1084,7 @@ Item {
       Text {
         width: parent.width
         visible: root.uninstallConfirm
-        text: "Удалить программу" + (root.uninstallWithSettings ? " вместе с настройками" : "")
-          + "? Действие необратимо."
+        text: root.uninstallConfirmText
         textFormat: Text.PlainText
         color: root.urgent
         font.family: root.fontFamily
@@ -872,11 +1115,21 @@ Item {
         visible: root.uninstallPlan !== null
         text: {
           if (root.uninstallPlan === null) return ""
-          var count = Array.isArray(root.uninstallPlan.files)
-            ? root.uninstallPlan.files.length : 0
-          var tail = root.uninstallPlan.remove_settings === true
-            ? "настройки и данные попадут в план" : "настройки сохранятся"
-          return "будет затронуто путей: " + count + " · " + tail
+          var files = Array.isArray(root.uninstallPlan.files)
+            ? root.uninstallPlan.files : []
+          var text = "будет снято файлов: " + files.length
+          if (root.uninstallPlan.remove_settings === true) {
+            var settings = (root.uninstallPlan.settings
+              && typeof root.uninstallPlan.settings === "object")
+              ? root.uninstallPlan.settings : ({})
+            text += settings.remove === true
+              ? " · настройки: " + (Array.isArray(settings.dirs)
+                                   ? settings.dirs.length : 0) + " каталог(ов)"
+              : " · настройки не тронутся"
+          } else {
+            text += " · настройки сохранятся"
+          }
+          return text
         }
         textFormat: Text.PlainText
         color: root.fg
@@ -905,6 +1158,32 @@ Item {
             font.family: root.fontFamily
             font.pixelSize: Style.font.caption
             elide: Text.ElideMiddle
+          }
+        }
+      }
+
+      Column {
+        width: parent.width
+        spacing: Style.space(1)
+        visible: root.uninstallPlan !== null
+
+        Repeater {
+          model: (root.uninstallPlan !== null && Array.isArray(root.uninstallPlan.skipped))
+            ? root.uninstallPlan.skipped : []
+
+          delegate: Text {
+            id: skipRow
+            required property var modelData
+            width: parent.width
+            text: (skipRow.modelData && skipRow.modelData.path
+              ? String(skipRow.modelData.path) : "?")
+              + " — " + (skipRow.modelData && skipRow.modelData.reason
+              ? String(skipRow.modelData.reason) : "без причины")
+            textFormat: Text.PlainText
+            color: root.warning
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.caption
+            wrapMode: Text.WordWrap
           }
         }
       }

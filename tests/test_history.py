@@ -246,6 +246,17 @@ def test_daily_window_expires_recorded_checks(sandbox):
     assert (summary["checks"], summary["uptime"]) == (0, None)
 
 
+def test_window_clamps_to_max_age_and_keeps_default_for_bad_input(sandbox):
+    """hours > срока хранения — 48 (фактическое окно), ≤0/None/строка — 24."""
+    history.append(_snapshot(), now=NOW)
+    assert history.summary(hours=168, now=NOW)["window"] == history.MAX_AGE_HOURS
+    report = history.report(hours=168, now=NOW)
+    assert report["summary"]["window"] == history.MAX_AGE_HOURS
+    assert report["history_summary"]["window"] == history.DEFAULT_WINDOW_HOURS
+    for bad in (0, -5, None, "abc"):
+        assert history.summary(hours=bad, now=NOW)["window"] == history.DEFAULT_WINDOW_HOURS
+
+
 def test_legacy_observations_survive_conversion_and_age_out(sandbox):
     rows = [
         {"at": NOW - 25 * 3600, "level": "down"},

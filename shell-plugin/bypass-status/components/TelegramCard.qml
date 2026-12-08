@@ -54,8 +54,8 @@ Card {
 
   Component.onCompleted: {
     if (root.preview) {
-      // Демо: Backend не зовём, ключ берём из previewModel, если он там есть.
-      if (root.previewModel.secret) root.secret = String(root.previewModel.secret)
+      // Демо: Backend не зовём. Секрет по умолчанию скрыт и в демо.
+      return
     } else if (!root.hasData) {
       root.load()
     }
@@ -78,9 +78,7 @@ Card {
         return
       }
       root.config = result
-      // Ключ нужен для настройки MTProto — подтягиваем сразу, даже если
-      // мост сейчас выключен: ключ от этого не пропадает.
-      if (root.hasData && root.secretConfigured) root.loadSecret()
+      // Секрет при открытии вкладки не запрашиваем: только по кнопке.
     })
   }
 
@@ -102,6 +100,58 @@ Card {
       root.secret = String(result.secret)
       root.secretError = ""
     })
+  }
+
+  // «Показать ключ»: запросить секрет и вывести его в поле.
+  function revealSecret() {
+    root.copyNote = ""
+    if (root.preview) {
+      var demo = String(root.previewModel.secret || "")
+      if (demo === "") {
+        root.secretError = "ключ не получен"
+        return
+      }
+      root.secret = demo
+      root.secretError = ""
+      return
+    }
+    root.loadSecret()
+  }
+
+  // «Скопировать ключ»: секрет идёт в буфер и не пишется в видимое свойство.
+  function copySecret() {
+    root.copyNote = ""
+    if (root.preview) {
+      var demo = String(root.previewModel.secret || "")
+      if (demo === "") {
+        root.secretError = "ключ не получен"
+        return
+      }
+      Quickshell.clipboardText = demo
+      root.copyNote = "секрет скопирован"
+      return
+    }
+    if (root.secretBusy) return
+    root.secretBusy = true
+    root.secretError = ""
+    Backend.invoke("telegram.secret", {}, function(result, error) {
+      root.secretBusy = false
+      if (error || !result || result.ok !== true || !result.secret) {
+        // Причина без значения ключа: в панели не должно светиться ничего.
+        root.secretError = "ключ не получен"
+        return
+      }
+      Quickshell.clipboardText = String(result.secret)
+      root.copyNote = "секрет скопирован"
+      root.secretError = ""
+    })
+  }
+
+  // «Скрыть»: убрать ключ из видимого поля.
+  function hideSecret() {
+    root.secret = ""
+    root.secretError = ""
+    root.copyNote = ""
   }
 
   function copy(text) {
@@ -247,6 +297,39 @@ Card {
     wrapMode: Text.WordWrap
   }
 
+  // Маленькая кнопка для действий с секретом.
+  component SmallButton: Rectangle {
+    id: small
+    property string label: ""
+    signal activated()
+
+    width: smallLabel.implicitWidth + Style.space(16)
+    height: Style.space(22)
+    radius: Style.cornerRadius > 0 ? Style.space(6) : 0
+    color: smallHover.containsMouse
+      ? Style.hoverFillFor(root.foreground, root.accent) : "transparent"
+    border.width: 1
+    border.color: Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.45)
+
+    Text {
+      id: smallLabel
+      anchors.centerIn: parent
+      text: small.label
+      textFormat: Text.PlainText
+      color: root.accent
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.caption
+    }
+
+    MouseArea {
+      id: smallHover
+      anchors.fill: parent
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onClicked: small.activated()
+    }
+  }
+
   // --- содержимое -------------------------------------------------------
   Column {
     id: body
@@ -347,6 +430,34 @@ Card {
         font.pixelSize: Style.font.caption
       }
 
+      Text {
+        width: parent.width
+        visible: root.secretConfigured && root.secret === ""
+          && !root.secretBusy && root.secretError === ""
+        text: "секрет настроен, скрыт"
+        textFormat: Text.PlainText
+        color: root.dim
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+        wrapMode: Text.WordWrap
+      }
+
+      Row {
+        spacing: Style.space(6)
+        visible: root.secretConfigured && root.secret === ""
+          && !root.secretBusy && root.secretError === ""
+
+        SmallButton {
+          label: "Показать ключ"
+          onActivated: root.revealSecret()
+        }
+
+        SmallButton {
+          label: "Скопировать ключ"
+          onActivated: root.copySecret()
+        }
+      }
+
       AddressRow {
         visible: root.secret !== ""
         label: "Секрет"
@@ -356,6 +467,16 @@ Card {
         accent: root.accent
         fontFamily: root.fontFamily
         onCopyRequested: root.copy(root.secret)
+      }
+
+      Row {
+        spacing: Style.space(6)
+        visible: root.secret !== ""
+
+        SmallButton {
+          label: "Скрыть"
+          onActivated: root.hideSecret()
+        }
       }
 
       Text {
@@ -382,7 +503,7 @@ Card {
           "Telegram → Настройки → Продвинутые → Тип подключения → Добавить прокси.",
           "Выберите MTProto.",
           "Укажите: Сервер — " + root.tgHost + ", Порт — " + root.tgPort
-            + ", Секрет — скопируйте из поля «Секрет» выше.",
+            + ", Секрет — нажмите «Скопировать ключ» выше.",
           "Сохраните и включите прокси."
         ]
       }

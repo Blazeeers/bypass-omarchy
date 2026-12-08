@@ -75,12 +75,21 @@ def _str(value: Any) -> str:
 
 
 def _window(hours: Any) -> float:
+    """Окно сводки: положительное число, но не шире срока хранения.
+
+    ``hours`` больше :data:`MAX_AGE_HOURS` не откатывается молча к суткам —
+    иначе запрос «за неделю» показывал бы 24 ч. Запрос ограничивается до
+    фактического срока хранения, и ``summary.window`` отражает это же число.
+    Некорректное значение (≤0, NaN, не число) — окно по умолчанию.
+    """
     try:
         value = float(hours)
     except (TypeError, ValueError):
         return DEFAULT_WINDOW_HOURS
-    if not 0 < value <= MAX_AGE_HOURS:
+    if not value > 0:  # NaN тоже сюда: сравнение с NaN ложно.
         return DEFAULT_WINDOW_HOURS
+    if value > MAX_AGE_HOURS:
+        return MAX_AGE_HOURS
     return value
 
 

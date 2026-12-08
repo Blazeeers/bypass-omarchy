@@ -111,11 +111,15 @@ Item {
         root.errorText = error
         return
       }
-      if (result && result.ok === false) {
-        root.errorText = String(result.error || "история не получена")
+      if (!result || typeof result !== "object" || Array.isArray(result)) {
+        root.errorText = "история не получена: пустой или неверный ответ агента"
         return
       }
-      if (!result || typeof result !== "object") return
+      if (result.ok === false) {
+        root.errorText = "история не получена: "
+          + String(result.error || "ошибка агента")
+        return
+      }
       root.rows = Array.isArray(result.rows) ? result.rows : []
       root.summary = (result.summary && typeof result.summary === "object")
         ? result.summary : ({})
@@ -149,7 +153,7 @@ Item {
   }
 
   readonly property string summaryLine: {
-    var window = root.metric("window_hours")
+    var window = root.windowHours()
     var parts = [
       "аптайм " + root.uptimeText(),
       "сбоев " + root.numberText("failures"),
@@ -157,7 +161,7 @@ Item {
       "лечений " + root.numberText("heals"),
       "записей " + root.numberText("checks")
     ]
-    if (window !== null) parts.push("окно " + String(window) + " ч")
+    if (window !== null && window !== undefined) parts.push("окно " + String(window) + " ч")
     return parts.join(" · ")
   }
 
@@ -244,8 +248,15 @@ Item {
   }
 
   function windowSummaryText() {
-    return "за " + root.windowHours() + " ч · сбоев: " + root.downCount
-      + " · замечаний: " + root.degradedCount
+    return "за " + root.windowHours() + " ч · сбоев: " + root.failureCount()
+      + " · записей с замечаниями: " + root.degradedCount
+  }
+
+  // Сбои — из сводки (summary.failures), иначе по строкам ленты.
+  function failureCount() {
+    var value = root.metric("failures")
+    if (value === null || value === undefined || value === "") return root.downCount
+    return Number(value)
   }
 
   // Подпись сегмента под полосой: время — уровень, узел, проблемные проверки.

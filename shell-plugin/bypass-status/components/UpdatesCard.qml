@@ -34,6 +34,8 @@ Item {
   property var localUpdates: null
   property bool checkBusy: false
   property bool updateBusy: false
+  // Какой компонент обновляется сейчас: блокирует повторный клик.
+  property string updatingComponent: ""
   property var lastResult: null
   property string note: ""
 
@@ -53,12 +55,14 @@ Item {
   readonly property bool checked: root.checkedTs > 0
   readonly property string dataError: String(root.current ? root.current.error || "" : "")
   readonly property bool busy: root.checkBusy || root.updateBusy
+    || root.updatingComponent !== ""
   readonly property var componentOrder: ["zapret", "tgws", "xray-core"]
 
   readonly property string statusText: {
     if (root.checkBusy) return "проверяю…"
-    if (root.updateBusy) return "обновляю…"
-    if (!root.checked && root.dataError !== "") return "нет ответа GitHub: " + root.dataError
+    if (root.updateBusy || root.updatingComponent !== "") return "обновляю…"
+    if (root.dataError !== "" && root.outdated.length === 0)
+      return "проверка не удалась: " + root.dataError
     if (!root.checked) return "не проверялось"
     if (root.outdated.length > 0) return "есть обновления: " + root.outdated.join(", ")
     return "всё актуально · " + root.hhmm(root.checkedTs)
@@ -68,17 +72,33 @@ Item {
     var report = root.lastResult
     if (!report || typeof report !== "object") return ""
     var parts = []
+    if (report.deferred === true)
+      parts.push("обновление отложено: установщик открыт в терминале")
     if (Array.isArray(report.updated) && report.updated.length > 0)
       parts.push("обновлено: " + report.updated.join(", "))
     if (Array.isArray(report.failed) && report.failed.length > 0)
       parts.push("не удалось: " + report.failed.join(", "))
     if (Array.isArray(report.rolled_back) && report.rolled_back.length > 0)
       parts.push("откат: " + report.rolled_back.join(", "))
+    if (Array.isArray(report.messages)) {
+      for (var i = 0; i < report.messages.length; i++) {
+        var message = String(report.messages[i] || "")
+        if (message !== "") parts.push(message)
+      }
+    }
     if (report.errors && typeof report.errors === "object") {
       for (var key in report.errors) parts.push(key + ": " + String(report.errors[key]))
     }
+    if (Array.isArray(report.notes)) {
+      for (var n = 0; n < report.notes.length; n++) {
+        var note = String(report.notes[n] || "")
+        if (note !== "" && parts.indexOf(note) < 0) parts.push(note)
+      }
+    }
+    if (report.manual === true) parts.push("нужен ручной шаг")
     if (parts.length === 0) return report.ok === false
       ? "не удалось (подробностей нет)" : "обновлять нечего"
+    if (report.ok === false) return "не удалось · " + parts.join(" · ")
     return parts.join(" · ")
   }
 
@@ -172,7 +192,69 @@ Item {
     })
   }
 
+  function runComponent(name) {
+    var component = String(name || "")
+    if (component === "" || root.busy) return
+    root.lastResult = null
+    root.note = ""
+    if (root.preview) {
+      root.lastResult = root.previewResult !== null && root.previewResult !== undefined
+        ? root.previewResult
+        : { ok: true, updated: [component], failed: [], rolled_back: [], errors: {} }
+      root.note = "демо: обновление не выполнялось, показан образец отчёта"
+      return
+    }
+    root.updatingComponent = component
+    Backend.invoke("updates.update_component", { name: component },
+      function(result, error) {
+        root.updatingComponent = ""
+        if (error) {
+          root.note = error
+          return
+        }
+        if (!result || typeof result !== "object") {
+          root.note = "агент не вернул отчёт об обновлении"
+          return
+        }
+        root.lastResult = result
+        Backend.invoke("updates.get", {}, function(cached, cachedError) {
+          if (!cachedError && cached && typeof cached === "object") {
+            root.localUpdates = cached
+          }
+        })
+      })
+  }
+
   // --- кнопка -----------------------------------------------------------
+  component RowAction: Item {
+    id: rowAction
+    property string label: ""
+    property bool active: false
+    property color tone: root.warning
+    signal activated()
+
+    implicitWidth: Style.space(64)
+    implicitHeight: Style.space(16)
+
+    Text {
+      anchors.fill: parent
+      text: rowAction.label
+      textFormat: Text.PlainText
+      color: rowAction.tone
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.caption
+      elide: Text.ElideRight
+    }
+
+    MouseArea {
+      anchors.fill: parent
+      enabled: rowAction.active
+      hoverEnabled: true
+      cursorShape: rowAction.active ? Qt.PointingHandCursor : Qt.ArrowCursor
+      onClicked: rowAction.activated()
+    }
+  }
+
   component ButtonPill: Rectangle {
     id: pill
     property string label: ""
@@ -234,7 +316,7 @@ Item {
         width: Math.max(0, parent.width - spinner.width - parent.spacing)
         text: root.statusText
         textFormat: Text.PlainText
-        color: (root.outdated.length > 0 || (!root.checked && root.dataError !== ""))
+        color: (root.outdated.length > 0 || root.dataError !== "")
           ? root.warning : root.foreground
         font.family: root.fontFamily
         font.pixelSize: Style.font.bodySmall
@@ -310,13 +392,13 @@ Item {
             elide: Text.ElideRight
           }
 
-          Text {
-            width: Style.space(64)
-            text: row.stale ? "обновить" : (row.info.installed ? "актуально" : "")
-            textFormat: Text.PlainText
-            color: row.stale ? root.warning : root.muted
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.caption
+          RowAction {
+            label: root.updatingComponent === row.modelData ? "обновляю…"
+              : (row.stale ? "обновить"
+                 : (row.info.installed ? "актуально" : ""))
+            active: row.stale && !root.busy
+            tone: row.stale ? root.warning : root.muted
+            onActivated: root.runComponent(row.modelData)
           }
         }
       }
@@ -347,14 +429,13 @@ Item {
           elide: Text.ElideRight
         }
 
-        Text {
-          width: Style.space(64)
-          text: root.program.outdated === true ? "обновить"
-            : (root.program.installed ? "актуально" : "")
-          textFormat: Text.PlainText
-          color: root.program.outdated === true ? root.warning : root.muted
-          font.family: root.fontFamily
-          font.pixelSize: Style.font.caption
+        RowAction {
+          label: root.updatingComponent === "program" ? "обновляю…"
+            : (root.program.outdated === true ? "обновить"
+               : (root.program.installed ? "актуально" : ""))
+          active: root.program.outdated === true && !root.busy
+          tone: root.program.outdated === true ? root.warning : root.muted
+          onActivated: root.runComponent("program")
         }
       }
     }

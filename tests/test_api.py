@@ -557,6 +557,19 @@ def test_history_and_diagnose_via_api(agent):
     assert diag["ok"] is True and isinstance(diag["items"], list)
 
 
+def test_history_get_clamps_window_to_max_age(agent):
+    """hours больше срока хранения — окно 48, а не молчаливые 24; ≤0 — сутки."""
+    report = rpc(agent.socket_path, "history.get", {"hours": 168})["result"]
+    assert report["summary"]["window"] == history.MAX_AGE_HOURS
+    # Сохранённая в state суточная сводка остаётся суточной.
+    assert report["history_summary"]["window"] == history.DEFAULT_WINDOW_HOURS
+
+    zero = rpc(agent.socket_path, "history.get", {"hours": 0})["result"]
+    assert zero["summary"]["window"] == history.DEFAULT_WINDOW_HOURS
+    negative = rpc(agent.socket_path, "history.get", {"hours": -5})["result"]
+    assert negative["summary"]["window"] == history.DEFAULT_WINDOW_HOURS
+
+
 def test_checks_crud_via_api(agent):
     empty = rpc(agent.socket_path, "checks.list")["result"]
     assert empty["ok"] is True and empty["checks"] == []
@@ -714,8 +727,28 @@ def test_telegram_config_falls_back_to_socks5(agent):
     assert any("SOCKS5" in line for line in result["instructions"])
 
 
+def _make_v4_artifacts(home: Path) -> tuple[Path, Path, Path]:
+    """Положить v4-артефакты (agent/ctl/unit) с маркерами, как после install.sh."""
+    bin_dir = home / ".local" / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    agent_script = bin_dir / "omavpn-agent"
+    agent_script.write_text(
+        "#!/usr/bin/env python3\nfrom omavpn_core.server import AgentServer\n",
+        encoding="utf-8",
+    )
+    ctl_script = bin_dir / "omavpnctl"
+    ctl_script.write_text("#!/usr/bin/env python3\nimport omavpn_core.api\n", encoding="utf-8")
+    units_dir = home / ".config" / "systemd" / "user"
+    units_dir.mkdir(parents=True, exist_ok=True)
+    unit = units_dir / "omavpn-agent.service"
+    unit.write_text("[Service]\nExecStart=%h/.local/bin/omavpn-agent\n", encoding="utf-8")
+    return agent_script, ctl_script, unit
+
+
 def test_uninstall_plan_only_reads(agent):
-    """План удаления перечисляет пути, но ничего не удаляет."""
+    """План удаления перечисляет реальные v4-цели и ничего не удаляет."""
+    home = paths.root()
+    agent_script, ctl_script, unit = _make_v4_artifacts(home)
     config.save_settings({})
     state_mod.save_state(state_mod.initial_state())
 
@@ -723,19 +756,74 @@ def test_uninstall_plan_only_reads(agent):
     assert plan["ok"] is True
     assert plan["remove_settings"] is False
     assert plan["settings_dir"] == str(paths.config_dir())
-    assert any(path.endswith("/.local/bin/omavpn") for path in plan["files"])
+    # files — только то, что реально снимает app.uninstall: v4 agent/ctl/unit.
+    assert set(plan["files"]) == {str(agent_script), str(ctl_script), str(unit)}
+    # Ни v3-скриптов, ни каталогов настроек в списке файлов нет.
+    assert not any(path.endswith("/.local/bin/omavpn") for path in plan["files"])
+    assert str(paths.config_dir()) not in plan["files"]
+    assert str(paths.state_dir()) not in plan["files"]
+    assert isinstance(plan["skipped"], list)
+    assert set(plan["settings"]) >= {"remove", "dirs", "reason"}
+    # v4 есть, чужой версии нет — настройки готовы к удалению по галочке.
+    assert plan["settings"]["remove"] is True
+    assert plan["settings"]["reason"] == ""
+    assert set(plan["settings"]["dirs"]) == {str(paths.config_dir()), str(paths.state_dir())}
+    # План ничего не удалил.
+    for path in (agent_script, ctl_script, unit):
+        assert path.exists()
     assert paths.settings_path().exists()
     assert paths.state_path().exists()
 
     purge = rpc(agent.socket_path, "app.uninstall_plan", {"with_settings": True})["result"]
     assert purge["ok"] is True
     assert purge["remove_settings"] is True
-    assert str(paths.config_dir()) in purge["files"]
-    # Даже с with_settings это только план: каталоги на месте.
+    # Даже с with_settings files остаются только v4-целями, каталоги — в settings.
+    assert set(purge["files"]) == {str(agent_script), str(ctl_script), str(unit)}
+    assert purge["settings"]["remove"] is True
     assert paths.config_dir().exists() and paths.state_dir().exists()
 
     bad = rpc(agent.socket_path, "app.uninstall_plan", {"with_settings": "yes"})
     assert bad["error"]["code"] == -32602
+
+
+def test_uninstall_plan_blocks_settings_for_other_version(agent):
+    """Чужая (не v4) версия в ~/.local/bin запрещает снимать общие настройки."""
+    home = paths.root()
+    _make_v4_artifacts(home)
+    legacy = home / ".local" / "bin" / "omavpn"
+    legacy.write_text("#!/usr/bin/env python3\nprint('omavpn v3')\n", encoding="utf-8")
+    config.save_settings({})
+    state_mod.save_state(state_mod.initial_state())
+
+    plan = rpc(agent.socket_path, "app.uninstall_plan", {"with_settings": True})["result"]
+    assert plan["settings"]["remove"] is False
+    assert plan["settings"]["dirs"] == []
+    assert "другая версия" in plan["settings"]["reason"]
+
+    result = rpc(agent.socket_path, "app.uninstall", {"with_settings": True})["result"]
+    assert result["ok"] is True
+    assert paths.config_dir().exists() and paths.state_path().exists()
+    assert any(
+        item["path"] == str(paths.config_dir())
+        and "другая версия" in item["reason"]
+        for item in result["skipped"]
+    )
+
+
+def test_uninstall_plan_settings_ready_when_only_v4(agent):
+    """Только v4, других версий нет — remove=true, dirs = config/state."""
+    home = paths.root()
+    _make_v4_artifacts(home)
+    config.save_settings({})
+    state_mod.save_state(state_mod.initial_state())
+
+    plan = rpc(agent.socket_path, "app.uninstall_plan", {"with_settings": True})["result"]
+    assert plan["settings"]["remove"] is True
+    assert set(plan["settings"]["dirs"]) == {
+        str(paths.config_dir()),
+        str(paths.state_dir()),
+    }
+    assert plan["settings"]["reason"] == ""
 
 
 def test_uninstall_removes_only_v4_artifacts(agent):

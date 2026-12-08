@@ -1350,64 +1350,7 @@ class Api:
             "instructions": instructions,
         }
 
-    # --- план удаления (Ф7b, G6) ------------------------------------------
-    #: Пути установки, которые снимаются всегда (как в uninstall.sh).
-    _UNINSTALL_FILES = (
-        ".local/bin/omavpn",
-        ".local/bin/omavpn-guard",
-        ".local/bin/bypass-status",
-        ".local/bin/omavpn-updater",
-        ".config/omarchy/plugins/io.github.blazeeers.omavpn",
-    )
-    _UNINSTALL_DATA = (
-        ".config/omavpn",
-        ".local/state/omavpn",
-        ".local/state/omavpn-guard",
-        ".local/share/omavpn",
-        ".cache/omavpn",
-    )
-
-    def _uninstall_call(self, method: str, params: dict[str, Any]) -> Any:
-        """Только план удаления: какие пути затронет команда. Ничего не стирает."""
-        if method != "app.uninstall_plan":
-            raise RpcError(ERROR_CODES["method_not_found"], f"метод не найден: {method}")
-        remove_settings = params.get("with_settings", params.get("remove_settings", False))
-        if not isinstance(remove_settings, bool):
-            raise RpcError(
-                ERROR_CODES["invalid_params"], "with_settings должно быть true/false"
-            )
-        home = paths.root(self.root)
-        settings_dir = paths.config_dir(self.root)
-        files = [str(home / relative) for relative in self._UNINSTALL_FILES]
-        # Юниты systemd: план перечисляет имена, не проверяя каждый файл.
-        units_dir = home / ".config" / "systemd" / "user"
-        files += [
-            str(units_dir / unit)
-            for unit in (
-                "omavpn-guard.service",
-                "omavpn-guard.timer",
-                "omavpn-autostart.service",
-                "omavpn-updates.service",
-                "omavpn-updates.timer",
-                "omavpn-refilter.service",
-                "omavpn-refilter.timer",
-                "omavpn-route-audit.service",
-                "omavpn-route-audit.timer",
-                "omavpn-route-recheck.service",
-                "omavpn-route-recheck.timer",
-            )
-        ]
-        if remove_settings:
-            # Без --purge эти каталоги сохраняются: план обязан это отражать.
-            files += [str(home / relative) for relative in self._UNINSTALL_DATA]
-        return {
-            "ok": True,
-            "files": files,
-            "settings_dir": str(settings_dir),
-            "remove_settings": remove_settings,
-        }
-
-    # --- удаление артефактов v4 (Ф7b, G6) ---------------------------------
+    # --- план удаления и удаление v4 (Ф7b, G6) ----------------------------
     #: Файлы, которые ставит v4. Боевого v3-плагина здесь нет и быть не должно:
     #: ``omavpn``/``omavpn-guard``/``bypass-status`` и ``~/.config/omavpn``
     #: снимает ``uninstall.sh`` вручную, из панели они не удаляются.
@@ -1435,6 +1378,109 @@ class Api:
             return False
         return True
 
+    def _other_version_installed(self, home: Path) -> str:
+        """Путь чужой (не v4) версии в ``~/.local/bin``; пусто — такой нет.
+
+        v3 ставит ``omavpn``/``bypass-status`` без маркеров v4. Если хоть один
+        такой файл есть, общие настройки снимать нельзя: они принадлежат ему.
+        """
+        for name in ("omavpn", "bypass-status"):
+            path = home / ".local" / "bin" / name
+            try:
+                exists = path.exists() or path.is_symlink()
+            except OSError:
+                exists = False
+            if exists and not self._is_v4_artifact(path):
+                return str(path)
+        return ""
+
+    def _settings_removal(self, home: Path, files: list[str]) -> dict[str, Any]:
+        """Можно ли снимать общие настройки: v4 есть и чужой версии нет."""
+        if not files:
+            return {
+                "remove": False,
+                "dirs": [],
+                "reason": "v4 не найден — настройки не трогаем",
+            }
+        other = self._other_version_installed(home)
+        if other:
+            return {
+                "remove": False,
+                "dirs": [],
+                "reason": "найдена другая версия omavpn — настройки не удалены",
+            }
+        dirs: list[str] = []
+        outside: list[str] = []
+        for directory in (paths.config_dir(self.root), paths.state_dir(self.root)):
+            if not directory.exists():
+                continue
+            if self._inside(directory, home):
+                dirs.append(str(directory))
+            else:
+                outside.append(str(directory))
+        if not dirs:
+            return {
+                "remove": False,
+                "dirs": [],
+                "reason": "нет каталогов настроек",
+            }
+        reason = (
+            "каталоги вне корня omavpn не тронуты: " + ", ".join(outside)
+            if outside else ""
+        )
+        return {"remove": True, "dirs": dirs, "reason": reason}
+
+    def _uninstall_targets(self, home: Path) -> dict[str, Any]:
+        """Read-only план: что реально снимет :meth:`_app_uninstall`.
+
+        Набор целей — только v4-артефакты (agent/ctl + unit), проверенные теми
+        же правилами, что и удаление. Старый список путей установки здесь
+        больше не используется: он перечислял v3-файлы, которые панель не
+        удаляет, и план расходился с удалением.
+        """
+        files: list[str] = []
+        skipped: list[dict[str, str]] = []
+        targets: list[Path] = [home / rel for rel in self._UNINSTALL_V4_FILES]
+        units_dir = home / ".config" / "systemd" / "user"
+        targets += [units_dir / unit for unit in self._UNINSTALL_V4_UNITS]
+        for path in targets:
+            shown = str(path)
+            if not self._inside(path, home):
+                skipped.append({"path": shown, "reason": "вне корня omavpn"})
+            elif not path.exists() and not path.is_symlink():
+                skipped.append({"path": shown, "reason": "нет файла"})
+            elif path.is_dir():
+                skipped.append({"path": shown, "reason": "это каталог, а не файл v4"})
+            elif not self._is_v4_artifact(path):
+                skipped.append({"path": shown, "reason": "нет маркера v4"})
+            else:
+                files.append(shown)
+        return {
+            "files": files,
+            "skipped": skipped,
+            "settings": self._settings_removal(home, files),
+            "settings_dir": str(paths.config_dir(self.root)),
+        }
+
+    def _uninstall_call(self, method: str, params: dict[str, Any]) -> Any:
+        """Только план удаления: какие пути затронет команда. Ничего не стирает."""
+        if method != "app.uninstall_plan":
+            raise RpcError(ERROR_CODES["method_not_found"], f"метод не найден: {method}")
+        remove_settings = params.get("with_settings", params.get("remove_settings", False))
+        if not isinstance(remove_settings, bool):
+            raise RpcError(
+                ERROR_CODES["invalid_params"], "with_settings должно быть true/false"
+            )
+        plan = self._uninstall_targets(paths.root(self.root))
+        return {
+            "ok": True,
+            "files": plan["files"],
+            "skipped": plan["skipped"],
+            "settings": plan["settings"],
+            "settings_dir": plan["settings_dir"],
+            "remove_settings": remove_settings,
+        }
+
     def _app_uninstall(self, params: dict[str, Any]) -> Any:
         """Снять артефакты v4 под root. Чужой файл с тем же именем не трогаем."""
         with_settings = params.get("with_settings", params.get("remove_settings", False))
@@ -1443,69 +1489,60 @@ class Api:
                 ERROR_CODES["invalid_params"], "with_settings должно быть true/false"
             )
         home = paths.root(self.root)
+        plan = self._uninstall_targets(home)
         removed: list[str] = []
-        skipped: list[dict[str, str]] = []
+        skipped: list[dict[str, str]] = list(plan["skipped"])
         errors: list[dict[str, str]] = []
 
-        targets: list[Path] = [home / rel for rel in self._UNINSTALL_V4_FILES]
-        units_dir = home / ".config" / "systemd" / "user"
-        targets += [units_dir / unit for unit in self._UNINSTALL_V4_UNITS]
-
-        for path in targets:
-            shown = str(path)
-            if not self._inside(path, home):
-                skipped.append({"path": shown, "reason": "вне корня omavpn"})
-                continue
-            if not path.exists() and not path.is_symlink():
-                skipped.append({"path": shown, "reason": "нет файла"})
-                continue
-            if path.is_dir():
-                skipped.append({"path": shown, "reason": "это каталог, а не файл v4"})
-                continue
-            if not self._is_v4_artifact(path):
-                # Боевой ``omavpn``/чужой файл: имя совпало, маркера v4 нет.
-                skipped.append({"path": shown, "reason": "нет маркера v4"})
-                continue
+        for shown in plan["files"]:
             try:
-                path.unlink()
+                Path(shown).unlink()
             except OSError as exc:
                 errors.append({"path": shown, "error": f"{type(exc).__name__}: {exc}"})
-                continue
-            removed.append(shown)
+            else:
+                removed.append(shown)
 
-        # Настройки — только вместе с реально снятыми артефактами v4: иначе на
+        # Настройки — только когда v4 реально снят и чужой версии нет: иначе на
         # боевой машине ``with_settings`` стёр бы живые данные v3.
+        settings = plan["settings"]
+        settings_dirs = (paths.config_dir(self.root), paths.state_dir(self.root))
         if with_settings:
             if not removed:
-                for directory in (paths.config_dir(self.root), paths.state_dir(self.root)):
-                    skipped.append({
-                        "path": str(directory),
-                        "reason": "v4 не найден — настройки не трогаем",
-                    })
+                reason = (
+                    "v4 не найден — настройки не трогаем"
+                    if not plan["files"]
+                    else "v4 не снят — настройки не трогаем"
+                )
+                for directory in settings_dirs:
+                    skipped.append({"path": str(directory), "reason": reason})
+            elif not settings["remove"]:
+                reason = settings["reason"] or "настройки не удалены"
+                for directory in settings_dirs:
+                    skipped.append({"path": str(directory), "reason": reason})
             else:
-                for directory in (paths.config_dir(self.root), paths.state_dir(self.root)):
-                    shown = str(directory)
-                    if not directory.exists():
-                        skipped.append({"path": shown, "reason": "нет каталога"})
-                        continue
-                    if not self._inside(directory, home):
-                        skipped.append({"path": shown, "reason": "вне корня omavpn"})
-                        continue
+                for shown in settings["dirs"]:
                     try:
-                        shutil.rmtree(directory)
+                        shutil.rmtree(Path(shown))
                     except OSError as exc:
-                        errors.append({"path": shown, "error": f"{type(exc).__name__}: {exc}"})
-                        continue
-                    removed.append(shown)
+                        errors.append({
+                            "path": shown,
+                            "error": f"{type(exc).__name__}: {exc}",
+                        })
+                    else:
+                        removed.append(shown)
         else:
-            for directory in (paths.config_dir(self.root), paths.state_dir(self.root)):
+            for directory in settings_dirs:
                 skipped.append({"path": str(directory), "reason": "настройки сохранены"})
 
         return {
             "ok": not errors,
             "removed": removed,
+            "files": removed,
             "skipped": skipped,
             "errors": errors,
+            "settings": settings,
+            "settings_dir": plan["settings_dir"],
+            "remove_settings": with_settings,
         }
 
     # --- вызовы -----------------------------------------------------------
