@@ -872,7 +872,12 @@ def reconcile_routes(
                 if not isinstance(domain, str) or not domain:
                     continue
                 entry = data.get(domain)
-                if isinstance(entry, dict):
+                if entry is not None:
+                    if not isinstance(entry, dict):
+                        # Краткая форма CLI ``{"домен": "direct"}`` — тоже
+                        # чужое правило: не перезаписываем, оставляем как есть.
+                        kept.append(domain)
+                        continue
                     if str(entry.get("reason") or "") != reason:
                         # Ручное правило, аудит или другой профиль сильнее.
                         kept.append(domain)

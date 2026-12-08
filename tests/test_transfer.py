@@ -539,3 +539,27 @@ def test_import_enabled_profile_on_clean_root_restores_routes(sandbox):
     }
     saved = config.load_settings().data["profiles"][0]
     assert saved["enabled"] is True and saved["domains"] == ["example.com"]
+
+
+def test_import_keeps_short_form_manual_override(sandbox):
+    _write_overrides({"example.com": "direct"})
+    profile = {
+        "id": "office",
+        "name": "Office",
+        "kind": "game",
+        "path": "proxy",
+        "domains": ["example.com"],
+        "enabled": True,
+    }
+
+    report = transfer.import_settings(
+        config.load_settings().data,
+        {"version": 1, "app": "omavpn", "settings": {"profiles": [profile]}},
+        root=sandbox,
+    )
+
+    assert report["ok"] is True
+    assert report["routes_applied"] == []
+    assert report["routes_kept"] == ["example.com"]
+    assert _overrides() == {"example.com": "direct"}
+    assert config.load_settings().data["profiles"][0]["enabled"] is True
