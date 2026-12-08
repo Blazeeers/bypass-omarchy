@@ -15,7 +15,13 @@ bash tgwsproxy/install.sh
 Ставит `tg-ws-proxy` в `~/.local/bin`, иконку, `.desktop`, автозапуск и запускает.
 Печатает ссылку `tg://proxy?...`.
 
-Альтернатива для Arch — AUR `tg-ws-proxy-bin` (системная установка, нужен sudo):
+Официальные бинарники tg-ws-proxy собираются только под amd64. На других
+архитектурах (aarch64/Asahi, armv7) установщик собирает консольный прокси из
+исходников в `~/.local/share/tgwsproxy/venv` (нужны `git`, `python3` и доступ к
+PyPI). Трея в такой сборке нет — ссылка и данные прокси есть в панели «Обходы».
+
+Альтернатива для Arch — AUR `tg-ws-proxy-bin` (системная установка, нужен sudo;
+только amd64):
 
 ```bash
 yay -S tg-ws-proxy-bin

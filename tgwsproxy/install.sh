@@ -1,13 +1,12 @@
 #!/usr/bin/env bash
 # Установка tg-ws-proxy (локальный MTProto-прокси для Telegram Desktop) без root.
-# Скачивает бинарь из последнего релиза, ставит иконку, .desktop и автозапуск.
+# Скачивает бинарь из релиза либо — если официальной сборки под эту архитектуру
+# нет — собирает консольный прокси из исходников в venv. Ставит иконку,
+# .desktop и автозапуск.
 set -euo pipefail
 
 REPO="Flowseal/tg-ws-proxy"
 VERSION="${TGWSPROXY_VERSION:-1.10.4}"
-ASSET="TgWsProxy_linux_amd64"
-URL="https://github.com/${REPO}/releases/download/v${VERSION}/${ASSET}"
-SHA256="${TGWSPROXY_SHA256:-818ce6c3c49b0e07f1ab689586adf3a23ec5106fd4f947848f7d8145f8ba2676}"
 ICON_URL="https://raw.githubusercontent.com/${REPO}/v${VERSION}/icon.ico"
 ICON_SHA256="${TGWSPROXY_ICON_SHA256:-4b3108858a414b35d0a6fde2e304fb7ae18e5b2831e69e9e492cfdb1b048009d}"
 
@@ -17,6 +16,25 @@ ICON_DIR="$HOME_DIR/.local/share/icons/hicolor/64x64/apps"
 APP_DIR="$HOME_DIR/.local/share/applications"
 AUTOSTART="$HOME_DIR/.config/autostart"
 CONF="$HOME_DIR/.config/TgWsProxy/config.json"
+SRC_DIR="$HOME_DIR/.local/share/tgwsproxy/src"
+VENV_DIR="$HOME_DIR/.local/share/tgwsproxy/venv"
+
+# Официальные бинарники tg-ws-proxy собираются только под amd64; на aarch64
+# (Asahi) и других архитектурах бинарь релиза не запустится. Там ставим
+# консольный прокси из исходников: виджету нужен слушающий порт и имя процесса.
+ARCH="$(uname -m 2>/dev/null || echo unknown)"
+case "$ARCH" in
+  x86_64|amd64)
+    ASSET="TgWsProxy_linux_amd64"
+    URL="https://github.com/${REPO}/releases/download/v${VERSION}/${ASSET}"
+    SHA256="${TGWSPROXY_SHA256:-818ce6c3c49b0e07f1ab689586adf3a23ec5106fd4f947848f7d8145f8ba2676}"
+    ;;
+  *)
+    ASSET=""
+    URL=""
+    SHA256=""
+    ;;
+esac
 
 say() { printf '\033[1;36m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m[!]\033[0m %s\n' "$*"; }
@@ -37,6 +55,64 @@ verify_sha256() { # $1 — файл, $2 — ожидаемый sha256, $3 — и
   say "sha256 $3 — ок"
 }
 
+install_release() {
+  say "Скачиваю tg-ws-proxy ($URL)"
+  local tmp
+  tmp="$(mktemp)"
+  curl -fL --retry 3 -o "$tmp" "$URL"
+  verify_sha256 "$tmp" "$SHA256" "$ASSET"
+  install -Dm755 "$tmp" "$BIN"
+  rm -f "$tmp"
+}
+
+install_source() { # $1 — версия (тег без v)
+  local ver="$1" tool
+  say "Официальной сборки под $ARCH нет — собираю из исходников v$ver (pip, без root)"
+  for tool in git python3; do
+    command -v "$tool" >/dev/null || { echo "Нужен '$tool' в PATH"; exit 1; }
+  done
+  rm -rf "$SRC_DIR" "$VENV_DIR"
+  mkdir -p "$SRC_DIR"
+  say "Исходники"
+  git clone --depth 1 --branch "v$ver" "https://github.com/${REPO}.git" "$SRC_DIR" >/dev/null
+  say "Python-окружение и зависимости (PyPI)"
+  python3 -m venv "$VENV_DIR"
+  "$VENV_DIR/bin/pip" install --upgrade pip >/dev/null 2>&1 || true
+  "$VENV_DIR/bin/pip" install --quiet "$SRC_DIR"
+  # Консольная сборка не создаёт конфиг сама: виджет берёт из него secret/port.
+  mkdir -p "$(dirname "$CONF")"
+  if [ ! -f "$CONF" ]; then
+    python3 - "$CONF" <<'PY'
+import json, os, sys
+path = sys.argv[1]
+with open(path, "w", encoding="utf-8") as handle:
+    json.dump({"port": 1443, "host": "127.0.0.1",
+               "secret": os.urandom(16).hex(),
+               "cfproxy": True, "h2": True, "pool_size": 4},
+              handle, indent=2)
+    handle.write("\n")
+PY
+    chmod 600 "$CONF"
+  fi
+  # Имя установленного файла — tg-ws-proxy: по нему работают pgrep в виджете
+  # и автозапуск. Обёртка читает актуальные secret/port из config.json.
+  cat > "$BIN" <<'EOS'
+#!/bin/sh
+# Сгенерировано tgwsproxy/install.sh: сборка из исходников (официальной
+# сборки под эту архитектуру нет). Параметры берём из config.json.
+case "${1:-}" in
+  --version|-v) cat "$HOME/.local/share/tgwsproxy/version" 2>/dev/null; exit 0 ;;
+esac
+CONF="$HOME/.config/TgWsProxy/config.json"
+VENV="$HOME/.local/share/tgwsproxy/venv"
+secret="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("secret",""))' "$CONF" 2>/dev/null || true)"
+port="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("port",1443))' "$CONF" 2>/dev/null || true)"
+exec "$VENV/bin/tg-ws-proxy" --port "${port:-1443}" ${secret:+--secret "$secret"} \
+  --log-file "$HOME/.config/TgWsProxy/proxy.log"
+EOS
+  chmod 0755 "$BIN"
+}
+
 for tool in curl sha256sum; do
   command -v "$tool" >/dev/null || { echo "Нужен '$tool' в PATH"; exit 1; }
 done
@@ -48,14 +124,15 @@ mkdir -p "$HOME_DIR/.local/bin" "$ICON_DIR" "$APP_DIR" "$AUTOSTART"
 # покажет версию, которой на диске нет.
 FRESH_INSTALL=0
 if [ -x "$BIN" ] && [ -z "${FORCE:-}" ]; then
-  say "tg-ws-proxy уже установлен: $("$BIN" --version 2>/dev/null || echo "$BIN")"
+  # Не запускаем "$BIN --version": PyInstaller-сборка может проигнорировать
+  # аргумент и стартовать прокси вместо печати версии — установщик зависал.
+  _ver="$(cat "$HOME_DIR/.local/share/tgwsproxy/version" 2>/dev/null || true)"
+  say "tg-ws-proxy уже установлен: ${_ver:-$BIN}"
+elif [ -n "$ASSET" ]; then
+  install_release
+  FRESH_INSTALL=1
 else
-  say "Скачиваю tg-ws-proxy ($URL)"
-  TMP="$(mktemp)"
-  curl -fL --retry 3 -o "$TMP" "$URL"
-  verify_sha256 "$TMP" "$SHA256" "TgWsProxy_linux_amd64"
-  install -Dm755 "$TMP" "$BIN"
-  rm -f "$TMP"
+  install_source "$VERSION"
   FRESH_INSTALL=1
 fi
 mkdir -p "$HOME_DIR/.local/share/tgwsproxy"
@@ -65,7 +142,7 @@ else
   # Уже установленный бинарь мог быть другой версии: записываем её, только
   # если она читается. Иначе оставляем прежнюю запись — подменять её версией
   # «запланированной загрузки» нельзя.
-  DETECTED="$("$BIN" --version 2>/dev/null \
+  DETECTED="$(timeout 5 "$BIN" --version 2>/dev/null \
     | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)"
   if [ -n "$DETECTED" ]; then
     printf '%s\n' "$DETECTED" > "$HOME_DIR/.local/share/tgwsproxy/version"
@@ -166,9 +243,15 @@ if command -v python3 >/dev/null && [ -f "$CONF" ]; then
   fi
 fi
 
+if [ -n "$ASSET" ]; then
+  tray_hint='иконка в трее -> «Открыть в Telegram», либо'
+else
+  tray_hint='трея в сборке из исходников нет — открой ссылку выше или панель «Обходы» → Telegram, либо'
+fi
+
 cat <<EOF
 
 Готово. tg-ws-proxy слушает ${HOST}:${PORT}.
-Подключи Telegram Desktop: иконка в трее -> «Открыть в Telegram», либо вручную
-(MTProto, 127.0.0.1:${PORT}, secret из $CONF).
+Подключи Telegram Desktop: $tray_hint
+вручную (MTProto, ${HOST}:${PORT}, secret из $CONF).
 EOF
