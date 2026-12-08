@@ -159,6 +159,19 @@ Item {
           withSettings: false, read: "uninstall" },
         { key: "uninstall.run", fn: "uninstallRun", read: "uninstall" }
       ]
+    if (m === "import_bad")
+      return [
+        { key: "bad.null", fn: "importRaw", text: "null", read: "import" },
+        { key: "bad.settings_null", fn: "importRaw",
+          text: '{"settings":null}', read: "import" },
+        { key: "bad.settings_array", fn: "importRaw",
+          text: '{"settings":[]}', read: "import" },
+        { key: "bad.array", fn: "importRaw", text: "[]", read: "import" },
+        { key: "bad.empty", fn: "importRaw", text: '{"settings":{}}', read: "import" },
+        { key: "bad.broken", fn: "importRaw", text: '{"', read: "import" },
+        { key: "good", fn: "importRaw",
+          text: '{"settings":{"theme":"dark"}}', read: "import" }
+      ]
     if (m === "import_edit")
       return [
         { key: "edit.preview", fn: "importPreview", payload: "A", read: "import" },
@@ -240,6 +253,9 @@ Item {
            ? JSON.stringify({ settings: { quiet: false } }) : "{")
       p.setTransferText(text)
       p.requestImport()
+    } else if (step.fn === "importRaw") {
+      p.setTransferText(step.text)
+      p.requestImport()
     } else if (step.fn === "importRequest") {
       p.requestImport()
     } else if (step.fn === "importEdit") {
@@ -314,6 +330,9 @@ Item {
                text: String(p.uninstallConfirmText), notice: String(p.notice) }
     if (step.read === "import")
       return { confirm: p.importConfirm === true, preview: p.importPreview !== null,
+               ok: p.importPreview !== null && p.importPreview.ok === true,
+               code: (p.importPreview && p.importPreview.error)
+                     ? String(p.importPreview.error) : "",
                payload: String(p.importPayload || ""),
                keys: (p.importPreview && p.importPreview.applied !== undefined
                       && p.importPreview.applied !== null)
@@ -692,6 +711,11 @@ def wizard_pending() -> Run:
 
 
 @pytest.fixture(scope="module")
+def import_bad() -> Run:
+    return _serve("import_bad")
+
+
+@pytest.fixture(scope="module")
 def import_edit() -> Run:
     return _serve("import_edit")
 
@@ -720,7 +744,7 @@ def history() -> Run:
 
 @pytest.mark.parametrize("name", [
     "uninstall_error", "uninstall_plan", "uninstall_run", "settings",
-    "wizard_pending", "import_edit", "import_edit_confirm",
+    "wizard_pending", "import_bad", "import_edit", "import_edit_confirm",
     "telegram", "updates", "history",
 ])
 def test_page_runs_without_harness_errors(request, name):
@@ -728,6 +752,7 @@ def test_page_runs_without_harness_errors(request, name):
     assert run.returncode == 0, run.stdout
     assert "DONE " in run.stdout, run.stdout
     assert "harness.error" not in run.stdout, run.stdout
+    assert "TypeError" not in run.stdout, run.stdout
 
 
 # --- 1. Удаление: план до подтверждения ----------------------------------
@@ -824,6 +849,32 @@ def test_import_invalid_json_reports_without_rpc(settings):
     assert step["confirm"] is False, step
     assert "не является JSON" in step["notice"], step
     assert len(settings.calls("transfer.import")) == 1, settings.calls("transfer.import")
+
+
+@pytest.mark.parametrize(("key", "code", "notice"), [
+    ("bad.null", "not_object", "нужен объект"),
+    ("bad.settings_null", "missing_settings", "нужен объект settings"),
+    ("bad.settings_array", "missing_settings", "нужен объект settings"),
+    ("bad.array", "not_object", "нужен объект"),
+    ("bad.empty", "empty_settings", "settings пуст"),
+    ("bad.broken", "invalid_json", "не является JSON"),
+])
+def test_import_preview_rejects_bad_payload(import_bad, key, code, notice):
+    """Кривой перенос отсекается до RPC, с кодом и понятным текстом."""
+    step = import_bad.step(key)
+    assert step["ok"] is False, step
+    assert step["code"] == code, step
+    assert notice in step["notice"], step
+    assert step["confirm"] is False, step
+
+
+def test_import_preview_valid_payload_and_no_writes(import_bad):
+    """Валидный JSON даёт подтверждение и ключи; кривые попытки ничего не пишут."""
+    good = import_bad.step("good")
+    assert good["ok"] is True, good
+    assert good["confirm"] is True, good
+    assert good["keys"] == "theme", good
+    assert import_bad.calls("transfer.import") == [], import_bad.calls("transfer.import")
 
 
 def test_import_text_change_resets_confirmation(import_edit):

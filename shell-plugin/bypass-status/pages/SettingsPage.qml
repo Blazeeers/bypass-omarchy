@@ -485,6 +485,12 @@ Item {
     })
   }
 
+  // Настоящий объект: null и массивы тоже проходят typeof === "object",
+  // а Object.keys(null) роняет страницу. JSON.parse("null") — валидный JSON.
+  function isPlainObject(value) {
+    return value !== null && typeof value === "object" && !Array.isArray(value)
+  }
+
   function previewImport(payload) {
     var parsed = null
     try {
@@ -492,11 +498,17 @@ Item {
     } catch (e) {
       return { ok: false, error: "invalid_json" }
     }
-    if (!parsed || typeof parsed !== "object" || typeof parsed.settings !== "object")
+    if (!root.isPlainObject(parsed))
+      return { ok: false, error: "not_object" }
+    if (!root.isPlainObject(parsed.settings))
       return { ok: false, error: "missing_settings" }
+    // Пустой объект — не перенос настроек: подтверждать нечего.
+    var keys = Object.keys(parsed.settings)
+    if (keys.length === 0)
+      return { ok: false, error: "empty_settings" }
     return {
       ok: true,
-      applied: Object.keys(parsed.settings),
+      applied: keys,
       skipped: [],
       dropped: [],
       backup: "",
@@ -518,8 +530,11 @@ Item {
     var preview = root.previewImport(payload)
     root.importPreview = preview
     if (preview.ok !== true) {
-      root.notice = preview.error === "invalid_json"
-        ? "файл не является JSON" : "в файле нет раздела settings"
+      var message = "нужен объект settings"
+      if (preview.error === "invalid_json") message = "файл не является JSON"
+      else if (preview.error === "not_object") message = "файл не подходит: нужен объект"
+      else if (preview.error === "empty_settings") message = "файл не подходит: settings пуст"
+      root.notice = message
       return
     }
     if (root.preview) {
