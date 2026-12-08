@@ -1361,6 +1361,63 @@ def test_transfer_import_theme_does_not_require_restart(sandbox, monkeypatch):
     assert "pending_apply" not in result
 
 
+def test_transfer_import_theme_in_full_export_does_not_require_restart(
+    sandbox, monkeypatch
+):
+    """Полный экспорт содержит routing_mode, но менять его никто не просил."""
+    config.save_settings({"routing_mode": "all", "theme": "dark"})
+    monkeypatch.setattr(state_mod, "load_state", lambda root: {"vpn": {"state": "on"}})
+    api = Api(root=sandbox)
+    exported = api.call("transfer.export", {})
+    exported["settings"]["theme"] = "light"
+
+    result = api.call("transfer.import", {"payload": exported})
+
+    assert result["ok"] is True
+    assert result["changed"] is True
+    assert result["changed_keys"] == ["theme"]
+    assert "routing_mode" in result["applied"]  # принят, но не изменён
+    assert "pending_apply" not in result
+    assert "requires_restart" not in result
+
+
+def test_transfer_export_refuses_unreadable_settings(sandbox):
+    path = paths.settings_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    raw = json.dumps({"mtu": 1400, "theme": "dark"}).encode("utf-16")
+    path.write_bytes(raw)
+
+    result = Api(root=sandbox).call("transfer.export", {})
+
+    assert result["ok"] is False
+    assert result["error"] == "settings_unreadable"
+    assert result["detail"]
+    assert "экспорт остановлен" in result["hint"]
+    assert path.read_bytes() == raw
+
+
+def test_transfer_import_routing_mode_change_still_requires_restart(
+    sandbox, monkeypatch
+):
+    """Настоящая смена живого ключа по-прежнему даёт pending_apply."""
+    config.save_settings({"routing_mode": "normal"})
+    monkeypatch.setattr(state_mod, "load_state", lambda root: {"vpn": {"state": "on"}})
+
+    result = Api(root=sandbox).call(
+        "transfer.import",
+        {
+            "payload": {
+                "version": 1,
+                "app": "omavpn",
+                "settings": {"routing_mode": "all"},
+            }
+        },
+    )
+
+    assert result["changed_keys"] == ["routing_mode"]
+    assert result["pending_apply"] is True
+
+
 def test_transfer_import_refuses_unreadable_settings(sandbox):
     path = paths.settings_path()
     path.parent.mkdir(parents=True, exist_ok=True)

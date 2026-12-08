@@ -640,3 +640,81 @@ def test_active_reports_markers_of_missing_profile(settings, monkeypatch):
     assert result["profiles"] == []
     assert result["orphans"] == ["gone"]
     assert result["orphan_domains"] == {"gone": ["gone.com"]}
+
+
+# --- reconcile_routes ------------------------------------------------------
+
+
+def _write_overrides(entries: dict) -> None:
+    path = paths.route_overrides_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(entries), encoding="utf-8")
+
+
+def _read_overrides() -> dict:
+    return json.loads(paths.route_overrides_path().read_text(encoding="utf-8"))
+
+
+def test_reconcile_routes_prunes_orphans_and_keeps_manual(sandbox):
+    _write_overrides(
+        {
+            "gone.com": {"path": "proxy", "reason": "profile:gone", "ts": 1},
+            "old.com": {"path": "proxy", "reason": "profile:office", "ts": 1},
+            "kept.com": {"path": "proxy", "reason": "profile:office", "ts": 1},
+            "manual.com": {"path": "direct", "reason": "", "ts": 1},
+        }
+    )
+    entries = [
+        {
+            "id": "office",
+            "enabled": True,
+            "path": "proxy",
+            "domains": ["kept.com", "new.com"],
+        }
+    ]
+
+    result = profiles.reconcile_routes(entries, root=sandbox)
+
+    assert result["ok"] is True
+    assert result["removed"] == ["gone.com", "old.com"]
+    assert result["applied"] == ["new.com"]
+    assert result["kept"] == []
+    assert result["changed"] is True
+    overrides = _read_overrides()
+    assert set(overrides) == {"kept.com", "manual.com", "new.com"}
+    assert overrides["manual.com"]["path"] == "direct"
+    assert overrides["new.com"]["reason"] == "profile:office"
+
+
+def test_reconcile_routes_does_not_take_ctrl_lock_when_locked(sandbox, monkeypatch):
+    def boom(path):  # pragma: no cover - вызов означал бы повторный flock
+        raise AssertionError("ctrl.lock взят повторно")
+
+    monkeypatch.setattr(profiles.store, "file_lock", boom)
+
+    result = profiles.reconcile_routes(
+        [{"id": "office", "enabled": True, "path": "proxy", "domains": ["a.com"]}],
+        root=sandbox,
+        locked=True,
+    )
+
+    assert result["ok"] is True
+    assert result["applied"] == ["a.com"]
+
+
+def test_reconcile_routes_takes_ctrl_lock_by_default(sandbox, monkeypatch):
+    seen: list[str] = []
+    real = profiles.store.file_lock
+
+    def spy(path):
+        seen.append(str(path))
+        return real(path)
+
+    monkeypatch.setattr(profiles.store, "file_lock", spy)
+
+    profiles.reconcile_routes(
+        [{"id": "office", "enabled": True, "path": "proxy", "domains": ["a.com"]}],
+        root=sandbox,
+    )
+
+    assert seen and seen[0].endswith("ctrl")

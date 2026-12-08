@@ -105,7 +105,12 @@ def _is_heal_entry(row: Any) -> bool:
     if any(marker in text for marker in activity_mod.NO_ACTION_MARKERS):
         return False
     kind = _str(row.get("kind")).lower()
-    return kind in _HEAL_KINDS or "перезапустил" in text or "вылеч" in text
+    return (
+        kind in _HEAL_KINDS
+        or "перезапустил" in text
+        or "вылеч" in text
+        or any(marker in text for marker in activity_mod.HEAL_MARKERS)
+    )
 
 
 def _merge_heals(
@@ -153,7 +158,11 @@ def _read(
             if _is_heal_entry(row) and row not in heals:
                 heals.append(row)
         return (
-            records(data.get("rows")),
+            # MAX_ROWS + 1: `_trim` держит до MAX_ROWS свежих строк плюс одну
+            # опорную до окна. Читаем ровно столько же, иначе следующий append
+            # срезал бы опорную строку и снова терял первый сбой после долгой
+            # стабильности.
+            records(data.get("rows"), MAX_ROWS + 1),
             records(data.get("checks")),
             heals,
         )

@@ -27,6 +27,7 @@ __all__ = [
     "LIMIT",
     "HISTORY_LIMIT",
     "NO_ACTION_MARKERS",
+    "HEAL_MARKERS",
     "normalize_entry",
     "merge_entries",
     "ActivityJournal",
@@ -58,7 +59,22 @@ NO_ACTION_MARKERS = (
     "heal упёрся",
     "откладываю",
     "дедлайн прогона",
+    # Соседние no-action строки guard, где «VPN» есть, а действия нет:
+    # обход уже включён («остаётся VPN»), поднять туннель не удалось
+    # («VPN не поднять», «VPN не поднимается»), шаги пропущены (нет
+    # cap_net_admin), попытка не удалась («не ожил», «не помог»).
+    "остаётся vpn",
+    "vpn не поднять",
+    "не поднимается",
+    "шаги пропущены",
+    "не ожил",
+    "не помог",
 )
+#: Фразы, которыми guard сообщает о состоявшемся восстановлении. Нужны, потому
+#: что в них может не быть слова «VPN»: «помог перебор стратегий», «помогла
+#: нода 3». Проверяются после :data:`NO_ACTION_MARKERS`, поэтому «не помог» и
+#: «не помогло» остаются наблюдениями.
+HEAL_MARKERS = ("помог",)
 
 _MAX_TEXT = 300
 _GUARD_LINE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\s+(.*\S)\s*$")
@@ -123,6 +139,10 @@ def _infer_kind(text: str) -> str:
     # трогаю». Слово «VPN» в такой строке не делает её лечением.
     if any(marker in low for marker in NO_ACTION_MARKERS):
         return "guard"
+    # Успешное восстановление может не упоминать VPN: «помог перебор
+    # стратегий», «помогла нода 3». Но «не помог» уже отсечён выше.
+    if any(marker in low for marker in HEAL_MARKERS):
+        return "heal"
     if any(
         word in low
         for word in ("поднял", "перезапуст", "restart", "heal", "леч", "туннел", "vpn")

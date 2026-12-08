@@ -482,3 +482,25 @@ def test_successful_heal_in_log_and_saved_history_counts_once(sandbox):
     report = history.report(hours=24, now=moment)
 
     assert report["history_summary"]["heals"] == 1
+
+
+def test_seed_row_survives_full_row_buffer(sandbox):
+    """Опорная строка не теряется, когда свежий буфер заполнен до MAX_ROWS."""
+    seed_at = NOW - 49 * 3600
+    history.append(_snapshot(node=(0, "seed")), now=seed_at)
+    for index in range(history.MAX_ROWS):
+        history.append(
+            _snapshot(node=(index + 1, f"node-{index}")),
+            now=NOW - 2 * 3600 + index * 10,
+        )
+
+    stored = json.loads(paths.history_path().read_text(encoding="utf-8"))
+    assert len(stored["rows"]) == history.MAX_ROWS + 1
+    assert stored["rows"][0]["at"] == seed_at
+
+    # Следующий тик не должен выбросить опорную строку при чтении.
+    history.append(_snapshot(node=(999, "later")), now=NOW)
+
+    stored = json.loads(paths.history_path().read_text(encoding="utf-8"))
+    assert len(stored["rows"]) == history.MAX_ROWS + 1
+    assert stored["rows"][0]["at"] == seed_at

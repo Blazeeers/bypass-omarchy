@@ -65,17 +65,22 @@ _LINK_RE = re.compile(
 _META_KEYS = ("schema",)
 
 
-def _subscription_url(root: str | os.PathLike[str] | None = None) -> str:
-    """Действующий адрес подписки: файл или ``OMAVPN_SUB_URL``.
+def _subscription_state(root: str | os.PathLike[str] | None = None) -> tuple[str, str]:
+    """Действующий адрес подписки и причина, если файл не прочитан.
 
     Ленивый импорт ``vpn``: он тянет CLI-обёртки, а этому модулю нужны только
     чтение/запись файла подписки. Никаких подпроцессов здесь не запускается.
+    Битый файл не роняет экспорт: адрес пуст, причина уходит в ``warnings``.
     """
     from . import vpn
 
     result = vpn.subscription_get(root=root)
-    url = result.get("url") if isinstance(result, dict) else ""
-    return url if isinstance(url, str) else ""
+    if not isinstance(result, dict):
+        return "", ""
+    url = result.get("url")
+    url = url if isinstance(url, str) else ""
+    error = "" if result.get("ok", True) else str(result.get("error") or "")
+    return url, error
 
 
 def _write_subscription(
@@ -108,10 +113,12 @@ def export(
 
     Подписка живёт отдельным файлом, а не в ``settings.json``: с галочкой её
     действующий адрес попадает в ``settings.subscription_url``. Без галочки
-    файл подписки не читается вовсе.
+    файл подписки не читается вовсе. Если файл подписки не прочитан (не UTF-8,
+    нет прав), экспорт не падает: адреса нет, а причина лежит в ``warnings``.
     """
     source = settings if isinstance(settings, dict) else {}
     exported: dict[str, Any] = {}
+    warnings: list[str] = []
     for key, value in source.items():
         if key in _META_KEYS:
             continue
@@ -121,18 +128,25 @@ def export(
     if include_secrets:
         # Файл — канонический источник: settings.subscription_url из старых
         # файлов остаётся, только если подписки на диске нет.
-        subscription = _subscription_url(root)
+        subscription, subscription_error = _subscription_state(root)
         if subscription:
             exported["subscription_url"] = subscription
+        elif subscription_error:
+            # Один нечитаемый файл подписки не должен отменять экспорт
+            # остальных настроек; причина видна в отчёте.
+            warnings.append(f"подписка не прочитана: {subscription_error}")
     else:
         exported = secrets.redact_obj(exported)
-    return {
+    result = {
         "version": FORMAT_VERSION,
         "app": APP_NAME,
         "exported_at": int(time.time()),
         "secrets_included": bool(include_secrets),
         "settings": exported,
     }
+    if warnings:
+        result["warnings"] = warnings
+    return result
 
 
 def _fail(error: str, **extra: Any) -> dict[str, Any]:
@@ -381,6 +395,17 @@ def import_settings(
     оверрайды. ``routes_locked=True`` — вызывающий уже держит
     ``state/ctrl.lock`` (API берёт его раньше ``settings.json.lock``, как
     ``omavpn on``).
+
+    ``profiles`` проверяется по элементам: невалидный объект отменяет **всё**
+    поле (а не только себя), потому что импорт заменяет список целиком и
+    частичный результат стёр бы профили, которых в файле нет. Принятые
+    элементы видны в ``applied``, причина отказа — в ``skipped_reasons``.
+
+    Импорт не транзакция на два файла: подписка пишется до ``settings.json``,
+    а ``route_overrides.json`` приводится к профилям после сохранения
+    настроек. При сбое посередине ``ok=false`` и ``error``/``routes_error``
+    называют, что записано, но отката нет — настройки и маршруты остаются
+    согласованными по отдельности.
     """
     data, size, error = _decode(payload)
     if data is None:

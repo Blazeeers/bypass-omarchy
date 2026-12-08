@@ -434,14 +434,28 @@ class Api:
     ) -> Any:
         """Экспорт возвращает словарь для файла, импорт пишет под ``root``."""
         loaded = config.load_settings(self.root)
-        if method == "transfer.import" and not loaded.ok:
-            # Импорт поверх нечитаемого settings.json раньше брал умолчания и
-            # затирал профиль/поведение. Никаких записей до явного исправления.
+        if not loaded.ok:
+            # Нечитаемый settings.json — стоп в обе стороны. Импорт раньше брал
+            # умолчания и затирал профиль/поведение, а экспорт молча выгружал
+            # умолчания вместо настроек: оба случая выглядят как успех.
+            backup = str(loaded.backup) if loaded.backup else ""
+            if method == "transfer.export":
+                return {
+                    "ok": False,
+                    "error": "settings_unreadable",
+                    "detail": loaded.error,
+                    "backup": backup,
+                    "hint": (
+                        "settings.json не прочитан — экспорт остановлен, чтобы "
+                        "не выгрузить умолчания вместо ваших настроек; "
+                        "исправьте файл или восстановите копию"
+                    ),
+                }
             return {
                 "ok": False,
                 "error": "settings_unreadable",
                 "detail": loaded.error,
-                "backup": str(loaded.backup) if loaded.backup else "",
+                "backup": backup,
                 "hint": (
                     "settings.json не прочитан — импорт ничего не изменил; "
                     "исправьте файл или восстановите копию"
@@ -1657,11 +1671,14 @@ class Api:
                 else:
                     result = self._transfer_call(method, params)
             if method == "transfer.import" and isinstance(result, dict):
-                applied_keys = set(result.get("applied") or [])
+                # Только реально изменённые ключи: `applied` включает и те, что
+                # уже имели то же значение. Иначе полный экспорт с правкой одной
+                # темы давал `pending_apply` из-за неизменного `routing_mode`.
+                changed_keys = set(result.get("changed_keys") or [])
                 routes_changed = bool(
                     result.get("routes_removed") or result.get("routes_applied")
                 )
-                if routes_changed or applied_keys & LIVE_RESTART_SETTINGS:
+                if routes_changed or changed_keys & LIVE_RESTART_SETTINGS:
                     # Изменения в конфиге есть, но работающий sing-box их не
                     # перечитает до перезапуска.
                     return self._mark_pending_apply(result)
