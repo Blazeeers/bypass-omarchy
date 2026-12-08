@@ -232,6 +232,7 @@ Item {
     var r = root.transferReport
     if (!r || typeof r !== "object") return ""
     if (r.ok === false) return "Импорт не применён: " + String(r.error || "ошибка")
+      + (r.hint ? " — " + String(r.hint) : "")
     var applied = Array.isArray(r.applied) ? r.applied.length : 0
     var skipped = Array.isArray(r.skipped) ? r.skipped.length : 0
     var dropped = Array.isArray(r.dropped) ? r.dropped.length : 0
