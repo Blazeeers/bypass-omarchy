@@ -36,6 +36,7 @@ import os
 import re
 import time
 import uuid
+from contextlib import nullcontext
 from typing import Any, Iterable
 
 from . import config, paths, store, vpn
@@ -761,6 +762,7 @@ def prune_routes(
     profile_ids: Iterable[Any],
     *,
     root: str | os.PathLike[str] | None = None,
+    locked: bool = False,
 ) -> dict[str, Any]:
     """Снять оверрайды, оставшиеся от исчезнувших/выключенных профилей.
 
@@ -770,8 +772,10 @@ def prune_routes(
     действовать. Импорт вызывает эту функцию сразу после записи настроек.
 
     Пишем под тем же ``state/ctrl.lock``, что и ``omavpn route set/unset``:
-    иначе конкурентная правка маршрута из CLI потерялась бы. Чужие причины
-    (ручные, аудит) не трогаются — только точные ``profile:<id>`` из списка.
+    иначе конкурентная правка маршрута из CLI потерялась бы. ``locked=True``
+    означает, что вызывающий уже держит этот лок (импорт берёт его первым,
+    до ``settings.json.lock``, чтобы не спорить с ``omavpn on``). Чужие
+    причины (ручные, аудит) не трогаются — только точные ``profile:<id>``.
     """
     ids = {str(item or "").strip() for item in profile_ids}
     ids.discard("")
@@ -779,7 +783,12 @@ def prune_routes(
         return {"ok": True, "removed": [], "changed": False}
     path = paths.route_overrides_path(root)
     removed: list[str] = []
-    with store.file_lock(paths.state_dir(root) / "ctrl"):
+    guard = (
+        nullcontext()
+        if locked
+        else store.file_lock(paths.state_dir(root) / "ctrl")
+    )
+    with guard:
         loaded = store.load_json(path, default={})
         if not loaded.ok:
             return {

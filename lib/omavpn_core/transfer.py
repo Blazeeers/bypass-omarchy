@@ -298,11 +298,46 @@ def _profiles_to_prune(old: Any, new: Any) -> list[str]:
     ]
 
 
+def _routing_signature(profile: Any) -> tuple[tuple[str, ...], str]:
+    """Домены и путь профиля в сравнимом виде (регистр и порядок не важны)."""
+    if not isinstance(profile, dict):
+        return (), ""
+    domains = profile.get("domains")
+    if not isinstance(domains, list):
+        domains = []
+    normalized = sorted(
+        {str(item).strip().lower() for item in domains if isinstance(item, str)}
+    )
+    return tuple(normalized), str(profile.get("path") or "").strip().lower()
+
+
+def _enabled_routing_conflicts(old: Any, new: Any) -> list[str]:
+    """Включённые профили, у которых импорт меняет домены или путь.
+
+    Менять маршруты работающего профиля — то же, что ``profile.update``:
+    старые и новые оверрайды нельзя различить, поэтому сначала нужно
+    выключить профиль. Возвращаем id, чтобы отчёт назвал виновников.
+    """
+    old_map = _profile_map(old)
+    new_map = _profile_map(new)
+    conflicts: list[str] = []
+    for profile_id, old_profile in old_map.items():
+        if not old_profile.get("enabled"):
+            continue
+        new_profile = new_map.get(profile_id)
+        if new_profile is None or not bool(new_profile.get("enabled")):
+            continue
+        if _routing_signature(old_profile) != _routing_signature(new_profile):
+            conflicts.append(profile_id)
+    return conflicts
+
+
 def import_settings(
     settings: dict[str, Any],
     payload: Any,
     *,
     root: str | os.PathLike[str] | None = None,
+    routes_locked: bool = False,
 ) -> dict[str, Any]:
     """Применить файл переноса к текущим настройкам.
 
@@ -316,6 +351,14 @@ def import_settings(
     ключи и значения неверного типа не трогают конфиг. Подписка пишется в
     штатный файл только при пометке ``secrets_included``: без неё ключ
     остаётся в ``skipped``.
+
+    Маршруты включённого профиля менять нельзя: импорт отвечает
+    ``profile_active`` с просьбой сначала выключить его (как
+    :func:`profiles.update`), иначе старые оверрайды разошлись бы с новым
+    списком доменов. Пропавшие и выключенные профили, наоборот, теряют свои
+    оверрайды. ``routes_locked=True`` — вызывающий уже держит
+    ``state/ctrl.lock`` (API берёт его раньше ``settings.json.lock``, как
+    ``omavpn on``).
     """
     data, size, error = _decode(payload)
     if data is None:
@@ -345,6 +388,19 @@ def import_settings(
         for item in (current.get("profiles") or [])
         if isinstance(item, dict)
     ]
+    incoming_profiles = section.get("profiles")
+    if "profiles" in section and isinstance(incoming_profiles, list):
+        conflicts = _enabled_routing_conflicts(old_profiles, incoming_profiles)
+        if conflicts:
+            return _fail(
+                "profile_active",
+                profiles=sorted(conflicts),
+                hint=(
+                    "включённый профиль меняет домены или путь — сначала "
+                    "выключите его (profile.remove) и повторите импорт"
+                ),
+                size=size,
+            )
     applied: list[str] = []
     settings_applied: list[str] = []
     skipped: list[str] = []
@@ -453,7 +509,9 @@ def import_settings(
         if removed_ids:
             from . import profiles as profiles_mod
 
-            pruned = profiles_mod.prune_routes(removed_ids, root=root)
+            pruned = profiles_mod.prune_routes(
+                removed_ids, root=root, locked=routes_locked
+            )
             report["routes_removed"] = list(pruned.get("removed") or [])
             if not pruned.get("ok"):
                 report["ok"] = False

@@ -397,3 +397,74 @@ def test_import_keeps_routes_of_still_enabled_profile(sandbox):
     assert report["ok"] is True
     assert report["routes_removed"] == []
     assert "example.com" in _overrides()
+
+
+def test_import_rejects_routing_change_of_enabled_profile(sandbox):
+    profile = {
+        "id": "office",
+        "name": "Office",
+        "kind": "game",
+        "path": "direct",
+        "domains": ["old.example"],
+        "enabled": True,
+    }
+    _saved({"profiles": [profile]})
+    _write_overrides(
+        {
+            "old.example": {
+                "path": "direct",
+                "reason": "profile:office",
+                "ts": 1,
+            }
+        }
+    )
+
+    changed = dict(profile, path="proxy", domains=["new.example"])
+    report = transfer.import_settings(
+        config.load_settings().data,
+        {"version": 1, "app": "omavpn", "settings": {"profiles": [changed]}},
+        root=sandbox,
+    )
+
+    assert report["ok"] is False
+    assert report["error"] == "profile_active"
+    assert report["profiles"] == ["office"]
+    assert "выключите" in report["hint"]
+    # Ни настройки, ни маршруты не изменились.
+    saved = config.load_settings().data["profiles"][0]
+    assert saved["domains"] == ["old.example"] and saved["path"] == "direct"
+    assert set(_overrides()) == {"old.example"}
+
+
+def test_import_allows_disabled_profile_routing_change(sandbox):
+    profile = {
+        "id": "office",
+        "name": "Office",
+        "kind": "game",
+        "path": "direct",
+        "domains": ["old.example"],
+        "enabled": True,
+    }
+    _saved({"profiles": [profile]})
+    _write_overrides(
+        {
+            "old.example": {
+                "path": "direct",
+                "reason": "profile:office",
+                "ts": 1,
+            }
+        }
+    )
+
+    changed = dict(profile, enabled=False, path="proxy", domains=["new.example"])
+    report = transfer.import_settings(
+        config.load_settings().data,
+        {"version": 1, "app": "omavpn", "settings": {"profiles": [changed]}},
+        root=sandbox,
+    )
+
+    assert report["ok"] is True
+    assert report["routes_removed"] == ["old.example"]
+    assert _overrides() == {}
+    saved = config.load_settings().data["profiles"][0]
+    assert saved["domains"] == ["new.example"] and saved["enabled"] is False

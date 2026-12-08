@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import socket
@@ -14,6 +15,7 @@ import pytest
 
 from omavpn_core import checks, config, history, paths, profiles, state as state_mod, vpn
 from omavpn_core import actions, zapret2
+from omavpn_core import api as api_mod
 from omavpn_core.api import STUB_METHODS, Api, JsonRpcServer, RpcError
 from omavpn_core.events import EventBus
 from omavpn_core.jobs import JobManager
@@ -1197,3 +1199,38 @@ def test_transfer_import_that_prunes_routes_marks_pending(sandbox, monkeypatch):
     assert result["routes_removed"] == ["example.com"]
     assert result["pending_apply"] is True
     assert not json.loads(overrides.read_text(encoding="utf-8"))
+
+
+def test_transfer_import_locks_ctrl_before_settings(sandbox, monkeypatch):
+    """Порядок как у `omavpn on`: ctrl.lock → settings.json.lock.
+
+    Обратный порядок давал взаимную блокировку импорта и запуска VPN.
+    """
+    events: list[tuple[str, str]] = []
+
+    @contextlib.contextmanager
+    def fake_file_lock(path):
+        events.append(("ctrl", Path(path).name))
+        yield
+
+    @contextlib.contextmanager
+    def fake_settings_lock(root=None):
+        events.append(("settings", ""))
+        yield
+
+    monkeypatch.setattr(api_mod.store, "file_lock", fake_file_lock)
+    monkeypatch.setattr(api_mod.config, "settings_lock", fake_settings_lock)
+
+    result = Api(root=sandbox).call(
+        "transfer.import",
+        {
+            "payload": {
+                "version": 1,
+                "app": "omavpn",
+                "settings": {"mtu": 1500},
+            }
+        },
+    )
+
+    assert result["ok"] is True
+    assert events == [("ctrl", "ctrl"), ("settings", "")]

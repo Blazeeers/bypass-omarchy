@@ -408,7 +408,13 @@ class Api:
         return result
 
     # --- перенос настроек (Ф5) --------------------------------------------
-    def _transfer_call(self, method: str, params: dict[str, Any]) -> Any:
+    def _transfer_call(
+        self,
+        method: str,
+        params: dict[str, Any],
+        *,
+        routes_locked: bool = False,
+    ) -> Any:
         """Экспорт возвращает словарь для файла, импорт пишет под ``root``."""
         settings = config.load_settings(self.root).data
         if method == "transfer.export":
@@ -429,7 +435,12 @@ class Api:
             raise RpcError(
                 ERROR_CODES["invalid_params"], "нужен payload: объект или JSON-строка"
             )
-        return transfer.import_settings(settings, payload, root=self.root)
+        return transfer.import_settings(
+            settings,
+            payload,
+            root=self.root,
+            routes_locked=routes_locked,
+        )
 
     # --- мастер (Ф5) ------------------------------------------------------
     def _wizard_call(self, method: str, params: dict[str, Any]) -> Any:
@@ -1555,8 +1566,14 @@ class Api:
         if method in TRANSFER_METHODS:
             with self._settings_lock:
                 if method == "transfer.import":
-                    with config.settings_lock(self.root):
-                        result = self._transfer_call(method, params)
+                    # Порядок локов как у `omavpn on`: сначала ctrl, затем
+                    # settings. Наоборот импорт и запуск VPN могли бы ждать
+                    # друг друга без тайм-аута.
+                    with store.file_lock(paths.state_dir(self.root) / "ctrl"):
+                        with config.settings_lock(self.root):
+                            result = self._transfer_call(
+                                method, params, routes_locked=True
+                            )
                 else:
                     result = self._transfer_call(method, params)
             if method == "transfer.import" and isinstance(result, dict):
