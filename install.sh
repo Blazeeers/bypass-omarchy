@@ -29,43 +29,6 @@ LOCAL_BIN="$HOME_DIR/.local/bin"
 PLUGIN_ID="io.github.blazeeers.omavpn"
 PLUGIN_DIR="$HOME_DIR/.config/omarchy/plugins/$PLUGIN_ID"
 
-XRAY_VER="${XRAY_VER:-26.3.27}"
-SB_VER="${SB_VER:-1.14.1}"
-# Архитектура: Xray и sing-box публикуют отдельный ассет на каждую. Раньше
-# здесь были жёстко прописаны amd64-файлы, и на aarch64 (Asahi) установщик
-# молча ставил x86-бинарники, которые не запускаются. Скачиваем под ту машину,
-# на которой ставим.
-case "$(uname -m 2>/dev/null || echo unknown)" in
-  x86_64|amd64)
-    XRAY_ASSET="Xray-linux-64.zip"
-    SB_ASSET="sing-box-${SB_VER}-linux-amd64.tar.gz"
-    _xray_sha="23cd9af937744d97776ee35ecad4972cf4b2109d1e0fe6be9930467608f7c8ae"
-    _sb_sha="12cb2816b52febb356f6a885b740cc8758c3f30b8ae0ca8edba80f0d2d35343f"
-    ;;
-  aarch64|arm64)
-    XRAY_ASSET="Xray-linux-arm64-v8a.zip"
-    SB_ASSET="sing-box-${SB_VER}-linux-arm64.tar.gz"
-    _xray_sha="4d30283ae614e3057f730f67cd088a42be6fdf91f8639d82cb69e48cde80413c"
-    _sb_sha="6060b42fa84c5dcaeae1799af7f61b0f1ae4855d9d5ddc9e02baba17154b3ae2"
-    ;;
-  armv7l|armv7)
-    XRAY_ASSET="Xray-linux-arm32-v7a.zip"
-    SB_ASSET="sing-box-${SB_VER}-linux-armv7.tar.gz"
-    _xray_sha="c7265ae13c63ca0241a037df4ef960ad37938c8a67d984cc08834b2cfdf5654b"
-    _sb_sha="f2c8af2e3576f40f8ab0d06e1d44840e4eb6bcf410ba8d42381781cb0d6fe41b"
-    ;;
-  *)
-    echo "Неподдерживаемая архитектура: $(uname -m 2>/dev/null || echo unknown)." >&2
-    echo "Есть сборки x86_64, aarch64 и armv7; можно задать XRAY_URL/SB_URL и XRAY_SHA256/SB_SHA256 вручную." >&2
-    exit 1
-    ;;
-esac
-# sha256 закреплённых артефактов. При смене версии задай и соответствующий хеш.
-XRAY_SHA256="${XRAY_SHA256:-$_xray_sha}"
-SB_SHA256="${SB_SHA256:-$_sb_sha}"
-XRAY_URL="https://github.com/XTLS/Xray-core/releases/download/v${XRAY_VER}/${XRAY_ASSET}"
-SB_URL="https://github.com/SagerNet/sing-box/releases/download/v${SB_VER}/${SB_ASSET}"
-
 say() { printf '\033[1;36m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m[!]\033[0m %s\n' "$*"; }
 
@@ -291,6 +254,76 @@ verify_sha256() { # $1 — файл, $2 — ожидаемый sha256, $3 — и
   say "sha256 $3 — ок"
 }
 
+# Архитектура разрешается только для полной установки: --help и --plugin-only
+# вышли выше и от uname не зависят. Блок между маркерами разбирает
+# tests/test_install_arch_assets.py — его границы не сдвигать без теста.
+XRAY_VER="${XRAY_VER:-26.3.27}"
+SB_VER="${SB_VER:-1.14.1}"
+# Xray и sing-box публикуют отдельный ассет на каждую архитектуру. Раньше здесь
+# были жёстко прописаны amd64-файлы, и на aarch64 (Asahi) установщик молча
+# ставил x86-бинарники, которые не запускаются.
+# >>> assets-by-arch
+case "$(uname -m 2>/dev/null || echo unknown)" in
+  x86_64|amd64)
+    XRAY_ASSET="Xray-linux-64.zip"
+    SB_ASSET="sing-box-${SB_VER}-linux-amd64.tar.gz"
+    _xray_sha="23cd9af937744d97776ee35ecad4972cf4b2109d1e0fe6be9930467608f7c8ae"
+    _sb_sha="12cb2816b52febb356f6a885b740cc8758c3f30b8ae0ca8edba80f0d2d35343f"
+    ;;
+  aarch64|arm64)
+    XRAY_ASSET="Xray-linux-arm64-v8a.zip"
+    SB_ASSET="sing-box-${SB_VER}-linux-arm64.tar.gz"
+    _xray_sha="4d30283ae614e3057f730f67cd088a42be6fdf91f8639d82cb69e48cde80413c"
+    _sb_sha="6060b42fa84c5dcaeae1799af7f61b0f1ae4855d9d5ddc9e02baba17154b3ae2"
+    ;;
+  armv7l|armv7)
+    XRAY_ASSET="Xray-linux-arm32-v7a.zip"
+    SB_ASSET="sing-box-${SB_VER}-linux-armv7.tar.gz"
+    _xray_sha="c7265ae13c63ca0241a037df4ef960ad37938c8a67d984cc08834b2cfdf5654b"
+    _sb_sha="f2c8af2e3576f40f8ab0d06e1d44840e4eb6bcf410ba8d42381781cb0d6fe41b"
+    ;;
+  armv6l|armv6)
+    XRAY_ASSET="Xray-linux-arm32-v6.zip"
+    SB_ASSET="sing-box-${SB_VER}-linux-armv6.tar.gz"
+    _xray_sha="0c6e751e2bba3f3ff09a793dd6a6bc45fd6fd89f49b49dfc0cf6d922dc123bec"
+    _sb_sha="62ab9ef6ae87deaf13f42c91f6a84f1c68fdd920f4e3e941b859da0a54a5c383"
+    ;;
+  *)
+    # Архитектура без готовых ассетов: установка имеет смысл, только если все
+    # четыре значения заданы вручную. Раньше здесь стоял безусловный exit 1, и
+    # обещанное в сообщении переопределение через env не работало.
+    if [ -n "${XRAY_URL:-}" ] && [ -n "${XRAY_SHA256:-}" ] \
+       && [ -n "${SB_URL:-}" ] && [ -n "${SB_SHA256:-}" ]; then
+      # Для сообщений verify_sha256 достаточно имени файла из URL.
+      XRAY_ASSET="${XRAY_URL##*/}"
+      SB_ASSET="${SB_URL##*/}"
+      _xray_sha=""
+      _sb_sha=""
+    elif ! command -v uname >/dev/null 2>&1; then
+      # Отдельная причина: без uname архитектуру не определить, а «unknown»
+      # в сообщении читается как неизвестная архитектура, а не как нет утилиты.
+      echo "В PATH нет uname — не могу определить архитектуру машины." >&2
+      echo "Поставь пакет с uname (coreutils) либо задай все четыре вручную:" >&2
+      echo "  XRAY_URL, XRAY_SHA256, SB_URL, SB_SHA256" >&2
+      exit 1
+    else
+      _arch="$(uname -m 2>/dev/null || echo unknown)"
+      echo "Неподдерживаемая архитектура: $_arch." >&2
+      echo "Готовые сборки есть для x86_64, aarch64, armv7 и armv6." >&2
+      echo "Для остальных задай все четыре: XRAY_URL, XRAY_SHA256, SB_URL, SB_SHA256." >&2
+      exit 1
+    fi
+    ;;
+esac
+# sha256 закреплённых артефактов. При смене версии задай и соответствующий хеш.
+XRAY_SHA256="${XRAY_SHA256:-$_xray_sha}"
+SB_SHA256="${SB_SHA256:-$_sb_sha}"
+# URL собираются из ассета, но env важнее: так можно поставить свою сборку или
+# гонять установку через зеркало, не правя скрипт.
+XRAY_URL="${XRAY_URL:-https://github.com/XTLS/Xray-core/releases/download/v${XRAY_VER}/${XRAY_ASSET}}"
+SB_URL="${SB_URL:-https://github.com/SagerNet/sing-box/releases/download/v${SB_VER}/${SB_ASSET}}"
+# <<< assets-by-arch
+
 for tool in curl python3 tar sha256sum jq ip flock; do
   command -v "$tool" >/dev/null || { echo "Нужен '$tool' в PATH"; exit 1; }
 done
@@ -369,7 +402,7 @@ else
   say "Скачиваю Xray…"
   TMP="$(mktemp -d)"
   curl -fL --retry 3 -o "$TMP/xray.zip" "$XRAY_URL"
-  verify_sha256 "$TMP/xray.zip" "$XRAY_SHA256" "$XRAY_ASSET"
+  verify_sha256 "$TMP/xray.zip" "$XRAY_SHA256" "${XRAY_ASSET:-$XRAY_URL}"
   python3 - "$TMP/xray.zip" "$BIN_DIR" <<'PY'
 import sys, zipfile, os, shutil, tempfile, time
 zf = zipfile.ZipFile(sys.argv[1])
@@ -488,7 +521,7 @@ if [ -x "$BIN_DIR/xray" ] \
   say "Докачиваю гео-базы Xray (geosite.dat/geoip.dat)…"
   TMP="$(mktemp -d)"
   curl -fL --retry 3 -o "$TMP/xray.zip" "$XRAY_URL"
-  verify_sha256 "$TMP/xray.zip" "$XRAY_SHA256" "$XRAY_ASSET"
+  verify_sha256 "$TMP/xray.zip" "$XRAY_SHA256" "${XRAY_ASSET:-$XRAY_URL}"
   python3 - "$TMP/xray.zip" "$BIN_DIR" <<'PY'
 import sys, zipfile, os, shutil, tempfile
 zf = zipfile.ZipFile(sys.argv[1])
@@ -558,7 +591,7 @@ else
   say "Скачиваю sing-box…"
   TMP="$(mktemp -d)"
   curl -fL --retry 3 -o "$TMP/sb.tar.gz" "$SB_URL"
-  verify_sha256 "$TMP/sb.tar.gz" "$SB_SHA256" "$SB_ASSET"
+  verify_sha256 "$TMP/sb.tar.gz" "$SB_SHA256" "${SB_ASSET:-$SB_URL}"
   tar -xzf "$TMP/sb.tar.gz" -C "$TMP"
   found="$(find "$TMP" -type f -name sing-box | head -1)"
   [ -n "$found" ] || { echo "sing-box не найден в архиве"; exit 1; }

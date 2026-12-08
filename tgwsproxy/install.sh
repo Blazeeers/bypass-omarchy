@@ -76,9 +76,30 @@ install_source() { # $1 — версия (тег без v)
   say "Исходники"
   git clone --depth 1 --branch "v$ver" "https://github.com/${REPO}.git" "$SRC_DIR" >/dev/null
   say "Python-окружение и зависимости (PyPI)"
-  python3 -m venv "$VENV_DIR"
+  # venv на Debian без python3-venv падает сырым «ensurepip is not available»:
+  # без перевода пользователь не понимает, что доустанавливать.
+  if ! python3 -m venv "$VENV_DIR"; then
+    echo "ОШИБКА: не удалось создать venv в $VENV_DIR." >&2
+    echo "  Поставь python3-venv (Debian/Ubuntu) или python-virtualenv и повтори:" >&2
+    echo "  bash tgwsproxy/install.sh" >&2
+    exit 1
+  fi
   "$VENV_DIR/bin/pip" install --upgrade pip >/dev/null 2>&1 || true
-  "$VENV_DIR/bin/pip" install --quiet "$SRC_DIR"
+  # --no-deps: из зависимостей апстрима консольному пути (proxy.tg_ws_proxy:main)
+  # нужны только certifi (обязательно) и cryptography (опционально: в
+  # proxy/_aes.py есть fallback на ctypes/libcrypto). Pillow, psutil,
+  # customtkinter и pystray нужны трею, а колёс под armv7l у них нет —
+  # установка падала на их сборке.
+  "$VENV_DIR/bin/pip" install --quiet --no-deps "$SRC_DIR"
+  if ! "$VENV_DIR/bin/pip" install --quiet certifi; then
+    echo "ОШИБКА: не удалось поставить certifi из PyPI (нужен для TLS-проверок)." >&2
+    echo "  Проверь доступ к PyPI и повтори: bash tgwsproxy/install.sh" >&2
+    exit 1
+  fi
+  if ! "$VENV_DIR/bin/pip" install --quiet cryptography; then
+    warn "cryptography не поставилась — прокси пойдёт через системный libcrypto;"
+    warn "  если и его нет, поставь openssl: пакет libssl (Debian-подобные)"
+  fi
   # Консольная сборка не создаёт конфиг сама: виджет берёт из него secret/port.
   mkdir -p "$(dirname "$CONF")"
   if [ ! -f "$CONF" ]; then
@@ -95,19 +116,29 @@ PY
     chmod 600 "$CONF"
   fi
   # Имя установленного файла — tg-ws-proxy: по нему работают pgrep в виджете
-  # и автозапуск. Обёртка читает актуальные secret/port из config.json.
+  # и автозапуск. Обёртка читает актуальные secret/host/port/pool/cfproxy из
+  # config.json.
   cat > "$BIN" <<'EOS'
 #!/bin/sh
 # Сгенерировано tgwsproxy/install.sh: сборка из исходников (официальной
 # сборки под эту архитектуру нет). Параметры берём из config.json.
 case "${1:-}" in
-  --version|-v) cat "$HOME/.local/share/tgwsproxy/version" 2>/dev/null; exit 0 ;;
+  --version) cat "$HOME/.local/share/tgwsproxy/version" 2>/dev/null; exit 0 ;;
 esac
 CONF="$HOME/.config/TgWsProxy/config.json"
 VENV="$HOME/.local/share/tgwsproxy/venv"
 secret="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("secret",""))' "$CONF" 2>/dev/null || true)"
+host="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("host","127.0.0.1"))' "$CONF" 2>/dev/null || true)"
 port="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("port",1443))' "$CONF" 2>/dev/null || true)"
-exec "$VENV/bin/tg-ws-proxy" --port "${port:-1443}" ${secret:+--secret "$secret"} \
+pool="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("pool_size",4))' "$CONF" 2>/dev/null || true)"
+cfproxy="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("cfproxy",True))' "$CONF" 2>/dev/null || true)"
+# --no-cfproxy: в конфиге cfproxy=false значит «не прикрываться Cloudflare».
+cf_flag=""
+[ "${cfproxy:-True}" = "False" ] && cf_flag="--no-cfproxy"
+# secret остаётся в argv: upstream принимает его только флагом; слушатель на
+# 127.0.0.1, поэтому значение не видно другим машинам.
+exec "$VENV/bin/tg-ws-proxy" --host "${host:-127.0.0.1}" --port "${port:-1443}" \
+  --pool-size "${pool:-4}" ${secret:+--secret "$secret"} $cf_flag \
   --log-file "$HOME/.config/TgWsProxy/proxy.log"
 EOS
   chmod 0755 "$BIN"
