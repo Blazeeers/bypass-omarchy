@@ -44,7 +44,15 @@ usage() {
                               CLI, lib, хуков, юнитов и таймеров. Алиас: --no-root.
   ./install.sh --no-zapret2   не ставить zapret2-bin и не мигрировать zapret1.
                               Всё остальное устанавливается как обычно.
+  ./install.sh --no-telegram  не ставить Telegram Desktop и мост tg-ws,
+                              не подключать клиент к MTProto-прокси.
+                              Без флага клиент ставится, если его нет
+                              (отдельный запрос пароля), мост поднимается
+                              без root.
   ./install.sh --help         эта справка.
+
+Ссылку на подписку установщик спросит скрытым вводом с терминала, если файла
+ещё нет: значение не печатается, не попадает в вывод и не пишется в историю.
 EOF
 }
 
@@ -52,10 +60,14 @@ EOF
 # должен требовать curl/jq и тем более трогать VPN-часть.
 PLUGIN_ONLY=0
 SKIP_ZAPRET2=0
+# Telegram ставится и подключается по умолчанию: без клиента мост tg-ws
+# некому использовать. --no-telegram оставляет установку прежней (только VPN).
+INSTALL_TELEGRAM=1
 while [ $# -gt 0 ]; do
   case "$1" in
     --plugin-only|--no-root) PLUGIN_ONLY=1 ;;
     --no-zapret2) SKIP_ZAPRET2=1 ;;
+    --no-telegram) INSTALL_TELEGRAM=0 ;;
     -h|--help) usage; exit 0 ;;
     *) printf 'Неизвестный аргумент: %s\n\n' "$1" >&2; usage >&2; exit 2 ;;
   esac
@@ -625,6 +637,11 @@ warn "Без root установка продолжится: CLI и виджет
 # --- CLI --------------------------------------------------------------------
 say "Ставлю CLI в $LOCAL_BIN/omavpn"
 install -m 0755 "$HERE/bin/omavpn" "$LOCAL_BIN/omavpn"
+# omavpn-telegram — установка клиента и подключение к мосту tg-ws. Ставим
+# рядом с CLI: шаг Telegram ниже зовёт именно эту копию.
+if [ -f "$HERE/bin/omavpn-telegram" ]; then
+  install -m 0755 "$HERE/bin/omavpn-telegram" "$LOCAL_BIN/omavpn-telegram"
+fi
 
 # --- zapret-скрипты ---------------------------------------------------------
 # omavpn-zapret2-install ищет соседей рядом с собой (бандл — bin/../zapret) или
@@ -1530,11 +1547,36 @@ fi
 
 # --- Подписка ---------------------------------------------------------------
 SUB_FILE="$HOME_DIR/.config/omavpn/subscription"
+
+# Ссылка спрашивается с терминала скрытым вводом (omavpn subscription ask):
+# значение не печатается и не попадает в вывод установщика, который может
+# читать ИИ-агент. Без терминала шаг пропускается — остаётся прежний совет
+# про файл/переменную. OMAVPN_NO_PROMPT=1 выключает вопрос и в терминале.
+ask_subscription() {
+  if [ -s "$SUB_FILE" ] || [ -n "${OMAVPN_SUB_URL:-}" ]; then
+    return 0
+  fi
+  if [ "${OMAVPN_NO_PROMPT:-0}" = 1 ]; then
+    return 1
+  fi
+  if [ ! -r /dev/tty ] || [ ! -w /dev/tty ]; then
+    return 1
+  fi
+  if [ ! -x "$LOCAL_BIN/omavpn" ]; then
+    return 1
+  fi
+  say "Спрошу ссылку на подписку: ввод скрыт, значение останется только в $SUB_FILE"
+  # stdin на /dev/null: URL читается из /dev/tty, а не из пайпа установщика.
+  "$LOCAL_BIN/omavpn" subscription ask < /dev/null
+}
+
 if [ ! -s "$SUB_FILE" ]; then
   if [ -n "${OMAVPN_SUB_URL:-}" ]; then
     printf '%s\n' "$OMAVPN_SUB_URL" > "$SUB_FILE"
     chmod 600 "$SUB_FILE"
     say "URL подписки сохранён в $SUB_FILE"
+  elif ask_subscription; then
+    say "Подписка сохранена"
   else
     warn "URL подписки не задан. Положи его в $SUB_FILE (chmod 600) или задай OMAVPN_SUB_URL и перезапусти установку."
   fi
@@ -1716,6 +1758,47 @@ if command -v systemctl >/dev/null 2>&1 \
   fi
 fi
 
+# --- Telegram Desktop и мост tg-ws ------------------------------------------
+# Установка доводит Telegram до рабочего состояния: ставит мост tg-ws (если
+# его нет), клиент Telegram Desktop (если его нет) и передаёт клиенту
+# MTProto-прокси моста. Шаг некритичен: без Telegram всё остальное работает,
+# поэтому сбой даёт строку в итоге, а не провал установки.
+TELEGRAM_NOTE=""
+install_telegram() {
+  if [ "$INSTALL_TELEGRAM" != 1 ]; then
+    TELEGRAM_NOTE="telegram: пропущен — --no-telegram"
+    return 0
+  fi
+  if [ ! -x "$LOCAL_BIN/omavpn-telegram" ]; then
+    TELEGRAM_NOTE="telegram: пропущен — нет bin/omavpn-telegram"
+    return 0
+  fi
+  # Мост ставится/поднимается своим установщиком (без root), но только если
+  # его ещё нет: системный AUR-пакет tg-ws-proxy не перебиваем второй копией.
+  if [ ! -x "$LOCAL_BIN/tg-ws-proxy" ] && ! command -v tg-ws-proxy >/dev/null 2>&1; then
+    if [ -f "$HERE/tgwsproxy/install.sh" ]; then
+      say "Мост tg-ws-proxy (локальный MTProto для Telegram)…"
+      if ! bash "$HERE/tgwsproxy/install.sh"; then
+        TELEGRAM_NOTE="telegram: мост tg-ws не установился"
+        return 0
+      fi
+    else
+      TELEGRAM_NOTE="telegram: нет моста — поставь: bash tgwsproxy/install.sh"
+      return 0
+    fi
+  fi
+  if [ -z "${WAYLAND_DISPLAY:-}" ] && [ -z "${DISPLAY:-}" ]; then
+    "$LOCAL_BIN/omavpn-telegram" --no-open >/dev/null 2>&1 || true
+    TELEGRAM_NOTE="telegram: прокси готов — открой клиент после входа в рабочий стол"
+  elif "$LOCAL_BIN/omavpn-telegram"; then
+    TELEGRAM_NOTE="telegram: клиент открыт с MTProto-прокси моста"
+  else
+    TELEGRAM_NOTE="telegram: не удалось подключить — поставь вручную: omarchy pkg add telegram-desktop"
+  fi
+  return 0
+}
+install_telegram
+
 # --- zapret2: пакет и миграция с zapret1 ------------------------------------
 # Вызов стоит в самом конце: runtime и CLI уже разложены, root-часть отработала.
 # Без --no-zapret2 установщик сам поставит zapret2-bin (только готовые бинарники)
@@ -1858,6 +1941,7 @@ EOF
 VPN-таймеры (guard, route-audit, refilter, updates) включены: $TIMERS_OK (1 — да).
 Автозапуск агента: $AUTOSTART_ENABLED (1 — включён).
 
+$TELEGRAM_NOTE
 $ZAPRET2_NOTE
 
 Проверить: systemctl --user status $AGENT_UNIT_NAME
@@ -1877,6 +1961,7 @@ cat <<EOF
 
 Готово.
 
+  $TELEGRAM_NOTE
   $ZAPRET2_NOTE
 
   Подключить:      omavpn on
@@ -1885,7 +1970,7 @@ cat <<EOF
   Список:          omavpn profiles
   Проверить IP:    omavpn check
   Re:filter:       omavpn refilter status | on | off | update
-  Подписка:        omavpn subscription get | set <url>
+  Подписка:        omavpn subscription get | set <url> | ask
   Полный сброс:    omavpn reset
 
 Виджет $PLUGIN_ID должен появиться в правой части панели Omarchy.

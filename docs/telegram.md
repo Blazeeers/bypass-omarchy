@@ -12,6 +12,14 @@ Telegram Desktop → MTProto 127.0.0.1:1443 → WebSocket(TLS) → Telegram DC
 
 ### Установка
 
+Полная установка (`./install.sh`) делает это сама: ставит мост, клиент
+Telegram Desktop (если его нет) и передаёт клиенту MTProto-прокси. Отключить
+шаг: `./install.sh --no-telegram`; повторить отдельно: `omavpn-telegram`
+(`--check` — только состояние, `--no-install` — не ставить пакет,
+`--no-open` — не запускать клиент).
+
+Мост отдельно, без клиента:
+
 ```bash
 bash tgwsproxy/install.sh
 ```
