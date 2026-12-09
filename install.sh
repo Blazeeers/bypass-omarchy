@@ -394,7 +394,7 @@ version_gt() {
   [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n 1)" = "$1" ]
 }
 if [ -x "$BIN_DIR/xray" ] && [ -z "${FORCE:-}" ]; then
-  say "Xray уже установлен ($("$BIN_DIR/xray" version | head -1))"
+  say "Xray уже установлен ($(timeout 5 "$BIN_DIR/xray" version 2>/dev/null | head -1))"
 elif [ -n "$XRAY_INSTALLED_VER" ] && version_gt "$XRAY_INSTALLED_VER" "$XRAY_VER"; then
   say "Xray $XRAY_INSTALLED_VER новее закреплённого $XRAY_VER — оставляю установленный"
   warn "  прежнее ядро не понижаю; переустановить можно вручную из архива нужной версии"
@@ -586,7 +586,7 @@ fi
 
 # --- sing-box ---------------------------------------------------------------
 if [ -x "$BIN_DIR/sing-box" ] && [ -z "${FORCE:-}" ]; then
-  say "sing-box уже установлен ($("$BIN_DIR/sing-box" version | head -1))"
+  say "sing-box уже установлен ($(timeout 5 "$BIN_DIR/sing-box" version 2>/dev/null | head -1))"
 else
   say "Скачиваю sing-box…"
   TMP="$(mktemp -d)"
@@ -595,7 +595,18 @@ else
   tar -xzf "$TMP/sb.tar.gz" -C "$TMP"
   found="$(find "$TMP" -type f -name sing-box | head -1)"
   [ -n "$found" ] || { echo "sing-box не найден в архиве"; exit 1; }
-  install -m 0755 "$found" "$BIN_DIR/sing-box"
+  # Публикация атомарна: сначала временный файл рядом с целью, затем mv
+  # (rename в одном каталоге). Прямая запись в цель (как было) при обрыве на
+  # середине оставляла битый бинарник без отката; теперь обрыв оставляет
+  # прежний sing-box, а недописанный staged-файл убирается ниже.
+  staged="$(mktemp "$BIN_DIR/.sing-box.stage-XXXXXX")"
+  if install -m 0755 "$found" "$staged" && mv -f -- "$staged" "$BIN_DIR/sing-box"; then
+    :
+  else
+    rm -f -- "$staged"
+    echo "sing-box: не удалось установить" >&2
+    exit 1
+  fi
   rm -rf "$TMP"
 fi
 

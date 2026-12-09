@@ -4,8 +4,11 @@
 ``bin/xray``. Если VPN поднят, бинарник занят ядром, ``open(..., "wb")`` даёт
 ETXTBSY («Text file busy»), и установка падает — обновление программы из панели
 не могло завершиться. Лечится подменой через rename: он поверх занятого файла
-проходит. sing-box этим не страдал: ``install`` из coreutils сначала удаляет
-старый файл, поэтому трогать его шаг не нужно.
+проходит. sing-box от ETXTBSY не страдал: ``install`` из coreutils сначала
+удаляет старый файл. Но «сначала удаляет» — не то же самое, что атомарно: при
+обрыве записи оставался бы недописанный бинарник без отката (отчёт 4.1.1,
+п.1), поэтому и sing-box теперь готовится во временный файл рядом и
+подменяется rename'ом.
 """
 
 from __future__ import annotations
@@ -41,6 +44,23 @@ def test_xray_extracted_through_rename() -> None:
     assert "os.replace(out, bak)" in block, "нет отката при ошибке публикации"
     assert "tempfile.mkstemp(" in block, "временный файл должен лежать в том же каталоге"
     assert "open(out" not in block, "запись поверх работающего xray — ETXTBSY"
+
+
+def test_singbox_published_through_rename() -> None:
+    """sing-box тоже готовится во временный файл и подменяется rename'ом.
+
+    Отчёт 4.1.1, п.1: ``install`` из coreutils сначала удаляет цель, но это не
+    атомарно — при обрыве записи оставался бы недописанный бинарник без
+    отката. Rename из временного файла в том же каталоге атомарен, а при
+    неудаче прежний sing-box остаётся цел.
+    """
+    block = _between(INSTALL.read_text(encoding="utf-8"),
+                     "# --- sing-box ---", "# --- привилегированная часть")
+
+    assert "mktemp" in block, "sing-box должен готовиться во временный файл"
+    assert "mv -f --" in block, "публикация должна идти через rename (mv)"
+    assert 'install -m 0755 "$found" "$BIN_DIR/sing-box"' not in block, \
+        "прямая запись в цель оставляет недописанный бинарник при обрыве"
 
 
 def test_running_binary_rejects_inplace_write_but_accepts_rename(tmp_path: Path) -> None:
