@@ -7,15 +7,22 @@
 # Переменные окружения:
 #   TGWSPROXY_VERSION   версия релиза (по умолчанию 1.10.4)
 #   TGWSPROXY_SHOW_LINK 1 (по умолчанию) — печатать ссылку tg://proxy?…secret=…;
-#                       0 — не печатать (корневой install.sh скрывает секрет,
-#                       ссылка остаётся в панели «Обходы» → Telegram)
+#                       0|false|no|off (регистр не важен) — не печатать:
+#                       корневой install.sh скрывает секрет, адрес/порт/ключ
+#                       остаются в панели «Обходы» → Telegram
 #   TGWSPROXY_SHA256, TGWSPROXY_ICON_SHA256 — контрольные суммы бинаря и иконки
 #   FORCE               1 — переустановить, даже если бинарь уже на месте
 set -euo pipefail
 
 REPO="Flowseal/tg-ws-proxy"
 VERSION="${TGWSPROXY_VERSION:-1.10.4}"
+# Направление отказа — «не печатать»: выключением считаем 0|false|no|off в
+# любом регистре, всё остальное (включая пусто и 1) — печатать ссылку.
 SHOW_LINK="${TGWSPROXY_SHOW_LINK:-1}"
+case "${SHOW_LINK,,}" in
+  0|false|no|off) SHOW_LINK=0 ;;
+  *) SHOW_LINK=1 ;;
+esac
 ICON_URL="https://raw.githubusercontent.com/${REPO}/v${VERSION}/icon.ico"
 ICON_SHA256="${TGWSPROXY_ICON_SHA256:-4b3108858a414b35d0a6fde2e304fb7ae18e5b2831e69e9e492cfdb1b048009d}"
 
@@ -278,11 +285,11 @@ HOST="$(read_conf host "$HOST")"
 
 # Ссылка с секретом. Прямой ручной запуск печатает её, как раньше; корневой
 # install.sh зовёт скрипт с TGWSPROXY_SHOW_LINK=0, чтобы секрет не попал в
-# общий вывод установки (его может читать ИИ-агент). Готовая ссылка и так
-# есть в панели «Обходы» → Telegram.
+# общий вывод установки (его может читать ИИ-агент). Адрес, порт и ключ и так
+# есть в карточке «Telegram» панели «Обходы».
 print_link() { # $1 — секрет моста
   if [ "$SHOW_LINK" = 0 ]; then
-    say "Ссылка для Telegram не печатается (TGWSPROXY_SHOW_LINK=0) — она есть в панели «Обходы» → Telegram."
+    say "Ссылка для Telegram не печатается — адрес, порт и ключ есть в панели «Обходы» → Telegram."
     return 0
   fi
   say "Ссылка для Telegram (открой в Telegram):"
