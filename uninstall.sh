@@ -144,6 +144,7 @@ rm -f "$HOME_DIR/.local/bin/omavpn-updater"
 # zapret2: наш установщик и его shell-скрипты. Пакетный /opt/zapret2 не
 # трогаем: он принадлежит zapret2-bin и удаляется через pacman, а не нами.
 rm -f "$HOME_DIR/.local/bin/omavpn-zapret2-install"
+rm -f "$HOME_DIR/.local/bin/omavpn-telegram"
 rm -rf "$HOME_DIR/.local/share/omavpn/zapret"
 
 # zapret: root-компоненты самой программы omavpn (установщики zapret2-strategy

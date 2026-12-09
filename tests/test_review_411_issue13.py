@@ -546,7 +546,12 @@ def test_install_uses_named_dropin_with_empty_execstart_reset():
 def _tgws_block() -> str:
     text = MAIN_INSTALL.read_text(encoding="utf-8")
     begin = text.index("# --- tg-ws-proxy:")
-    end = text.index("# --- zapret2:", begin)
+    # Блок drop-in'а заканчивается перед следующим разделом: сначала Telegram
+    # (он тоже трогает мост), затем zapret2.
+    end = min(
+        text.index("# --- Telegram Desktop", begin),
+        text.index("# --- zapret2:", begin),
+    )
     return text[begin:end]
 
 

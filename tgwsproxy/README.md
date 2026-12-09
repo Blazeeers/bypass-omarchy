@@ -8,8 +8,12 @@
 
 ## Установка (без root)
 
+Полный `./install.sh` в корне репозитория ставит мост сам и подключает к нему
+Telegram Desktop (клиент ставится, если его нет). Отдельно:
+
 ```bash
-bash tgwsproxy/install.sh
+bash tgwsproxy/install.sh     # только мост
+omavpn-telegram               # поставить клиент и подключить к мосту
 ```
 
 Ставит `tg-ws-proxy` в `~/.local/bin`, иконку, `.desktop`, автозапуск и запускает.
