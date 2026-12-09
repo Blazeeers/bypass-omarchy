@@ -298,6 +298,164 @@ echo '2/2 : --filter-tcp=443 --filter-l7=tls --payload=tls_client_hello --lua-de
     assert active.exists() is not wan_disappears
 
 
+def _strategy_env(tmp_path: Path, *, active: bool) -> tuple[dict, Path, str]:
+    """Мини-стенд для `run`: физический eth0, конфиг под управлением omavpn."""
+    env = _fake_tools(tmp_path, "eth0", "", "11:22:33:44:55:66")
+    bindir = tmp_path / "bin"
+    cfg = tmp_path / "config"
+    cfg.write_text(
+        '# Managed by omavpn zapret2\nIFACE_WAN="eth0"\nIFACE_WAN6="eth0"\n'
+        'MODE_FILTER=hostlist\n'
+        'DISABLE_IPV4=0\nDISABLE_IPV6=1\nINIT_APPLY_FW=1\nNFQWS2_ENABLE=1\n'
+        + DEFAULT_OPT
+    )
+    _stub(bindir, "id", "echo 0")
+    _stub(bindir, "sleep", "exit 0")
+    _stub(bindir, "pgrep", "exit 0")
+    _stub(bindir, "nft", "echo 'queue to 300'")
+    _stub(bindir, "systemctl", """
+case "$1" in
+  is-active) test -f "$ACTIVE" ;;
+  stop) echo stop >> "$CALLS"; rm -f -- "$ACTIVE" ;;
+  start) echo start >> "$CALLS"; touch "$ACTIVE" ;;
+  *) exit 99 ;;
+esac
+""")
+    _stub(bindir, "curl", "echo 503")
+    _stub(bindir, "yt-dlp", "exit 1")
+    _stub(tmp_path, "blockcheck2.sh", "exit 0")
+    active_path = tmp_path / "active"
+    if active:
+        active_path.touch()
+    calls = tmp_path / "calls"
+    env.update(ZAPRET_FORCE_VERSION="2", ZAPRET_DIR_OVERRIDE=str(tmp_path),
+               LOG=str(tmp_path / "log"), LOCK=str(tmp_path / "lock"),
+               STATE_DIR=str(tmp_path / "state"), ACTIVE=str(active_path),
+               CALLS=str(calls), WAN_IFACE="")
+    key = _run("netkey", env=env).stdout.strip()
+    assert key, "не удалось определить ключ сети"
+    return env, cfg, key
+
+
+def _seed_no_strategy(tmp_path: Path, key: str, updated: int) -> None:
+    state = tmp_path / "state"
+    state.mkdir(exist_ok=True)
+    (state / f"{key}.conf").write_text(
+        "status=no-strategy\n"
+        f"updated={updated}\n"
+        "wan=eth0\n"
+        "strategy=\n",
+        encoding="utf-8",
+    )
+
+
+def test_no_strategy_cache_from_previous_boot_is_rechecked(tmp_path: Path):
+    """Кэш «нет стратегии» из прошлой загрузки не запирает обход на 6 часов."""
+    env, _cfg, key = _strategy_env(tmp_path, active=False)
+    _seed_no_strategy(tmp_path, key, updated=1000)
+    env["ZAPRET2_BOOT_TIME"] = "5000"
+
+    done = _run("run", env=env)
+    log = (tmp_path / "log").read_text(encoding="utf-8")
+
+    assert "записан до текущей загрузки -> переподбор" in log, log
+    assert "перебор: BATCH=1" in log, log
+    # Без найденной стратегии scan_and_apply честно возвращает 3.
+    assert done.returncode == 3, done.stdout + done.stderr
+
+
+def test_no_strategy_cache_is_rechecked_when_service_is_active(tmp_path: Path):
+    """Служба работает, а кэш говорит «нет стратегии» — противоречие, перебор."""
+    env, _cfg, key = _strategy_env(tmp_path, active=True)
+    now = 2000
+    _seed_no_strategy(tmp_path, key, updated=now)
+    env["ZAPRET2_BOOT_TIME"] = str(now - 1000)
+    # scope уже верный: службу не трогаем до перебора, active_before = 1.
+    done = _run("run", env=env)
+    log = (tmp_path / "log").read_text(encoding="utf-8")
+
+    assert "служба активна, но в кэше «нет стратегии» -> переподбор" in log, log
+    assert done.returncode == 3, done.stdout + done.stderr
+
+
+def test_changed_wan_does_not_leave_service_down(tmp_path: Path):
+    """WAN сменился посреди перебора: конфиг возвращается, привязка переезжает
+    на новый интерфейс, служба поднимается — иначе health увидит сбой до
+    следующего таймера."""
+    env = _fake_tools(tmp_path, "eth0", "", "11:22:33:44:55:66")
+    bindir = tmp_path / "bin"
+    cfg = tmp_path / "config"
+    cfg.write_text(
+        '# Managed by omavpn zapret2\nIFACE_WAN="eth0"\nIFACE_WAN6="eth0"\n'
+        'MODE_FILTER=hostlist\n'
+        'DISABLE_IPV4=0\nDISABLE_IPV6=1\nINIT_APPLY_FW=1\nNFQWS2_ENABLE=1\n'
+        + DEFAULT_OPT
+    )
+    switched = tmp_path / "wan-switched"
+    # ip до перебора отвечает eth0, после — wlan0; оба физические.
+    (bindir / "ip").write_text(
+        "#!/bin/sh\n"
+        'case "$*" in\n'
+        '  "-4 -o route show default")\n'
+        f'    if [ -f "{switched}" ]; then echo "default via 192.0.2.1 dev wlan0 proto static";\n'
+        '    else echo "default via 192.0.2.1 dev eth0 proto static"; fi ;;\n'
+        '  "-4 -o addr show dev eth0 scope global up") echo "2: eth0 192.0.2.2/24 scope global" ;;\n'
+        '  "-4 -o addr show dev wlan0 scope global up") echo "3: wlan0 192.0.2.3/24 scope global" ;;\n'
+        '  "-4 neigh show 192.0.2.1 dev eth0") echo "192.0.2.1 dev eth0 lladdr 11:22:33:44:55:66 REACHABLE" ;;\n'
+        '  "-4 neigh show 192.0.2.1 dev wlan0") echo "192.0.2.1 dev wlan0 lladdr 11:22:33:44:55:66 REACHABLE" ;;\n'
+        "  *) exit 1 ;;\n"
+        "esac\n",
+        encoding="utf-8",
+    )
+    (bindir / "ip").chmod(0o755)
+    # Оба интерфейса считаются физическими (подмена `[ -e /sys/class/net/... ]`).
+    bash_env = tmp_path / "bash-env"
+    bash_env.write_text(
+        "function [ {\n"
+        '  if [[ "$1" == -e && "$2" == /sys/class/net/*/device ]]; then\n'
+        '    [[ "$2" == "/sys/class/net/eth0/device" || "$2" == "/sys/class/net/wlan0/device" ]]\n'
+        "  else\n"
+        '    builtin [ "$@"\n'
+        "  fi\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    env["BASH_ENV"] = str(bash_env)
+    _stub(bindir, "id", "echo 0")
+    _stub(bindir, "sleep", "exit 0")
+    _stub(bindir, "pgrep", "exit 0")
+    _stub(bindir, "nft", "echo 'queue to 300'")
+    _stub(bindir, "systemctl", """
+case "$1" in
+  is-active) test -f "$ACTIVE" ;;
+  stop) echo stop >> "$CALLS"; rm -f -- "$ACTIVE" ;;
+  start) echo start >> "$CALLS"; touch "$ACTIVE" ;;
+  *) exit 99 ;;
+esac
+""")
+    _stub(bindir, "curl", f'touch "{switched}"; echo 503')
+    _stub(bindir, "yt-dlp", "exit 1")
+    _stub(tmp_path, "blockcheck2.sh", """
+echo '* COVERAGE'
+echo '2/2 : --filter-tcp=443 --filter-l7=tls --payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:tcp_md5'
+""")
+    active = tmp_path / "active"
+    active.touch()
+    calls = tmp_path / "calls"
+    env.update(ZAPRET_FORCE_VERSION="2", ZAPRET_DIR_OVERRIDE=str(tmp_path),
+               LOG=str(tmp_path / "log"), LOCK=str(tmp_path / "lock"),
+               STATE_DIR=str(tmp_path / "state"), ACTIVE=str(active),
+               CALLS=str(calls), WAN_IFACE="")
+    done = _run("rescan", env=env)
+    assert done.returncode == 3, done.stdout + done.stderr
+    text = cfg.read_text()
+    assert 'IFACE_WAN="wlan0"' in text, text
+    assert 'IFACE_WAN="eth0"' not in text, "осталась привязка к старому WAN"
+    assert "--lua-desync=" in text, "восстановленный конфиг потерял стратегию"
+    assert active.exists(), "служба осталась выключенной после смены WAN"
+    assert "перевожу привязку" in done.stdout
+
+
 def test_setup_does_not_restart_unadopted_config(tmp_path):
     env = _fake_tools(tmp_path, "eth0", "", "")
     bindir = tmp_path / "bin"
@@ -757,6 +915,17 @@ def test_strategy_install_replaces_legacy_unmarked_files(tmp_path: Path):
                  world["nm"] / "90-zapret2-strategy"):
         assert MANAGED_MARKER.strip() in path.read_text(encoding="utf-8").splitlines()
         assert list(path.parent.glob(path.name + ".bak.*")), f"нет бэкапа: {path}"
+
+
+def test_nm_hook_restarts_stale_scan_on_new_network(tmp_path: Path):
+    """Смена физической сети должна перезапускать перебор: start для уже
+    активного юнита — no-op, и новый WAN оставался бы без подбора до таймера."""
+    world = _strategy_install_world(tmp_path)
+    done = _run_strategy_install(world)
+    assert done.returncode == 0, done.stdout + done.stderr
+    hook = (world["nm"] / "90-zapret2-strategy").read_text(encoding="utf-8")
+    assert "restart --no-block zapret2-strategy.service" in hook
+    assert "start --no-block zapret2-strategy.service" in hook
 
 
 def test_strategy_install_refuses_foreign_file(tmp_path: Path):

@@ -60,7 +60,18 @@ Item {
       root.dpiStatus = ""
       root.dpiArchive = ""
       root.dpiConfirm = ""
+      if (!root.preview && root.subUrl === "") root.loadSubscription()
     }
+  }
+
+  // Подписка обычно уже задана: пустое поле выглядело как «первый запуск».
+  // Ошибку молча игнорируем — поле остаётся пустым, ввод работает как раньше.
+  function loadSubscription() {
+    Backend.invoke("vpn.subscription.get", {}, function(result, error) {
+      if (error || !result || result.ok === false) return
+      var url = String(result.url || "")
+      if (url !== "" && root.subUrl === "") root.subUrl = url
+    })
   }
 
   function checkDpi(prepare) {
@@ -193,6 +204,14 @@ Item {
   }
 
   function close() { root.closed() }
+
+  // «Позже» запоминается в состоянии агента, иначе после перезапуска
+  // оболочки экран возвращался. Закрываем сразу, отметку шлём фоном.
+  function postpone() {
+    if (root.busy) return
+    if (!root.preview) Backend.invoke("wizard.later", {}, function() {})
+    root.close()
+  }
 
   // --- фон (ловит клики) -------------------------------------------------
   Rectangle {
@@ -477,7 +496,7 @@ Item {
                    color: root.dim; font.family: root.fontFamily
                    font.pixelSize: Style.font.bodySmall }
             MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor
-                        enabled: !root.busy; onClicked: root.close() }
+                        enabled: !root.busy; onClicked: root.postpone() }
           }
         }
       }

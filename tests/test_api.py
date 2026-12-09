@@ -150,7 +150,7 @@ def test_service_methods_dispatch_and_validate(agent, monkeypatch):
     # Без прав честный отказ, а не pkexec и не падение.
     assert zapret["ok"] is False
     assert zapret["error"] == "needs_privileges"
-    assert systemctl_calls == [["systemctl", "start", "zapret.service"]]
+    assert systemctl_calls == [["systemctl", "enable", "--now", "zapret.service"]]
 
 
 
@@ -421,6 +421,7 @@ def test_f5_methods_are_not_stubs():
         "wizard.back",
         "wizard.skip",
         "wizard.finish",
+        "wizard.later",
         "wizard.reset",
     ):
         assert method not in STUB_METHODS, method
@@ -512,6 +513,11 @@ def test_wizard_via_api(agent):
     reset = rpc(agent.socket_path, "wizard.reset")["result"]
     assert reset["step"] == "transfer"
     assert state_mod.load_state()["wizard"]["step"] == "transfer"
+
+    later = rpc(agent.socket_path, "wizard.later", {"seconds": 3600})["result"]
+    assert later["ok"] is True and later["needed"] is True
+    assert later["snooze_until"] > 0
+    assert state_mod.load_state()["wizard"]["snooze_until"] == later["snooze_until"]
 
     quick = rpc(agent.socket_path, "wizard.test")["result"]
     # Ф8: тест мастера — диагноз без сети (своих проверок нет).

@@ -370,6 +370,11 @@ def tgws(op: str) -> dict[str, Any]:
 def zapret(op: str) -> dict[str, Any]:
     """``zapret.start|stop|restart``: системная служба; без прав — отказ.
 
+    ``start`` включает юнит и запускает его (``enable --now``), ``stop`` —
+    выключает и снимает автозапуск (``disable --now``). Так «включено» — это
+    намерение пользователя: после перезагрузки обход вернётся, а явное
+    выключение переживёт ребут. ``restart`` не меняет автозапуск.
+
     VPN и системный zapret друг друга не блокируют: конфликт зависит от настроек
     фильтра (MODE_FILTER/IFACE_WAN), и на части конфигураций zapret2 с TUN
     работает. Поэтому проверок «TUN поднят» здесь нет (4.0.1).
@@ -377,7 +382,13 @@ def zapret(op: str) -> dict[str, Any]:
     if op not in ("start", "stop", "restart"):
         return _bad("zapret: допустимо start, stop или restart")
     unit = _zapret_unit()
-    result = _systemctl(["systemctl", op, unit])
+    if op == "start":
+        command = ["systemctl", "enable", "--now", unit]
+    elif op == "stop":
+        command = ["systemctl", "disable", "--now", unit]
+    else:
+        command = ["systemctl", op, unit]
+    result = _systemctl(command)
     result["action"] = op
     result["unit"] = unit
     return result

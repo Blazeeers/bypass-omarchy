@@ -60,6 +60,7 @@ from . import (
     status,
     traffic,
     updater,
+    wizard,
 )
 from .events import EventBus, state_event
 
@@ -517,6 +518,7 @@ class Supervisor:
         self._maybe_local_recovery(snapshot, settings, moment)
         self._apply_net(snapshot, moment)
         self._apply_diagnose(snapshot, settings)
+        self._apply_wizard(snapshot, settings, moment)
 
         # --- журнал действий ---------------------------------------------
         activity_changed = False
@@ -1206,6 +1208,28 @@ class Supervisor:
             snapshot["diagnose"] = diagnose.diagnose(snapshot, settings)
         except Exception:
             log.exception("не удалось построить диагноз")
+
+    def _apply_wizard(
+        self,
+        snapshot: dict[str, Any],
+        settings: dict[str, Any],
+        moment: float,
+    ) -> None:
+        """Нормализовать мастер и решить, звать ли его автоматически.
+
+        ``needed`` остаётся честным признаком «мастер не пройден» — по нему
+        работает «Пройти заново» в настройках. Панель же смотрит на
+        ``suggested``: настроенному профилю или после «Позже» экран не
+        навязывается.
+        """
+        try:
+            report = wizard.status(snapshot)
+            data = snapshot["wizard"]
+            suggested = wizard.needs_run(settings, snapshot, moment)
+            data["suggested"] = bool(suggested)
+            data["snooze_until"] = report["snooze_until"]
+        except Exception:
+            log.exception("не удалось обновить состояние мастера")
 
     # --- цикл -------------------------------------------------------------
     def start(self) -> None:

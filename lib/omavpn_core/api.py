@@ -127,6 +127,7 @@ WIZARD_METHODS = frozenset(
         "wizard.back",
         "wizard.skip",
         "wizard.finish",
+        "wizard.later",
         "wizard.reset",
         "wizard.quick_setup",
         "wizard.vpn_setup",
@@ -529,6 +530,15 @@ class Api:
             return self._wizard_quick_setup(params)
         if method == "wizard.status":
             return wizard.status(current)
+        if method == "wizard.later":
+            seconds = params.get("seconds")
+            if seconds is not None and not isinstance(seconds, (int, float, str)):
+                raise RpcError(
+                    ERROR_CODES["invalid_params"], "seconds должен быть числом"
+                )
+            result = wizard.later(current, seconds)
+            state.save_state(current, self.root)
+            return result
         if method == "wizard.reset":
             current["wizard"] = wizard.reset()
             result = wizard.status(current)

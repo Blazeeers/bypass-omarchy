@@ -102,6 +102,11 @@ UPDATES_MAX_AGE = 7 * 24 * 3600
 YOUTUBE_CACHE_AGE = 30 * 60
 RESCAN_REQUEST = os.path.join(HOME, ".cache", "zapret-autotune", "rescan.request")
 RESCAN_PATH_UNIT = "zapret-autotune-rescan.path"
+# zapret2: свой запрос и свой path-юнит. Кладём в кэш пользователя, его ловит
+# systemd и запускает `zapret2-strategy rescan` от root.
+ZAPRET2_RESCAN_REQUEST = os.path.join(HOME, ".cache", "omavpn",
+                                      "zapret2-rescan.request")
+ZAPRET2_RESCAN_PATH_UNIT = "zapret2-rescan.path"
 # След брошенного подбора: probe.json с active=true остаётся после падения
 # zapret-autotune, и бар бесконечно показывал «идёт подбор стратегии».
 PROBE_STATE_MAX_AGE = 15 * 60
@@ -871,6 +876,19 @@ def _omavpn_settings() -> dict:
     return data if isinstance(data, dict) else {}
 
 
+def _dpi_via_vpn() -> bool:
+    """Обход не нужен: YouTube и/или Discord ведём через VPN.
+
+    Та же политика, что в legacy-ветке: выключенный zapret — намеренный
+    режим, а не поломка. `routing_mode=all` покрывается отдельной веткой
+    автоподбора (`mode == "vpn"`).
+    """
+    settings = _omavpn_settings()
+    if settings.get("youtube_via_vpn"):
+        return True
+    return str(settings.get("discord_via") or "").strip().lower() == "vpn"
+
+
 def _routing_final() -> str:
     """Путь sing-box по умолчанию: routing_mode=all → proxy, иначе direct."""
     mode = str(_omavpn_settings().get("routing_mode") or "").strip().lower()
@@ -1099,7 +1117,8 @@ def cached_youtube(app: str) -> dict:
 
 def scan_running() -> bool:
     """Идёт ли прямо сейчас подбор стратегий zapret."""
-    for unit in ("zapret-autotune-rescan.service", "zapret-autotune.service"):
+    for unit in ("zapret-autotune-rescan.service", "zapret-autotune.service",
+                 "zapret2-rescan.service", "zapret2-strategy.service"):
         state = run(["systemctl", "is-active", unit]) or ""
         if state not in ("", "inactive", "failed", "unknown"):
             return True
@@ -1107,24 +1126,33 @@ def scan_running() -> bool:
 
 
 def request_rescan() -> dict:
-    """Просит zapret-autotune перепроверить стратегии (через systemd path-юнит)."""
+    """Просит автоподбор перепроверить стратегии (через systemd path-юнит).
+
+    Для zapret2 — свой запрос и юнит; иначе прежний zapret-autotune. Файл сам
+    ничего не запускает: его ловит path-юнит. Если юнита нет, честнее сказать
+    это, чем вернуть «запрошено» и оставить человека ждать.
+    """
     if scan_running():
         return {"ok": False, "reason": "already_running", "message": "перебор уже идёт"}
-    # Файл-запрос сам по себе ничего не запускает: его ловит path-юнит. Если
-    # юнита нет (autotune не установлен/остановлен), честнее сказать это, чем
-    # вернуть «запрошено» и оставить человека ждать.
-    unit = run(["systemctl", "is-active", RESCAN_PATH_UNIT]) or ""
+    if zapret2_present():
+        unit_name = ZAPRET2_RESCAN_PATH_UNIT
+        request = ZAPRET2_RESCAN_REQUEST
+    else:
+        unit_name = RESCAN_PATH_UNIT
+        request = RESCAN_REQUEST
+    unit = run(["systemctl", "is-active", unit_name]) or ""
     if unit not in ("active", "activating"):
         return {"ok": False, "reason": "no_unit",
-                "message": "юнит " + RESCAN_PATH_UNIT + " не работает — перебор не запустится"}
-    os.makedirs(os.path.dirname(RESCAN_REQUEST), exist_ok=True)
+                "message": "юнит " + unit_name + " не работает — перебор не запустится"}
+    os.makedirs(os.path.dirname(request), exist_ok=True)
     try:
-        os.remove(RESCAN_REQUEST)  # чтобы path-юнит точно увидел создание файла
+        os.remove(request)  # чтобы path-юнит точно увидел создание файла
     except OSError:
         pass
-    with open(RESCAN_REQUEST, "w", encoding="utf-8") as handle:
+    with open(request, "w", encoding="utf-8") as handle:
         handle.write(str(time.time()))
-    return {"ok": True, "request": RESCAN_REQUEST, "message": "перебор запрошен — стратегии тестируются"}
+    return {"ok": True, "request": request,
+            "message": "перебор запрошен — стратегии тестируются"}
 
 
 def read_vpn_test(app: str) -> dict:
@@ -1490,6 +1518,16 @@ def health_items(app: str, cli: str) -> tuple[list, dict]:
             # autotune выбрал VPN: zapret2 выключен намеренно, не поломка.
             items.append({"id": "zapret", "name": "zapret", "state": "idle",
                           "detail": "в этой сети выбран режим VPN, обход не используется"})
+        elif _dpi_via_vpn():
+            # Как и в legacy-ветке: если YouTube/Discord ведём через VPN,
+            # выключенный обход — намеренный режим, а не сбой.
+            items.append({"id": "zapret", "name": "zapret", "state": "idle",
+                          "detail": "не используется: YouTube/Discord идут через VPN"})
+        elif z.get("mode") == "no-strategy":
+            # Подбор честно отработал и не нашёл стратегию для этой сети.
+            # Это не авария службы: обход здесь невозможен, лечить нечего.
+            items.append({"id": "zapret", "name": "zapret", "state": "warn",
+                          "detail": "в этой сети обход не находится — включите VPN или подберите заново"})
         else:
             items.append({"id": "zapret", "name": "zapret", "state": "bad",
                           "detail": "zapret2 не работает"})

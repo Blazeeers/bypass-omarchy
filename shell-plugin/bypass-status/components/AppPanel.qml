@@ -28,17 +28,22 @@ KeyboardPanel {
   property var historyPreview: null
   // Демо-данные настроек: { presets, active, settings } вместо preset.state.
   property var settingsPreview: null
-  // Мастер: автоматически поверх панели при wizard.needed или по кнопке.
+  // Мастер: автоматически поверх панели, если агент считает нужным, или по
+  // кнопке «Пройти заново» из настроек.
   property bool wizardOpen: false
   property bool wizardDismissed: false
 
   signal settingsRequested()
 
   readonly property int settingsIndex: 4
-  readonly property bool wizardNeeded: root.snapshot !== null
-    && root.snapshot !== undefined
-    && root.snapshot.wizard !== null && root.snapshot.wizard !== undefined
-    && root.snapshot.wizard.needed === true
+  readonly property var wizardState: (root.snapshot !== null
+    && root.snapshot !== undefined && root.snapshot.wizard
+    && typeof root.snapshot.wizard === "object") ? root.snapshot.wizard : ({})
+  // suggested — решение агента с учётом настроенного профиля и «Позже».
+  // Старый агент поля не знает: тогда ведём себя как раньше, по needed.
+  readonly property bool wizardSuggested: typeof root.wizardState.suggested === "boolean"
+    ? root.wizardState.suggested === true
+    : root.wizardState.needed === true
   readonly property var tabs: [
     { id: "dashboard", label: "Главная" },
     { id: "traffic", label: "Трафик" },
@@ -167,11 +172,11 @@ KeyboardPanel {
     }
 
     // Мастер первого запуска — поверх содержимого панели. Открыт, пока агент
-    // говорит wizard.needed, или по кнопке «Пройти заново» из настроек.
+    // предлагает настройку, или по кнопке «Пройти заново» из настроек.
     Wizard {
       id: wizard
       anchors.fill: parent
-      opened: root.wizardOpen || (root.wizardNeeded && !root.wizardDismissed)
+      opened: root.wizardOpen || (root.wizardSuggested && !root.wizardDismissed)
       onClosed: {
         root.wizardOpen = false
         root.wizardDismissed = true

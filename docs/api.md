@@ -52,8 +52,8 @@ updates, jobs, net, fsm, netmap, degraded`. Секреты (ссылки `vless:
 | Метод | Назначение |
 |---|---|
 | `wizard.quick_setup {subscription?, preset?}` | мастер «в один клик»: подписка → пресет → VPN → обход DPI → автостарт → finish; отчёт по шагам |
-| `zapret.start/stop/restart` | управление юнитом zapret: `zapret2.service` при наличии, иначе `zapret.service` (override — `OMAVPN_ZAPRET_UNIT`); при отказе — `needs_privileges`, без pkexec |
-| `zapret.set {strategy}`, `zapret.rescan` | стратегия / запрос автотюна |
+| `zapret.start/stop/restart` | управление юнитом zapret: `zapret2.service` при наличии, иначе `zapret.service` (override — `OMAVPN_ZAPRET_UNIT`); `start` включает автозапуск (`enable --now`), `stop` снимает (`disable --now`), `restart` автозапуск не меняет; при отказе — `needs_privileges`, без pkexec |
+| `zapret.set {strategy}`, `zapret.rescan` | стратегия / запрос переподбора (у zapret2 — через `zapret2-rescan.path`) |
 | `tgws.start/restart` | user-юнит `tg-ws-proxy` |
 | `refilter.on/off/update` | Re:filter (заблокированное через VPN) |
 | `route.set {domain,path}`, `route.unset {domain}` | пользовательский маршрут |
@@ -97,7 +97,7 @@ updates, jobs, net, fsm, netmap, degraded`. Секреты (ссылки `vless:
 |---|---|
 | `profile.list/template/create/update/delete/apply/remove/active` | профили-наборы доменных маршрутов |
 | `preset.apply {id}`, `preset.state` | 2 сценария + `scenario_snapshot` |
-| `wizard.status/next/back/skip/finish/reset/test` | мастер 8 шагов (strategy не пропустить) |
+| `wizard.status/next/back/skip/finish/later/reset/test` | мастер 8 шагов (strategy не пропустить); `later {seconds?}` откладывает авто-показ, не меняя шаг |
 | `transfer.export {include_secrets}`, `transfer.import {payload}` | экспорт/импорт с отчётом и бэкапом; с `include_secrets=true` переносится и файл подписки (нечитаемая подписка даёт `warnings`, а не ошибку); импорт различает принятые `applied` и реально изменённые `changed_keys`, при нечитаемом `settings.json` оба направления отвечают `settings_unreadable` |
 
 ### Профили: ответы и коды ошибок

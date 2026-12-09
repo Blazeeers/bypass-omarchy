@@ -123,6 +123,7 @@ def test_reset_returns_blank_state():
         "done": [],
         "skipped": [],
         "done_at": 0,
+        "snooze_until": 0,
     }
     assert blank is not wizard.reset()
 
@@ -147,6 +148,45 @@ def test_needs_run_false_after_finish_with_settings():
     assert wizard.needs_run({"desired_mode": "on"}, snapshot) is False
     # Пустые настройки — снова «нужен»: профиль чистый.
     assert wizard.needs_run({}, snapshot) is True
+
+
+def test_later_snoozes_without_losing_progress():
+    snapshot = _state()
+    wizard.next(snapshot)
+    result = wizard.later(snapshot, seconds=3600, now=1000.0)
+
+    assert result["needed"] is True
+    assert result["step"] == "components"
+    assert result["snooze_until"] == 4600.0
+    assert snapshot["wizard"]["snooze_until"] == 4600.0
+    # Пока отсрочка активна, авто-показ выключен даже на пустом профиле.
+    assert wizard.needs_run({}, snapshot, now=2000.0) is False
+    assert wizard.needs_run({}, snapshot, now=5000.0) is True
+
+
+def test_reset_and_finish_clear_snooze():
+    snapshot = _state()
+    wizard.later(snapshot, seconds=3600, now=1000.0)
+    wizard.finish(snapshot)
+    assert snapshot["wizard"]["snooze_until"] == 0
+
+    snapshot = _state()
+    wizard.later(snapshot, seconds=3600, now=1000.0)
+    snapshot["wizard"] = wizard.reset()
+    assert snapshot["wizard"]["snooze_until"] == 0
+
+
+def test_needs_run_skips_configured_profile():
+    snapshot = _state()
+    # Включённый профиль маршрутов — настройка уже есть.
+    settings = {"profiles": [{"id": "x", "enabled": True}]}
+    assert wizard.needs_run(settings, snapshot) is False
+    # Выключенные (засеянные) профили настройкой не считаются.
+    settings = {"profiles": [{"id": "x", "enabled": False}]}
+    assert wizard.needs_run(settings, snapshot) is True
+    # Живой VPN-профиль в снапшоте — тоже признак настройки.
+    snapshot["vpn"] = {"state": "on", "profile_name": "Авто"}
+    assert wizard.needs_run({}, snapshot) is False
 
 
 def test_unknown_step_in_next_is_refused():

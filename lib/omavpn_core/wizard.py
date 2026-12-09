@@ -10,12 +10,16 @@ telegram → profiles → strategy → verify → autostart → done``. Сами
 Состояние живёт в ``state.json`` под ключом ``wizard``:
 
     {"needed": true, "step": "transfer", "done": [], "skipped": [],
-     "done_at": 0}
+     "done_at": 0, "snooze_until": 0}
 
 ``done`` — шаги, которые прошли; ``skipped`` — те, что пользователь пропустил.
 Шаг ``strategy`` пропустить нельзя: без выбранной стратегии обход не работает,
 и мастер обязан довести пользователя до неё. ``needed`` снимается только
 явным :func:`finish` или прохождением последнего шага.
+
+``snooze_until`` — до какого момента не открывать мастер автоматически
+(кнопка «Позже»). Само состояние шага при этом не меняется: настройку можно
+продолжить из «Настроек», а ``reset`` снимает отсрочку.
 """
 
 from __future__ import annotations
@@ -34,9 +38,14 @@ __all__ = [
     "back",
     "skip",
     "finish",
+    "later",
     "reset",
     "needs_run",
 ]
+
+#: Отсрочка по кнопке «Позже» — неделя. Пользователь уже настроил обход;
+#: напоминать чаще нет смысла, а навязчивый экран раздражает.
+SNOOZE_SECONDS = 7 * 24 * 60 * 60
 
 #: Порядок шагов мастера (план п.30).
 STEPS: tuple[str, ...] = (
@@ -68,6 +77,7 @@ def blank() -> dict[str, Any]:
         "done": [],
         "skipped": [],
         "done_at": 0,
+        "snooze_until": 0,
     }
 
 
@@ -108,6 +118,7 @@ def _normalise(raw: Any) -> dict[str, Any]:
             dict.fromkeys(str(item) for item in skipped if str(item) in SKIPPABLE)
         )
     base["done_at"] = _number(raw.get("done_at"))
+    base["snooze_until"] = _number(raw.get("snooze_until"))
     return base
 
 
@@ -134,6 +145,7 @@ def _report(data: dict[str, Any]) -> dict[str, Any]:
         "done": list(data["done"]),
         "skipped": list(data["skipped"]),
         "done_at": data["done_at"],
+        "snooze_until": data["snooze_until"],
         "needed": bool(data["needed"]),
         "finished": current == _DONE,
         "can_back": current in STEPS and index > 0,
@@ -170,6 +182,7 @@ def next(state: Any, step: str | None = None) -> dict[str, Any]:
     ничего не меняет.
     """
     data = _wizard(state)
+    data["snooze_until"] = 0.0
     current = data["step"]
     if step is not None and str(step) != current:
         raise WizardError(f"сейчас шаг «{current}», а не «{step}»")
@@ -190,6 +203,7 @@ def back(state: Any, step: str | None = None) -> dict[str, Any]:
     случайный сброс.
     """
     data = _wizard(state)
+    data["snooze_until"] = 0.0
     current = data["step"]
     if step is not None and str(step) != current:
         raise WizardError(f"сейчас шаг «{current}», а не «{step}»")
@@ -212,6 +226,7 @@ def skip(state: Any, step: str | None = None) -> dict[str, Any]:
     месте. В ``done`` пропущенный шаг не попадает.
     """
     data = _wizard(state)
+    data["snooze_until"] = 0.0
     current = data["step"]
     name = current if step is None else str(step)
     if name != current:
@@ -234,6 +249,28 @@ def finish(state: Any) -> dict[str, Any]:
     data["step"] = _DONE
     data["needed"] = False
     data["done_at"] = time.time()
+    data["snooze_until"] = 0.0
+    return _report(data)
+
+
+def later(
+    state: Any,
+    seconds: Any = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Отложить автоматический показ мастера, не меняя шаг.
+
+    Кнопка «Позже» раньше жила только в памяти панели: перезапуск оболочки
+    возвращал экран. Отметка в состоянии переживает перезапуск, а
+    :func:`reset` и :func:`finish` её снимают.
+    """
+    data = _wizard(state)
+    delay = _number(seconds) if seconds is not None else 0.0
+    if delay <= 0:
+        delay = float(SNOOZE_SECONDS)
+    delay = max(60.0, min(float(365 * 24 * 60 * 60), delay))
+    moment = time.time() if now is None else float(now)
+    data["snooze_until"] = moment + delay
     return _report(data)
 
 
@@ -242,22 +279,51 @@ def reset() -> dict[str, Any]:
     return blank()
 
 
-def needs_run(settings: Any, state: Any) -> bool:
-    """Нужно ли запускать мастер на этом профиле.
+def _configured(state: Any, settings: Any) -> bool:
+    """У профиля уже есть рабочая настройка — мастер не надо звать сам.
 
-    Да, если мастер ещё не пройден или состояния нет вовсе. Пройденный мастер
-    на непустых настройках повторно не зовётся: пользователь уже настроил
-    обход, и навязчивый экран поверх панели только мешает. Пустые настройки
-    (чистый профиль, файла нет) — снова да.
+    Признаки намеренные и дешёвые: включённый профиль маршрутов или живой
+    VPN-профиль в снапшоте. Засеянные установщиком шаблоны выключены, поэтому
+    чистый профиль сюда не попадает.
+    """
+    cfg = settings if isinstance(settings, dict) else {}
+    profiles = cfg.get("profiles")
+    if isinstance(profiles, list):
+        for profile in profiles:
+            if isinstance(profile, dict) and profile.get("enabled") is True:
+                return True
+    snapshot = state if isinstance(state, dict) else {}
+    vpn = snapshot.get("vpn")
+    if isinstance(vpn, dict):
+        if str(vpn.get("profile_name") or "").strip():
+            return True
+        if str(vpn.get("state") or "").strip() == "on":
+            return True
+    return False
+
+
+def needs_run(
+    settings: Any,
+    state: Any,
+    now: float | None = None,
+) -> bool:
+    """Нужно ли открывать мастер автоматически на этом профиле.
+
+    Да, если состояния нет вовсе или профиль ещё пуст. Нет, если:
+    пользователь отложил показ («Позже»), мастер уже завершён или обход уже
+    настроен — включён профиль либо поднят VPN. Настроенному пользователю
+    экран поверх панели только мешает; пройти мастер заново можно из
+    «Настроек».
     """
     raw = state.get("wizard") if isinstance(state, dict) else None
     if not isinstance(raw, dict):
         return True
     data = _normalise(raw)
-    if data["step"] != _DONE or data["needed"]:
-        return True
-    if settings is None:
-        return True
-    if isinstance(settings, dict) and not settings:
-        return True
-    return False
+    moment = time.time() if now is None else float(now)
+    if data["snooze_until"] > moment:
+        return False
+    if data["step"] == _DONE and not data["needed"]:
+        # Завершённый мастер на пустом профиле снова уместен: настроек нет,
+        # значит пользователю нечего было сохранять (или файл потерян).
+        return settings is None or (isinstance(settings, dict) and not settings)
+    return not _configured(state, settings)

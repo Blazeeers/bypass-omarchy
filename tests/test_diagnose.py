@@ -31,6 +31,7 @@ def _state(
     caps_ok: bool = True,
     installed: bool = True,
     zapret_active: bool = True,
+    zapret_strategy: str = "",
     refilter: dict | None = None,
     desired: str = "on",
 ) -> dict:
@@ -56,7 +57,8 @@ def _state(
             "node_name": "de",
         }
     )
-    snapshot["zapret"].update({"installed": True, "active": zapret_active})
+    snapshot["zapret"].update({"installed": True, "active": zapret_active,
+                               "strategy": zapret_strategy})
     snapshot["refilter"] = refilter or {"enabled": False, "loaded": True, "updated": 0}
     return snapshot
 
@@ -143,6 +145,20 @@ def test_zapret_inactive_is_warning_in_bypass_mode_only():
     )
     assert all_vpn["items"] == []
     assert all_vpn["level"] == "ok"
+
+
+def test_no_strategy_offers_rescan_not_start():
+    """«Нет стратегии» — не авария службы: предлагаем переподбор, не пуск."""
+    answer = diagnose._decide(
+        _state(zapret_active=False, zapret_strategy="no-strategy"),
+        _settings(),
+        now=NOW,
+    )
+    item = next(item for item in answer["items"] if item["id"] == "zapret_inactive")
+    assert item["fix_action"] == "zapret.rescan"
+    assert item["fix_label"] == "Подобрать стратегию заново"
+    assert "подбор заново" in item["detail"]
+    assert "strategy: no-strategy" in item["facts"]
 
 
 def test_everything_ok_gives_empty_list():

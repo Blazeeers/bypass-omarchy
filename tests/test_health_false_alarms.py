@@ -53,6 +53,9 @@ def _health_stubs(mod, monkeypatch) -> None:
      "idle", "сеть чистая", "ok"),
     ({"service": "inactive", "mode": "vpn", "testing": False},
      "idle", "режим VPN", "ok"),
+    # Подбор отработал и стратегии для этой сети нет: это не авария службы.
+    ({"service": "inactive", "mode": "no-strategy", "testing": False},
+     "warn", "обход не находится", "warn"),
     # Мёртвый zapret2 не маскируется: сигнал остаётся в health.
     ({"service": "inactive", "mode": "", "testing": False},
      "bad", "zapret2 не работает", "bad"),
@@ -93,6 +96,25 @@ def test_legacy_zapret_line_without_zapret2(
     item = next(i for i in result["items"] if i["id"] == "zapret")
     assert item["state"] == expected_state, item
     assert result["verdict"] == verdict, result["summary"]
+
+
+def test_zapret2_off_is_idle_when_vpn_covers_dpi(sandbox, monkeypatch):
+    """YouTube/Discord через VPN: выключенный обход — режим, а не сбой."""
+    mod = _load("bypass_status_zapret2_via_vpn")
+    _health_stubs(mod, monkeypatch)
+    monkeypatch.setattr(mod, "zapret2_present", lambda: True)
+    monkeypatch.setattr(mod, "zapret_status",
+                        lambda iface: {"service": "inactive", "mode": "",
+                                       "testing": False})
+    monkeypatch.setattr(mod, "_omavpn_settings",
+                        lambda: {"youtube_via_vpn": True})
+
+    result = mod.run_health(heal_vpn=False)
+
+    item = next(i for i in result["items"] if i["id"] == "zapret")
+    assert item["state"] == "idle", item
+    assert "через VPN" in item["detail"]
+    assert result["verdict"] == "ok", result["summary"]
 
 
 def _tgws_stubs(mod, monkeypatch, *, pids, listening, reachable, sandbox):

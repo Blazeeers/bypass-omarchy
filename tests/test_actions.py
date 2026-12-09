@@ -258,8 +258,19 @@ def test_zapret_needs_privileges_and_no_pkexec(monkeypatch):
     assert result["ok"] is False
     assert result["error"] == "needs_privileges"
     assert result["unit"] == "zapret.service"
-    assert fake.calls == [["systemctl", "start", "zapret.service"]]
+    assert fake.calls == [["systemctl", "enable", "--now", "zapret.service"]]
     assert all("pkexec" not in " ".join(call) for call in fake.calls)
+
+
+def test_zapret_stop_disables_autostart(monkeypatch):
+    """Явное выключение снимает автозапуск: после ребута обход не вернётся."""
+    monkeypatch.setenv("OMAVPN_ZAPRET_UNIT", "zapret2.service")
+    fake = FakeCommand((0, "", ""))
+    monkeypatch.setattr(actions, "_run_command", fake)
+
+    result = actions.zapret("stop")
+    assert result == {"ok": True, "action": "stop", "unit": "zapret2.service"}
+    assert fake.calls == [["systemctl", "disable", "--now", "zapret2.service"]]
 
 
 def test_zapret_restart_ok(monkeypatch):
@@ -449,7 +460,7 @@ def test_zapret_uses_zapret2_unit_via_env(monkeypatch):
     monkeypatch.setenv("OMAVPN_ZAPRET_UNIT", "zapret2.service")
     result = actions.zapret("start")
     assert result["unit"] == "zapret2.service"
-    assert fake.calls == [["systemctl", "start", "zapret2.service"]]
+    assert fake.calls == [["systemctl", "enable", "--now", "zapret2.service"]]
 
 
 def test_zapret_unit_falls_back_to_zapret1(monkeypatch):

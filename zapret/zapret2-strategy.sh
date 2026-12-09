@@ -417,6 +417,15 @@ cache_age() {
   echo $(( now - ts ))
 }
 
+# Время загрузки — граница доверия к «нет стратегии». Кэш, записанный до
+# текущей загрузки, мог быть получен в другой сессии (сети, маршрут, VPN) и
+# не должен запирать обход на шесть часов. Переменная — для тестов.
+boot_time() {
+  local value="${ZAPRET2_BOOT_TIME:-}"
+  if [ -n "$value" ]; then printf '%s\n' "$value"; return 0; fi
+  awk '/^btime /{print $2; exit}' /proc/stat 2>/dev/null
+}
+
 backup_config() {
   local dir
   dir="$(mktemp -d "$STATE_DIR/backup-XXXXXXXX")" || return 1
@@ -438,7 +447,15 @@ rollback() {
   if [ -n "${PENDING_BACKUP:-}" ]; then
     systemctl stop "$SERVICE" || exit 1
     restore_config "$PENDING_BACKUP" || exit 1
-    if [ "$PENDING_ACTIVE" = 1 ] && zapret2_wan && zapret2_scope "$CFG" check; then
+    if [ "$PENDING_ACTIVE" = 1 ] && zapret2_wan; then
+      # Сеть могла смениться, пока шёл перебор (воткнули Ethernet, переключился
+      # WAN). Конфиг уже восстановлен, поэтому возвращаем обход на актуальном
+      # WAN: оставлять службу выключенной до следующего таймера нельзя — health
+      # увидит сбой. Стратегию для новой сети подберёт следующий проход.
+      if ! zapret2_scope "$CFG" check; then
+        log "WAN сменился во время перебора ($WAN) — перевожу привязку и запускаю службу"
+        zapret2_scope "$CFG" update || true
+      fi
       NETWORK="$(network_identity)" && start_service && started=1
       if [ "$started" = 0 ]; then
         systemctl stop "$SERVICE" || true
@@ -567,6 +584,8 @@ run() { # $1 = force|normal
   log "сеть: $key, WAN: $WAN"
 
   PENDING_BACKUP=""
+  active_before=0
+  systemctl is-active --quiet "$SERVICE" && active_before=1
   trap rollback EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
@@ -609,7 +628,16 @@ run() { # $1 = force|normal
     fi
   elif [ "$status" = "no-strategy" ] && [ "$force" != "force" ]; then
     age="$(cache_age "$key")"
-    if [ "$age" -lt "$NO_STRATEGY_TTL" ]; then
+    updated="$(cache_get "$key" updated || true)"
+    boot="$(boot_time || true)"
+    case "$updated" in ''|*[!0-9]*) updated=0 ;; esac
+    case "$boot" in ''|*[!0-9]*) boot=0 ;; esac
+    from_boot=0
+    if [ "$updated" -gt 0 ] && [ "$boot" -gt 0 ] && [ "$updated" -lt "$boot" ]; then
+      from_boot=1
+    fi
+    if [ "$age" -lt "$NO_STRATEGY_TTL" ] &&
+       [ "$from_boot" = 0 ] && [ "$active_before" = 0 ]; then
       if verify_direct && network_unchanged; then
         opt_get > "$STATE_DIR/$key.opt" || exit 1
         cache_put "$key" "ok" "" || exit 1
@@ -620,7 +648,13 @@ run() { # $1 = force|normal
       log "в кэше «нет стратегии» ($(( (NO_STRATEGY_TTL - age) / 60 )) мин до переподбора) — пропуск"
       exit 0
     fi
-    log "TTL «нет стратегии» истёк -> переподбор"
+    if [ "$from_boot" = 1 ]; then
+      log "кэш «нет стратегии» записан до текущей загрузки -> переподбор"
+    elif [ "$active_before" = 1 ]; then
+      log "служба активна, но в кэше «нет стратегии» -> переподбор"
+    else
+      log "TTL «нет стратегии» истёк -> переподбор"
+    fi
   fi
 
   scan_and_apply "$key"

@@ -37,6 +37,23 @@ BIN=/usr/local/bin/zapret2-strategy
 UNIT_DIR=/etc/systemd/system
 NM_DIR=/etc/NetworkManager/dispatcher.d
 STATE_DIR=/var/lib/omavpn/zapret2-strategy
+# Запрос переподбора из панели кладёт пользователь, а systemd-path запускает
+# службу от root. Каталог и путь — в кэше пользователя; владельца выставляем
+# здесь, чтобы `bypass-status --rescan-request` мог писать без sudo.
+USER_NAME="${SUDO_USER:-}"
+if [ -z "$USER_NAME" ]; then
+  USER_NAME="$(id -nu 1000 2>/dev/null || true)"
+fi
+USER_HOME=""
+if [ -n "$USER_NAME" ]; then
+  USER_HOME="$(getent passwd "$USER_NAME" 2>/dev/null | cut -d: -f6 || true)"
+fi
+RESCAN_DIR=""
+RESCAN_REQUEST=""
+if [ -n "$USER_HOME" ]; then
+  RESCAN_DIR="$USER_HOME/.cache/omavpn"
+  RESCAN_REQUEST="$RESCAN_DIR/zapret2-rescan.request"
+fi
 # Отпечаток установленного нами скрипта: по нему `--update` отличает нашу
 # прошлую версию от файла, отредактированного вручную.
 RECORD="$STATE_DIR/installed.sha256"
@@ -63,6 +80,7 @@ fi
 
 for dst in "$BIN" "$BIN-env.sh" "$BIN-wan.sh" \
   "$UNIT_DIR/zapret2-strategy.service" "$UNIT_DIR/zapret2-strategy.timer" \
+  "$UNIT_DIR/zapret2-rescan.service" "$UNIT_DIR/zapret2-rescan.path" \
   "$UNIT_DIR/zapret2.service.d/90-omavpn-wan.conf" \
   "$NM_DIR/90-zapret2-strategy"; do
   # Симлинк не трогаем никогда: за ним может быть чужой файл.
@@ -187,20 +205,80 @@ Persistent=true
 WantedBy=timers.target
 EOF
 
+# Принудительный перебор по кнопке «Подобрать заново»: пользователь создаёт
+# файл запроса, path-юнит поднимает oneshot-службу от root и она его убирает.
+# Без этого zapret.rescan в панели упирался в legacy-юнит zapret-autotune,
+# которого при zapret2 нет.
+if [ -n "$RESCAN_REQUEST" ]; then
+  if ! mkdir -p "$RESCAN_DIR" 2>/dev/null; then
+    echo "[!] не удалось создать $RESCAN_DIR — переподбор по запросу не настроен" >&2
+    RESCAN_REQUEST=""
+  else
+    chown "$USER_NAME" "$RESCAN_DIR" 2>/dev/null || true
+    say "Переподбор по запросу: $RESCAN_REQUEST"
+    write_file "$UNIT_DIR/zapret2-rescan.service" 644 <<EOF
+# Managed by omavpn zapret2
+[Unit]
+Description=Forced zapret2 strategy rescan (requested from UI)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/zapret2-strategy rescan
+TimeoutStartSec=900
+KillMode=control-group
+# Кавычки обязательны: путь может содержать пробел.
+ExecStopPost=/usr/bin/rm -f "$RESCAN_REQUEST"
+EOF
+
+    write_file "$UNIT_DIR/zapret2-rescan.path" 644 <<EOF
+# Managed by omavpn zapret2
+[Unit]
+Description=Watch for a forced zapret2 rescan request
+
+[Path]
+# Без кавычек: systemd не снимает их в Path*-настройках.
+PathExists=$RESCAN_REQUEST
+Unit=zapret2-rescan.service
+
+[Install]
+WantedBy=paths.target
+EOF
+  fi
+fi
+
 say "NM dispatcher: $NM_DIR/90-zapret2-strategy"
 write_file "$NM_DIR/90-zapret2-strategy" 755 <<'EOF'
 #!/bin/sh
 # Managed by omavpn zapret2
 case "${2:-}" in
-  up|down|dhcp4-change|dhcp6-change)
-    /usr/local/bin/zapret2-strategy physical "${1:-}" || exit 0 ;;
+  up)
+    /usr/local/bin/zapret2-strategy physical "${1:-}" || exit 0
+    # Новая физическая сеть: прежний перебор уже неактуален. restart, а не
+    # start: start для активного юнита — no-op, и новый WAN остался бы без
+    # подбора до таймера.
+    systemctl restart --no-block zapret2-strategy.service ;;
+  down|dhcp4-change|dhcp6-change)
+    /usr/local/bin/zapret2-strategy physical "${1:-}" || exit 0
+    systemctl start --no-block zapret2-strategy.service ;;
   connectivity-change) ;;
   *) exit 0 ;;
 esac
-systemctl start --no-block zapret2-strategy.service
 EOF
 
 systemctl daemon-reload
+# Активная служба без автозапуска после перезагрузки исчезала молча: health
+# видел «zapret2 не работает» и красил бар. Включаем юнит, но не запускаем и
+# не останавливаем: состояние сети это не меняет.
+if systemctl is-active --quiet zapret2.service &&
+   ! systemctl is-enabled --quiet zapret2.service 2>/dev/null; then
+  say "Служба zapret2 активна — включаю автозапуск"
+  systemctl enable zapret2.service || true
+fi
+# Path-юнит только ждёт файл и сеть не трогает — его можно включать и в
+# режиме обновления.
+if [ -n "$RESCAN_REQUEST" ]; then
+  systemctl enable --now zapret2-rescan.path || true
+fi
 if [ "$UPDATE_ONLY" = 1 ]; then
   say "Обновление файлов: таймер и подбор не тронуты"
 else

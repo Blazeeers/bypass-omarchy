@@ -43,6 +43,7 @@ FIX_LABELS = {
     "vpn.on": "Включить VPN",
     "vpn.restart": "Перезапустить VPN",
     "zapret.start": "Запустить zapret",
+    "zapret.rescan": "Подобрать стратегию заново",
     "refilter.update": "Обновить список",
 }
 
@@ -273,16 +274,21 @@ def _decide(
 
     # 5. Обход DPI выключен, а он нужен: в режиме «всё через VPN» — не нужен.
     if not bool(zapret.get("active", False)) and _needs_zapret(cfg) and not quiet_activity:
+        no_strategy = _text(zapret.get("strategy")) == "no-strategy"
         items.append(
             _item(
                 "zapret_inactive",
                 "warn",
                 "zapret не запущен",
-                "Обход DPI настроен, но служба zapret не активна — YouTube/"
-                "Discord могут не открываться.",
-                "zapret.start",
+                ("Для этой сети рабочая стратегия не находится — включите VPN "
+                 "или запустите подбор заново.")
+                if no_strategy else
+                ("Обход DPI настроен, но служба zapret не активна — YouTube/"
+                 "Discord могут не открываться."),
+                "zapret.rescan" if no_strategy else "zapret.start",
                 [
                     "zapret: inactive",
+                    f"strategy: {_text(zapret.get('strategy')) or 'unknown'}",
                     f"mode: {_text(cfg.get('routing_mode')) or 'normal'}",
                 ],
             )
