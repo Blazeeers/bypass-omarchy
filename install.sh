@@ -1778,7 +1778,11 @@ install_telegram() {
   if [ ! -x "$LOCAL_BIN/tg-ws-proxy" ] && ! command -v tg-ws-proxy >/dev/null 2>&1; then
     if [ -f "$HERE/tgwsproxy/install.sh" ]; then
       say "Мост tg-ws-proxy (локальный MTProto для Telegram)…"
-      if ! bash "$HERE/tgwsproxy/install.sh"; then
+      # TGWSPROXY_SHOW_LINK=0: под-установщик не печатает ссылку с секретом
+      # (tg://proxy?…secret=…), иначе секрет попал бы в общий вывод установки.
+      # Готовая ссылка есть в панели «Обходы» → Telegram; ошибки под-установщика
+      # идут в stderr и по-прежнему видны.
+      if ! TGWSPROXY_SHOW_LINK=0 bash "$HERE/tgwsproxy/install.sh"; then
         TELEGRAM_NOTE="telegram: мост tg-ws не установился"
         return 0
       fi

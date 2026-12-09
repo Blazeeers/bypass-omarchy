@@ -3,10 +3,19 @@
 # Скачивает бинарь из релиза либо — если официальной сборки под эту архитектуру
 # нет — собирает консольный прокси из исходников в venv. Ставит иконку,
 # .desktop и автозапуск.
+#
+# Переменные окружения:
+#   TGWSPROXY_VERSION   версия релиза (по умолчанию 1.10.4)
+#   TGWSPROXY_SHOW_LINK 1 (по умолчанию) — печатать ссылку tg://proxy?…secret=…;
+#                       0 — не печатать (корневой install.sh скрывает секрет,
+#                       ссылка остаётся в панели «Обходы» → Telegram)
+#   TGWSPROXY_SHA256, TGWSPROXY_ICON_SHA256 — контрольные суммы бинаря и иконки
+#   FORCE               1 — переустановить, даже если бинарь уже на месте
 set -euo pipefail
 
 REPO="Flowseal/tg-ws-proxy"
 VERSION="${TGWSPROXY_VERSION:-1.10.4}"
+SHOW_LINK="${TGWSPROXY_SHOW_LINK:-1}"
 ICON_URL="https://raw.githubusercontent.com/${REPO}/v${VERSION}/icon.ico"
 ICON_SHA256="${TGWSPROXY_ICON_SHA256:-4b3108858a414b35d0a6fde2e304fb7ae18e5b2831e69e9e492cfdb1b048009d}"
 
@@ -266,16 +275,31 @@ fi
 # Конфиг мог появиться при первом запуске: перечитываем адрес перед ссылкой.
 PORT="$(read_conf port "$PORT")"
 HOST="$(read_conf host "$HOST")"
+
+# Ссылка с секретом. Прямой ручной запуск печатает её, как раньше; корневой
+# install.sh зовёт скрипт с TGWSPROXY_SHOW_LINK=0, чтобы секрет не попал в
+# общий вывод установки (его может читать ИИ-агент). Готовая ссылка и так
+# есть в панели «Обходы» → Telegram.
+print_link() { # $1 — секрет моста
+  if [ "$SHOW_LINK" = 0 ]; then
+    say "Ссылка для Telegram не печатается (TGWSPROXY_SHOW_LINK=0) — она есть в панели «Обходы» → Telegram."
+    return 0
+  fi
+  say "Ссылка для Telegram (открой в Telegram):"
+  echo "    tg://proxy?server=127.0.0.1&port=${PORT}&secret=dd$1"
+}
+
 if command -v python3 >/dev/null && [ -f "$CONF" ]; then
   SECRET="$(read_conf secret "")"
   if [ -n "$SECRET" ]; then
-    say "Ссылка для Telegram (открой в Telegram):"
-    echo "    tg://proxy?server=127.0.0.1&port=${PORT}&secret=dd${SECRET}"
+    print_link "$SECRET"
   fi
 fi
 
 if [ -n "$ASSET" ]; then
   tray_hint='иконка в трее -> «Открыть в Telegram», либо'
+elif [ "$SHOW_LINK" = 0 ]; then
+  tray_hint='трея в сборке из исходников нет — открой панель «Обходы» → Telegram, либо'
 else
   tray_hint='трея в сборке из исходников нет — открой ссылку выше или панель «Обходы» → Telegram, либо'
 fi
