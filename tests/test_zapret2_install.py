@@ -779,3 +779,51 @@ def test_uninstall_sh_removes_zapret2_installer_and_scripts():
     text = UNINSTALL.read_text(encoding="utf-8")
     assert 'rm -f "$HOME_DIR/.local/bin/omavpn-zapret2-install"' in text
     assert 'rm -rf "$HOME_DIR/.local/share/omavpn/zapret"' in text
+
+
+def test_uninstall_sh_removes_zapret_root_components():
+    """Root-компоненты zapret должны сниматься при uninstall (отчёт 4.1.1, п.7).
+
+    Иначе таймеры продолжают гонять подбор стратегии после удаления программы.
+    Проверяем, что uninstall.sh перечисляет все файлы обоих установщиков —
+    включая новые zapret2-rescan.{service,path} — и гасит юниты до удаления.
+    """
+    text = UNINSTALL.read_text(encoding="utf-8")
+    # Юниты гасятся до удаления файлов, иначе таймер успевает сработать.
+    assert "systemctl disable --now" in text
+    disable = text.index("systemctl disable --now")
+    remove = text.index("remove_root_files \\")
+    assert disable < remove, "юниты нужно гасить до remove_root_files"
+    # Бинарники обоих установщиков.
+    for name in (
+        "/usr/local/bin/zapret2-strategy",
+        "/usr/local/bin/zapret2-strategy-env.sh",
+        "/usr/local/bin/zapret2-strategy-wan.sh",
+        "/usr/local/bin/zapret-autotune",
+        "/usr/local/bin/zapret-env.sh",
+        "/usr/local/bin/zapret-routefix",
+    ):
+        assert name in text, f"{name} не удаляется при uninstall"
+    # Юниты: zapret2-strategy, zapret2-rescan (новые из PR #17), zapret-autotune.
+    for unit in (
+        "zapret2-strategy.service", "zapret2-strategy.timer",
+        "zapret2-rescan.service", "zapret2-rescan.path",
+        "zapret-autotune.service", "zapret-autotune.timer",
+        "zapret-autotune-rescan.service", "zapret-autotune-rescan.path",
+        "zapret-routefix.service",
+    ):
+        assert f"/etc/systemd/system/{unit}" in text, f"{unit} не удаляется"
+    # Drop-in, NM-хуки и конфиг autotune.
+    assert "/etc/systemd/system/zapret2.service.d/90-omavpn-wan.conf" in text
+    assert "/etc/NetworkManager/dispatcher.d/90-zapret2-strategy" in text
+    assert "/etc/NetworkManager/dispatcher.d/90-zapret-autotune" in text
+    assert "/etc/zapret-autotune.conf" in text
+    # Состояние и метки — только с --purge (данные сохраняются по умолчанию).
+    purge = text.index('if [ "$PURGE" = "--purge" ]; then', remove)
+    tail = text[purge:]
+    assert "/var/lib/omavpn/zapret2-strategy" in tail
+    assert "/var/lib/zapret-autotune" in tail
+    assert "/etc/omavpn/zapret2.managed" in tail
+    assert "/etc/omavpn/zapret2.install-state" in tail
+    # На чистой системе root не запрашиваем: блок gated наличием артефактов.
+    assert "zapret_root_present" in text

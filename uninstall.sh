@@ -146,6 +146,65 @@ rm -f "$HOME_DIR/.local/bin/omavpn-updater"
 rm -f "$HOME_DIR/.local/bin/omavpn-zapret2-install"
 rm -rf "$HOME_DIR/.local/share/omavpn/zapret"
 
+# zapret: root-компоненты самой программы omavpn (установщики zapret2-strategy
+# и zapret-autotune). Это не пакет zapret2-bin — его /opt/zapret2 снимает
+# pacman, а не мы: здесь наши бинарники, юниты, NM-хуки и drop-in. Если их
+# оставить, таймеры гоняют подбор стратегии после удаления программы (отчёт
+# 4.1.1, п.7). Сначала гасим таймеры/юниты, потом удаляем файлы; состояние и
+# метки владения — данные, снимаем только с --purge. На чистой системе, где
+# zapret не ставился, root не запрашиваем.
+zapret_root_present=0
+for probe in /usr/local/bin/zapret2-strategy /usr/local/bin/zapret-autotune \
+             /etc/systemd/system/zapret2-strategy.service \
+             /etc/systemd/system/zapret-autotune.service \
+             /etc/zapret-autotune.conf; do
+  [ -e "$probe" ] && zapret_root_present=1 && break
+done
+if [ "$zapret_root_present" = 1 ]; then
+  for zunit in zapret2-strategy.timer zapret2-strategy.service \
+               zapret2-rescan.path zapret2-rescan.service \
+               zapret-autotune.timer zapret-autotune.service \
+               zapret-autotune-rescan.path zapret-autotune-rescan.service \
+               zapret-routefix.service; do
+    # Не просим root ради юнита, которого нет: трогаем только загруженные.
+    [ "$(systemctl show -p LoadState --value "$zunit" 2>/dev/null || true)" = loaded ] || continue
+    systemctl disable --now "$zunit" >/dev/null 2>&1 ||
+      timeout 60 pkexec systemctl disable --now "$zunit" >/dev/null 2>&1 || true
+  done
+  remove_root_files \
+    /usr/local/bin/zapret2-strategy \
+    /usr/local/bin/zapret2-strategy-env.sh \
+    /usr/local/bin/zapret2-strategy-wan.sh \
+    /usr/local/bin/zapret-autotune \
+    /usr/local/bin/zapret-env.sh \
+    /usr/local/bin/zapret-routefix \
+    /etc/systemd/system/zapret2-strategy.service \
+    /etc/systemd/system/zapret2-strategy.timer \
+    /etc/systemd/system/zapret2-rescan.service \
+    /etc/systemd/system/zapret2-rescan.path \
+    /etc/systemd/system/zapret-autotune.service \
+    /etc/systemd/system/zapret-autotune.timer \
+    /etc/systemd/system/zapret-autotune-rescan.service \
+    /etc/systemd/system/zapret-autotune-rescan.path \
+    /etc/systemd/system/zapret-routefix.service \
+    /etc/systemd/system/zapret2.service.d/90-omavpn-wan.conf \
+    /etc/NetworkManager/dispatcher.d/90-zapret2-strategy \
+    /etc/NetworkManager/dispatcher.d/90-zapret-autotune \
+    /etc/zapret-autotune.conf
+  # Drop-in-каталог убираем, только если он опустел после нашего conf.
+  rmdir /etc/systemd/system/zapret2.service.d 2>/dev/null ||
+    timeout 30 pkexec rmdir /etc/systemd/system/zapret2.service.d 2>/dev/null || true
+  systemctl daemon-reload >/dev/null 2>&1 ||
+    timeout 30 pkexec systemctl daemon-reload >/dev/null 2>&1 || true
+  if [ "$PURGE" = "--purge" ]; then
+    # Состояние и метки владения — кэши, бэкапы и признаки: это данные, их
+    # убираем только с --purge (обычный uninstall их сохраняет).
+    rm -rf -- /var/lib/omavpn/zapret2-strategy /var/lib/zapret-autotune 2>/dev/null ||
+      timeout 60 pkexec rm -rf -- /var/lib/omavpn/zapret2-strategy /var/lib/zapret-autotune 2>/dev/null || true
+    remove_root_files /etc/omavpn/zapret2.managed /etc/omavpn/zapret2.install-state
+  fi
+fi
+
 # Re:filter: юнит обновления списков. Сам кэш наборов (0,6 МБ состояния) — это
 # данные, а не мусор установки: в обычном режиме оставляем (как прочие каталоги
 # состояния), удаляем только с --purge — иначе сообщение «данные сохранены»
