@@ -3915,7 +3915,9 @@ def save_xray_config(cfg: dict) -> str:
     портится, если бинарь отверг новую сборку (битый профиль, неподходящий
     стек после ручной правки). Возврат — текст ошибки, "" — файл записан.
     """
-    tmp = XRAY_CFG.with_name(XRAY_CFG.name + ".check")
+    # Xray 26.x определяет формат по расширению файла: проверочная копия
+    # обязана оканчиваться на .json, иначе "Failed to get format".
+    tmp = XRAY_CFG.with_name(XRAY_CFG.name + ".check.json")
     try:
         save_json(tmp, cfg)
         err = validate([str(XRAY_BIN), "run", "-c", str(tmp), "-test"], tmp,

@@ -53,7 +53,7 @@ def test_save_xray_config_keeps_old_file_on_rejection(cli, sandbox, monkeypatch)
 
     assert cli.save_xray_config({"marker": "новый"}) == "inbound[0]: bad"
     assert cli.load_json(cfg_path, {}) == {"marker": "рабочий"}
-    check = cfg_path.with_name(cfg_path.name + ".check")
+    check = cfg_path.with_name(cfg_path.name + ".check.json")
     assert not check.exists(), "временная копия должна удаляться в finally"
 
 
@@ -65,6 +65,22 @@ def test_save_xray_config_writes_on_success(cli, sandbox, monkeypatch):
 
     assert cli.save_xray_config({"marker": "новый"}) == ""
     assert cli.load_json(cfg_path, {}) == {"marker": "новый"}
+
+
+def test_save_xray_config_check_copy_ends_with_json(cli, sandbox, monkeypatch):
+    """Xray 26.x выбирает формат по расширению файла: копия без .json
+    отвергается с "Failed to get format", и рабочий конфиг не сохраняется."""
+    cfg_path = sandbox / "xray.json"
+    monkeypatch.setattr(cli, "XRAY_CFG", cfg_path)
+    seen = {}
+
+    def fake_validate(cmd, path, **kwargs):
+        seen["path"] = Path(path)
+        return ""
+
+    monkeypatch.setattr(cli, "validate", fake_validate)
+    assert cli.save_xray_config({"marker": "новый"}) == ""
+    assert seen["path"].name == "xray.json.check.json"
 
 
 # Интеграционный путь: сам `_cmd_on` берёт ошибку из save_xray_config.
@@ -80,7 +96,7 @@ def test_cmd_on_rejected_xray_raises_and_keeps_config(vpn_fixture, monkeypatch):
         vpn._cmd_on(0, -1, "tun")
 
     assert vpn.load_json(vpn.XRAY_CFG, {}) == {"marker": "рабочий"}
-    check = vpn.XRAY_CFG.with_name(vpn.XRAY_CFG.name + ".check")
+    check = vpn.XRAY_CFG.with_name(vpn.XRAY_CFG.name + ".check.json")
     assert not check.exists()
 
 
