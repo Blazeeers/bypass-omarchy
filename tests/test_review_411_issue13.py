@@ -250,6 +250,12 @@ def _run_net_rebuild(
             else 'exit 0'
         ) + " ;;\n"
         '  "route show default") ' + wan + " ;;\n"
+        # Путь пробы: живой TUN отдаёт omavpn0, мёртвый — физический WAN.
+        '  "route get "*) ' + (
+            'echo "1.1.1.1 via 172.19.0.2 dev omavpn0 src 172.19.0.1"; exit 0'
+            if tun_route else
+            'echo "1.1.1.1 via 192.0.2.1 dev eth0 src 192.0.2.10"; exit 0'
+        ) + " ;;\n"
         "  *) exit 0 ;;\n"
         "esac\n"
     ))

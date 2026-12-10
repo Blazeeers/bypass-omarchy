@@ -32,6 +32,14 @@ __all__ = [
 
 STATE_SCHEMA = 2
 
+#: Поля, которые пишет CLI (bin/omavpn) напрямую. Агент не должен откатывать
+#: их своим устаревшим снапшотом: иначе `suspend`/`off`, сделанный после
+#: чтения агентом, снова станет running=true и потеряет last_error.
+_RUNTIME_KEYS = (
+    "running", "mode", "last_error", "last_heal", "started_at",
+    "profile_index", "node_index", "rx", "tx", "pids",
+)
+
 #: Уровни иконки панели. ``unknown`` — «данных ещё нет», не зелёный и не красный.
 ICON_LEVELS = ("unknown", "ok", "degraded", "down")
 #: Сглаживание иконки: смена уровня не чаще раза в минуту (SPEC 2.1).
@@ -281,6 +289,14 @@ def save_state(
 
     current_loaded = load_json(paths.state_path(root), default=None)
     current = current_loaded.data if isinstance(current_loaded.data, dict) else None
+    if current is not None:
+        # Lost update: снапшот агента мог быть прочитан до CLI-команды
+        # (suspend/off/restart). Runtime-поля принадлежат CLI — переносим
+        # актуальные значения, а не затираем их старым снимком. Это работает
+        # и для первого запуска агента над CLI-only файлом без schema=2.
+        for key in _RUNTIME_KEYS:
+            if key in current:
+                state[key] = current[key]
     if current is not None and current.get("schema") == STATE_SCHEMA:
         if _comparable(current) == _comparable(state):
             # Ничего не поменялось: сохраняем диск как источник rev/updated.

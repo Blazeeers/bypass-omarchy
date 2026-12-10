@@ -19,7 +19,8 @@ second="${2:-}"
 if [ "$first" = "post" ]; then
     :                       # system-sleep, фаза post — работаем
 elif [ "$second" = "up" ] || [ "$second" = "dhcp4-change" ] \
-     || [ "$second" = "down" ] || [ "$second" = "dhcp6-change" ]; then
+     || [ "$second" = "down" ] || [ "$second" = "dhcp6-change" ] \
+     || [ "$second" = "vpn-down" ]; then
     :                       # NM: подъём, смена адреса или потеря линка
 else
     exit 0                  # pre и прочие события — не наш случай

@@ -4120,12 +4120,13 @@ def spawn(cmd: list, logfile: Path, pidfile: Path,
     return proc
 
 
-def stop_proc(pidfile: Path, marker: str, timeout: float = 6.0) -> None:
+def stop_proc(pidfile: Path, marker: str, timeout: float = 6.0,
+              *, force: bool = False) -> None:
     pid = pid_of(pidfile)
     if pid <= 0:
         pidfile.unlink(missing_ok=True)
         return
-    if process_alive(pidfile, marker):
+    if force or process_alive(pidfile, marker):
         try:
             os.kill(pid, signal.SIGTERM)
         except OSError:
@@ -4277,16 +4278,75 @@ def wait_iface(iface: str, timeout: float, proc: subprocess.Popen | None = None)
     return False
 
 
-def _default_route_devs() -> list[str]:
-    """Интерфейсы из `ip route show default` (IPv4, основная таблица)."""
-    out = _run_out(["ip", "route", "show", "default"], 5)
-    devs: list[str] = []
+#: Интерфейсы, которые не могут быть физическим WAN: контейнерные мосты,
+#: veth, туннели и прочие виртуальные устройства. Реальный WAN может быть
+#: bridge/bond/VLAN с обычным именем (`br0`, `bond0`, `vlan100`) — их не
+#: запрещаем; Docker-мосты называются `docker0`/`br-<hash>`.
+_VIRTUAL_DEV_PREFIXES = (
+    "docker", "veth", "virbr", "br-", "cni", "flannel", "podman", "lxc",
+    "vnet", "vmnet", "tun", "tap", "wg", "zt", "tailscale",
+)
+
+
+def _dev_is_physical(dev: str, iface: str = TUN_IFACE) -> bool:
+    dev = (dev or "").strip()
+    if not dev or dev in (iface, "lo"):
+        return False
+    return not dev.startswith(_VIRTUAL_DEV_PREFIXES)
+
+
+def _parse_default_route(line: str) -> tuple[str, str]:
+    """Вернуть (dev, table) для строки default route.
+
+    ``linkdown`` в строке означает, что линк потерян: такой маршрут ещё лежит
+    в таблице, но трафик через него не пойдёт. Виртуальные устройства тоже не
+    считаем WAN.
+    """
+    parts = line.split()
+    if "linkdown" in parts:
+        return "", ""
+    dev = ""
+    if "dev" in parts:
+        idx = parts.index("dev")
+        if idx + 1 < len(parts):
+            dev = parts[idx + 1]
+    table = "254"
+    if "table" in parts:
+        idx = parts.index("table")
+        if idx + 1 < len(parts):
+            table = parts[idx + 1]
+    return dev, table
+
+
+def _used_route_tables() -> set[str]:
+    """Таблицы, на которые действительно ссылаются правила RPDB."""
+    used = {"254", "main", "local", "default"}
+    out = _run_out(["ip", "rule", "show"], 5)
     for line in out.splitlines():
         parts = line.split()
-        if "dev" in parts:
-            idx = parts.index("dev")
+        if "lookup" in parts:
+            idx = parts.index("lookup")
             if idx + 1 < len(parts):
-                devs.append(parts[idx + 1])
+                used.add(parts[idx + 1])
+    return used
+
+
+def _default_route_devs() -> list[str]:
+    """Все dev из default route, включая IPv6 и policy-таблицы."""
+    devs: list[str] = []
+    for cmd in (["ip", "route", "show", "default"],
+                ["ip", "-6", "route", "show", "default"]):
+        for line in _run_out(cmd, 5).splitlines():
+            dev, _ = _parse_default_route(line)
+            if dev:
+                devs.append(dev)
+    used = _used_route_tables()
+    for line in _run_out(["ip", "route", "show", "table", "all"], 5).splitlines():
+        if not line.startswith("default"):
+            continue
+        dev, table = _parse_default_route(line)
+        if dev and table in used:
+            devs.append(dev)
     return devs
 
 
@@ -4296,14 +4356,14 @@ def has_default_route() -> bool:
 
 
 def has_physical_default_route(iface: str = TUN_IFACE) -> bool:
-    """Есть ли default route через реальный интерфейс, а не через наш TUN.
+    """Есть ли пригодный default route через реальный интерфейс.
 
-    Маршрут через omavpn0 не доказывает, что физическая сеть жива: после сна
-    sing-box мог пересоздать TUN раньше Wi-Fi. Если принять такой default за
-    WAN, sing-box собирается без физического интерфейса и навсегда пишет
-    ``missing default interface`` — при этом TUN уже забирает весь трафик.
+    Учитываем IPv4 main, IPv6 и policy-таблицы, на которые ссылается RPDB.
+    Маршрут через omavpn0, `lo`, Docker/bridge/veth или с `linkdown` не
+    доказывает, что физическая сеть жива: после сна sing-box мог пересоздать
+    TUN раньше Wi-Fi, и такой «default» только маскирует отсутствие WAN.
     """
-    return any(dev not in (iface, "lo") for dev in _default_route_devs())
+    return any(_dev_is_physical(dev, iface) for dev in _default_route_devs())
 
 
 def wait_default_route(timeout: float = DEFAULT_ROUTE_WAIT) -> bool:
@@ -4439,16 +4499,26 @@ def _suspend_tunnel(reason: str) -> dict:
     return res
 
 
-def _ensure_session_on(profile_index: int, node_index: int, mode: str) -> None:
+def _ensure_session_on(profile_index: int, node_index: int, mode: str,
+                       *, adopt_selection: bool = True) -> None:
     """Не даёт неудачному старту выглядеть как ручной ``off``.
 
     Если человек нажал «включить», а сети/сервера ещё нет, сессия должна
     остаться разрешённой: guard повторит попытку, когда появится WAN. Иначе
     ``intent_read`` решает, что VPN выключили руками, и уходит чинить обход без
     VPN — ровно тот сценарий, когда после Ethernet «интернет не восстановился».
+
+    ``adopt_selection`` — ручной старт с новым профилем/нодой/режимом. Если
+    старт не удался, settings уже изменены; сессия должна описывать тот же
+    выбор, иначе локальное восстановление заблокируется несовпадением tuple.
+    Для автоматического старта с ``expect_session`` выбор не подменяем.
     """
     try:
-        if _session_read().get("state") != "on":
+        current = _session_read()
+        old = (current.get("profile_index"), current.get("node_index"),
+               current.get("mode"))
+        new = (profile_index, node_index, mode)
+        if current.get("state") != "on" or (adopt_selection and old != new):
             _session_on(profile_index, node_index, mode)
     except Exception:  # noqa: BLE001 — старт уже провалился, это вторично
         pass
@@ -4506,10 +4576,95 @@ def check_node(profile_index: int, node_index) -> int:
     return idx
 
 
+_STARTING = False
+
+
+def _force_kill_pidfile(pidfile: Path) -> None:
+    """Погасить PID из pid-файла, не полагаясь на подменённый stop_proc.
+
+    Нужен обработчику SIGTERM: во время старта pid-файл точно наш, а проверка
+    cmdline может не сработать (например, тестовая обёртка exec sleep).
+    """
+    pid = pid_of(pidfile)
+    if pid <= 0:
+        return
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        return
+    for _ in range(20):
+        if not Path(f"/proc/{pid}").exists():
+            return
+        time.sleep(0.05)
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
+def _start_abort(signum, frame) -> None:
+    """SIGTERM/SIGINT во время старта: погасить уже запущенных детей."""
+    if _STARTING:
+        _force_kill_pidfile(SB_PID)
+        _force_kill_pidfile(XRAY_PID)
+    raise KeyboardInterrupt
+
+
+def _start_guard_install() -> dict:
+    global _STARTING
+    _STARTING = True
+    old = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)}
+    for sig in old:
+        signal.signal(sig, _start_abort)
+    return old
+
+
+def _start_guard_restore(old: dict | None) -> None:
+    global _STARTING
+    _STARTING = False
+    if not old:
+        return
+    for sig, handler in old.items():
+        signal.signal(sig, handler)
+
+
+def _release_dead_tunnel() -> None:
+    """Снять TUN, если старт упал до общего cleanup, а стек уже неполный.
+
+    Preflight (нет бинаря/подписки/нод, отклонённый конфиг) выполняется раньше
+    WAN-проверки и общего `except`. Если при этом остался мёртвый TUN от
+    прошлого запуска, он продолжит забирать трафик без выхода. Здоровый старый
+    VPN (`is_on()`) не трогаем: неудачная смена профиля не должна его гасить.
+    """
+    try:
+        if is_running_any() and not is_on():
+            _suspend_tunnel("старт не завершён: снят неполный/мёртвый туннель")
+    except Exception:  # noqa: BLE001 — это cleanup, исходную ошибку не теряем
+        pass
+
+
 def _cmd_on(profile_index: int | None, node_index: int | None, mode: str | None,
             quiet: bool = False, *, expect_session: str | None = None,
             expect_profile: int | None = None, expect_node: int | None = None,
             expect_mode: str | None = None, restart: bool = False) -> dict:
+    try:
+        return _cmd_on_impl(
+            profile_index, node_index, mode, quiet,
+            expect_session=expect_session, expect_profile=expect_profile,
+            expect_node=expect_node, expect_mode=expect_mode, restart=restart,
+        )
+    except Exception as exc:
+        # Условный старт отменили (manual off/смена поколения) — это не авария
+        # и не повод гасить живой старый VPN.
+        if "старт отменён" not in str(exc):
+            _release_dead_tunnel()
+        raise
+
+
+def _cmd_on_impl(profile_index: int | None, node_index: int | None, mode: str | None,
+                 quiet: bool = False, *, expect_session: str | None = None,
+                 expect_profile: int | None = None, expect_node: int | None = None,
+                 expect_mode: str | None = None, restart: bool = False) -> dict:
     """Поднимает VPN. Печатает только main (через emit).
 
     Профиль и нода проверяются ДО записи настроек: `omavpn node 99` раньше
@@ -4552,8 +4707,9 @@ def _cmd_on(profile_index: int | None, node_index: int | None, mode: str | None,
             raise RuntimeError("старт отменён: режим изменился")
         # Fail closed: если под ctrl_lock уже живёт любой ожидаемый процесс —
         # не трогаем его. Это ошибка вызывающего (уже восстановилось/гонка),
-        # а не повод делать off/on.
-        if is_on() or is_running_any():
+        # а не повод делать off/on. Для явного restart это не так: он и
+        # существует, чтобы перезапустить живой, но сломанный стек.
+        if not restart and (is_on() or is_running_any()):
             raise RuntimeError("старт отменён: процессы VPN уже живы — не трогаю")
         runtime = _runtime_dict()
         if expect_profile is not None and "profile_index" in runtime and (
@@ -4634,16 +4790,18 @@ def _cmd_on(profile_index: int | None, node_index: int | None, mode: str | None,
     # сети нет — снимаем TUN (сессию сохраняем) и выходим с ошибкой: так
     # вернувшаяся сеть сразу даёт прямой интернет, а guard/net-rebuild поднимут
     # VPN, когда появится настоящий default route.
-    if not wait_default_route():
+    if mode == "tun" and not wait_default_route():
         msg = (f"физический default route не появился за {int(DEFAULT_ROUTE_WAIT)} с — "
                "туннель не поднимаю (нет Wi-Fi/Ethernet)")
         _suspend_tunnel(msg)
-        _ensure_session_on(profile_index, node_index, mode)
+        _ensure_session_on(profile_index, node_index, mode,
+                           adopt_selection=expect_session is None)
         raise RuntimeError(msg)
 
     # Restart больше не закрывает сессию: если новый старт не удался, guard
     # должен видеть намерение «включено» и повторить/выбрать другую ноду.
     # Сессию закрывает только явный `omavpn off` (и panic).
+    old_handlers = _start_guard_install()
     _cmd_off(quiet=True, preserve_session=True)
 
     last_error = ""
@@ -4692,6 +4850,11 @@ def _cmd_on(profile_index: int | None, node_index: int | None, mode: str | None,
             stack_now = str((sb_cfg.get("inbounds") or [{}])[0].get("stack") or "")
             stack_fallback = False
             for attempt in range(1, TUN_ATTEMPTS + 1):
+                # WAN мог исчезнуть между попытками (DHCP/сон). Проверяем
+                # перед КАЖДЫМ spawn, включая stack-fallback.
+                if not has_physical_default_route():
+                    raise RuntimeError(
+                        "физический WAN исчез перед созданием TUN — туннель не поднимаю")
                 sb_proc = spawn([str(SB_BIN), "run", "-c", str(SB_CFG)], SB_LOG, SB_PID)
                 if not wait_iface(TUN_IFACE, 8, sb_proc):
                     # Стек system поднимает TUN через ядро и на части сборок ядра
@@ -4763,9 +4926,13 @@ def _cmd_on(profile_index: int | None, node_index: int | None, mode: str | None,
         save_json(RUNTIME, st)
         # Сессия должна пережить неудачный автоматический restart: иначе
         # guard примет её за ручной off и перестанет поднимать VPN.
-        _ensure_session_on(profile_index, node_index, mode)
+        _ensure_session_on(profile_index, node_index, mode,
+                           adopt_selection=expect_session is None)
+        _start_guard_restore(old_handlers)
         raise
 
+    # Старт состоялся: дальше SIGTERM не должен гасить уже поднятый VPN.
+    _start_guard_restore(old_handlers)
     st = _runtime_dict()
     st.update({
         "running": True,
@@ -5652,18 +5819,56 @@ def _proxy_ok(timeout: float = 8.0) -> bool:
         return False
 
 
+# Проба пути через TUN — по IP, без DNS. Сразу после смены WAN системный
+# резолвер на несколько секунд отваливается (замер 2026-12-10: `curl` по имени
+# ждал 5 с на 20:42:57), и DNS-зависимая проба выдавала живой туннель за
+# мёртвый: worker видел tun=000, перезапускал стек, а `restart` падал на тех же
+# пробах — «TUN поднят, но трафик через него не идёт». 1.1.1.1 в
+# route_exclude_address не входит, поэтому идёт в TUN, а внутри sing-box — в
+# direct: проверяется именно путь «система → TUN → физический WAN».
+TUN_PROBE_URL = "https://1.1.1.1/cdn-cgi/trace"
+
+
+def _tun_path_ok(url: str = TUN_PROBE_URL) -> bool:
+    """Уходит ли маршрут к хосту пробы в TUN, а не в физическую сеть.
+
+    HTTP 200 сам по себе ничего не доказывает: при мёртвом TUN запрос уйдёт
+    напрямую через Wi-Fi/Ethernet и тоже ответит 200. Проверяем `ip route get`
+    для реального IP хоста пробы.
+    """
+    host = urllib.parse.urlsplit(url).hostname
+    if not host:
+        return False
+    try:
+        infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+    except OSError:
+        return False
+    ip = next((ai[4][0] for ai in infos if ai[0] == socket.AF_INET), None)
+    if ip is None:
+        ip = next((ai[4][0] for ai in infos if ai[0] == socket.AF_INET6), None)
+    if not ip:
+        return False
+    cmd = (["ip", "-6", "route", "get", ip] if ":" in ip
+           else ["ip", "route", "get", ip])
+    out = _run_out(cmd, 5)
+    return f" dev {TUN_IFACE}" in out
+
+
 def _tun_ok(timeout: float = 6.0) -> bool:
-    """Идёт ли трафик через TUN: обычный запрос (без SOCKS) должен дать 200.
+    """Идёт ли трафик через TUN: проба обязана идти путём TUN и дать 200.
 
     Проверка через SOCKS этого не заменяет: она идёт напрямую в xray, а TUN —
     отдельный путь через sing-box. Именно он ломался после сна, когда sing-box
     не находил default interface: SOCKS отвечал, а весь системный трафик висел.
     `--noproxy '*'` — чтобы HTTP-прокси из переменных окружения не подменил
-    проверяемый путь.
+    проверяемый путь. Адрес пробы — IP (TUN_PROBE_URL): DNS после смены сети
+    отваливается на несколько секунд, и проба по имени врала «туннель мёртв».
     """
+    if not _tun_path_ok(TUN_PROBE_URL):
+        return False
     out = _run_out(["curl", "--noproxy", "*", "-s", "-o", "/dev/null",
                     "-w", "%{http_code}", "--max-time", str(timeout),
-                    "https://www.cloudflare.com/cdn-cgi/trace"], timeout + 3)
+                    TUN_PROBE_URL], timeout + 3)
     try:
         return int(out or 0) == 200
     except ValueError:
@@ -6022,7 +6227,18 @@ def main(argv: list) -> int:
     # вернулся сам, когда появится физический WAN. В общем help не показываем.
     ssus = sub.add_parser("suspend", help=argparse.SUPPRESS)
     ssus.add_argument("--reason", default="", help=argparse.SUPPRESS)
-    sub.add_parser("restart", help="перезапустить")
+    # --force — fail-open из net-rebuild: сеть есть, но туннель не доказал
+    # трафик. Обычный suspend в этом случае откажется снимать TUN («сеть
+    # вернулась»), и весь IPv4 останется в чёрной дыре.
+    ssus.add_argument("--force", action="store_true", help=argparse.SUPPRESS)
+    srestart = sub.add_parser("restart", help="перезапустить")
+    # Тот же условный контракт, что у on: автоматика не должна перезапускать
+    # VPN после ручного off или смены поколения сессии.
+    srestart.add_argument("--expect-session", default=None, help=argparse.SUPPRESS)
+    srestart.add_argument("--expect-profile", type=int, default=None, help=argparse.SUPPRESS)
+    srestart.add_argument("--expect-node", type=int, default=None, help=argparse.SUPPRESS)
+    srestart.add_argument("--expect-mode", choices=["tun", "proxy"], default=None,
+                          help=argparse.SUPPRESS)
     sub.add_parser("toggle", help="переключить")
     sub.add_parser("check", help="проверить внешний IP")
     sub.add_parser("logs", help="хвост логов")
@@ -6195,9 +6411,14 @@ def main(argv: list) -> int:
         elif args.cmd == "off":
             emit(cmd_off(), "Отключено")
         elif args.cmd == "suspend":
-            emit(cmd_suspend(args.reason), "Туннель снят, сессия сохранена")
+            emit(cmd_suspend(args.reason, force=args.force),
+                 "Туннель снят, сессия сохранена")
         elif args.cmd == "restart":
-            res = cmd_on(None, None, None, restart=True)
+            res = cmd_on(None, None, None, restart=True,
+                         expect_session=args.expect_session,
+                         expect_profile=args.expect_profile,
+                         expect_node=args.expect_node,
+                         expect_mode=args.expect_mode)
             emit(res, "Перезапущено")
         elif args.cmd == "toggle":
             if is_on():
