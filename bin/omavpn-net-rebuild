@@ -31,6 +31,14 @@ WAN_WAIT="${OMAVPN_NET_WAN_WAIT:-20}"
 case "$WAN_WAIT" in ''|*[!0-9]*) WAN_WAIT=20 ;; esac
 WAN_WAIT=$((10#$WAN_WAIT))
 [ "$WAN_WAIT" -gt 60 ] && WAN_WAIT=60
+# NetworkManager присылает up раньше, чем переключает default route: в логах
+# 20.12 up был в 20:15:04, а policy на Ethernet — в 20:15:09. Без паузы worker
+# видит старый Wi-Fi WAN, пропускает событие по анти-флапу и оставляет TUN
+# собранным под прошлый интерфейс. Ждём стабильный WAN до SETTLE секунд.
+SETTLE="${OMAVPN_NET_SETTLE:-8}"
+case "$SETTLE" in ''|*[!0-9]*) SETTLE=8 ;; esac
+SETTLE=$((10#$SETTLE))
+[ "$SETTLE" -gt 15 ] && SETTLE=15
 # Рабочий CLI — пользовательский: его обновляет панель. Root-копия — fallback
 # для установок, где пользовательского бинарника нет.
 OMAVPN="$BASE/.local/bin/omavpn"
@@ -72,6 +80,14 @@ fi
 
 now=$(date +%s)
 log "старт: пересборка TUN после события сети/сна"
+
+# Даём NetworkManager доиграть смену default route: в логах 20.12 событие up
+# пришло в 20:15:04, а policy на Ethernet — только в 20:15:09. Без паузы
+# worker видит старый Wi-Fi WAN и пропускает handover по анти-флапу. Пауза
+# не блокирует NM: юнит запускается через --no-block.
+if [ "$SETTLE" -gt 0 ]; then
+  sleep "$SETTLE"
+fi
 
 # Свежий признак «sing-box не нашёл default interface» = туннель собран мимо
 # сети. Старые записи (лог не менялся 2 минуты) не считаем.

@@ -187,6 +187,9 @@ def _run_net_rebuild(
     direct: str = "200",
     wan_route: bool = True,
     wan_dev: str = "eth0",
+    wan_first: str | None = None,
+    wan_switch_at: int | None = None,
+    settle: int = 0,
 ) -> tuple[int, str, Path, Path]:
     home = tmp / "home"
     root = tmp / "root"
@@ -197,6 +200,8 @@ def _run_net_rebuild(
     restart_mark = tmp / "restarted"
     suspend_mark = tmp / "suspended"
     log = tmp / "log"
+    elapsed = tmp / "elapsed"
+    elapsed.write_text("0", encoding="utf-8")
     binpath = root / ".local" / "bin" / "omavpn"
     binpath.write_text(
         "#!/bin/bash\n"
@@ -210,6 +215,11 @@ def _run_net_rebuild(
     )
     binpath.chmod(0o755)
     _stub(bindir, "logger", f'echo "$*" >>"{log}"\n')
+    # Виртуальное время: sleep не тормозит тест, но переключает WAN по времени.
+    _stub(bindir, "sleep", (
+        'echo "$(( $(cat "$ELAPSED" 2>/dev/null || echo 0) + ${1:-0} ))" '
+        '> "$ELAPSED"\n'
+    ))
     # Разделяем SOCKS и прямой запрос по наличию --socks5-hostname.
     _stub(bindir, "curl", (
         'case "$*" in\n'
@@ -217,7 +227,16 @@ def _run_net_rebuild(
         f'  *) echo {direct} ;;\n'
         "esac\n"
     ))
-    if wan_route:
+    if wan_route and wan_switch_at is not None:
+        first = wan_first or wan_dev
+        wan = (
+            'if [ "$(cat "$ELAPSED" 2>/dev/null || echo 0)" '
+            f'-ge {wan_switch_at} ]; then '
+            f'echo "default via 192.0.2.1 dev {wan_dev} proto dhcp"; '
+            f'else echo "default via 192.0.2.1 dev {first} proto dhcp"; fi; '
+            "exit 0"
+        )
+    elif wan_route:
         wan = f'echo "default via 192.0.2.1 dev {wan_dev} proto dhcp"; exit 0'
     elif tun_route:
         wan = 'echo "default dev omavpn0 scope link"; exit 0'
@@ -242,8 +261,11 @@ def _run_net_rebuild(
         "FAKE_STATUS": json.dumps(status),
         "RESTART_MARK": str(restart_mark),
         "SUSPEND_MARK": str(suspend_mark),
-        # Не ждём DHCP в тестах: сценарий «WAN нет» должен завершаться сразу.
+        "ELAPSED": str(elapsed),
+        # Не ждём DHCP и стабилизации WAN в тестах: сценарий должен
+        # завершаться сразу (кроме теста, где пауза и есть предмет проверки).
         "OMAVPN_NET_WAN_WAIT": "0",
+        "OMAVPN_NET_SETTLE": str(settle),
         "TMPDIR": str(tmp),
         "LANG": "C.UTF-8",
     }
@@ -301,6 +323,25 @@ def test_net_rebuild_network_change_bypasses_anti_flap(tmp_path):
     assert "WAN сменился" in log
     assert "пропуск" not in log
     assert log.count("omavpn restart: код") == 2
+
+
+def test_net_rebuild_waits_settle_before_reading_wan(tmp_path):
+    """NM присылает up раньше policy: worker должен дождаться нового default."""
+    status = {"running": True, "mode": "tun", "sbox_alive": True,
+              "tun_iface": "omavpn0"}
+    runtime = tmp_path / "run"
+    runtime.mkdir(parents=True, exist_ok=True)
+    (runtime / "omavpn-net.wan").write_text("wlan0", encoding="utf-8")
+    (runtime / "omavpn-net.last").write_text(str(int(time.time())), encoding="utf-8")
+
+    rc, log, restarted, _ = _run_net_rebuild(
+        tmp_path, status, tun_route=True, tun_link=True,
+        wan_dev="enu1c2", wan_first="wlan0", wan_switch_at=5, settle=8,
+    )
+    assert rc == 0
+    assert "WAN сменился (wlan0 → enu1c2)" in log
+    assert "пропуск" not in log
+    assert not restarted.exists(), "здоровый TUN после handover не перезапускаем"
 
 
 def test_net_rebuild_same_wan_still_rate_limited(tmp_path):
