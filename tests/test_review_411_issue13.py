@@ -186,6 +186,7 @@ def _run_net_rebuild(
     socks: str = "200",
     direct: str = "200",
     wan_route: bool = True,
+    wan_dev: str = "eth0",
 ) -> tuple[int, str, Path, Path]:
     home = tmp / "home"
     root = tmp / "root"
@@ -217,7 +218,7 @@ def _run_net_rebuild(
         "esac\n"
     ))
     if wan_route:
-        wan = 'echo "default via 192.0.2.1 dev eth0 proto dhcp"; exit 0'
+        wan = f'echo "default via 192.0.2.1 dev {wan_dev} proto dhcp"; exit 0'
     elif tun_route:
         wan = 'echo "default dev omavpn0 scope link"; exit 0'
     else:
@@ -281,6 +282,39 @@ def test_net_rebuild_leaves_healthy_tun_alone(tmp_path):
     )
     assert rc == 0
     assert not restarted.exists()
+
+
+def test_net_rebuild_network_change_bypasses_anti_flap(tmp_path):
+    """Wi-Fi → Ethernet в пределах минуты — новый WAN, а не повтор события."""
+    status = {"running": True, "mode": "tun", "sbox_alive": True,
+              "tun_iface": "omavpn0"}
+    rc, _, restarted, _ = _run_net_rebuild(
+        tmp_path, status, tun_route=True, tun_link=True, socks="000",
+        wan_dev="wlan0",
+    )
+    assert rc == 0 and restarted.is_file()
+    rc, log, _, _ = _run_net_rebuild(
+        tmp_path, status, tun_route=True, tun_link=True, socks="000",
+        wan_dev="enu1c2",
+    )
+    assert rc == 0
+    assert "WAN сменился" in log
+    assert "пропуск" not in log
+    assert log.count("omavpn restart: код") == 2
+
+
+def test_net_rebuild_same_wan_still_rate_limited(tmp_path):
+    status = {"running": True, "mode": "tun", "sbox_alive": True,
+              "tun_iface": "omavpn0"}
+    _run_net_rebuild(tmp_path, status, tun_route=True, tun_link=True,
+                     socks="000", wan_dev="wlan0")
+    rc, log, _, _ = _run_net_rebuild(
+        tmp_path, status, tun_route=True, tun_link=True, socks="000",
+        wan_dev="wlan0",
+    )
+    assert rc == 0
+    assert "пропуск" in log
+    assert log.count("omavpn restart: код") == 1
 
 
 def test_net_rebuild_suspends_tun_when_only_own_default_exists(tmp_path):

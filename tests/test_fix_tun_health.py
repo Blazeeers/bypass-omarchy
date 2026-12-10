@@ -9,6 +9,8 @@ from __future__ import annotations
 import importlib.machinery
 import importlib.util
 import json
+import os
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -405,6 +407,39 @@ def test_update_component_refuses_missing_sha(tmp_path):
 def test_agent_unit_keeps_vpn_on_restart():
     unit = (REPO / "system" / "omavpn-agent.service").read_text(encoding="utf-8")
     assert "KillMode=process" in unit
+
+
+def test_network_hook_triggers_on_loss_and_ipv6(tmp_path):
+    """down/dhcp6-change — тоже повод пересобрать TUN, не только up."""
+    hook = (REPO / "system" / "95-omavpn-net").read_text(encoding="utf-8")
+    hook = hook.replace("@USER@", "tester").replace("@UID@", "1000")
+    hook_path = tmp_path / "95-omavpn-net"
+    hook_path.write_text(hook, encoding="utf-8")
+    hook_path.chmod(0o755)
+
+    recorded = tmp_path / "recorded"
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    runuser = bindir / "runuser"
+    runuser.write_text(
+        '#!/bin/bash\nprintf \'%s\\n\' "$*" >>"$RECORDED"\nexit 0\n',
+        encoding="utf-8",
+    )
+    runuser.chmod(0o755)
+    env = {
+        **os.environ,
+        "PATH": f"{bindir}:{os.environ['PATH']}",
+        "RECORDED": str(recorded),
+    }
+
+    for event in ("up", "dhcp4-change", "down", "dhcp6-change"):
+        recorded.unlink(missing_ok=True)
+        subprocess.run(["bash", str(hook_path), "enu1c2", event], check=True, env=env)
+        assert recorded.exists() and "omavpn-net-rebuild.service" in recorded.read_text()
+
+    recorded.unlink(missing_ok=True)
+    subprocess.run(["bash", str(hook_path), "omavpn0", "down"], check=True, env=env)
+    assert not recorded.exists(), "свой TUN не должен запускать пересборку"
 
 
 def test_installer_ships_root_owned_binaries_and_uses_them_in_hook():

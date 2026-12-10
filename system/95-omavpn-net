@@ -18,12 +18,16 @@ second="${2:-}"
 
 if [ "$first" = "post" ]; then
     :                       # system-sleep, фаза post — работаем
-elif [ "$second" = "up" ] || [ "$second" = "dhcp4-change" ]; then
-    :                       # NM: интерфейс поднялся
+elif [ "$second" = "up" ] || [ "$second" = "dhcp4-change" ] \
+     || [ "$second" = "down" ] || [ "$second" = "dhcp6-change" ]; then
+    :                       # NM: подъём, смена адреса или потеря линка
 else
-    exit 0                  # pre, down, удаление адреса — не наш случай
+    exit 0                  # pre и прочие события — не наш случай
 fi
-[ "$first" = "lo" ] && exit 0
+# Свой TUN и loopback не должны запускать пересборку по своим же событиям.
+case "$first" in
+    lo|omavpn0) exit 0 ;;
+esac
 
 runuser -u "$U" -- env \
     XDG_RUNTIME_DIR="/run/user/$UID_N" \

@@ -18,6 +18,10 @@ BASE="${OMAVPN_ROOT:-$HOME_DIR}"
 SYS_BIN="${OMAVPN_SYSTEM_BIN:-/usr/local/libexec/omavpn}"
 SBLOG="$BASE/.local/state/omavpn/singbox.log"
 STATE="$BASE/.local/state/omavpn/state.json"
+# Какой физический интерфейс был WAN при последнем успешном ремонте. Нужен,
+# чтобы анти-флап не пропустил первое событие после реальной смены сети:
+# Wi-Fi → Ethernet в пределах 60 с — это не «повторное событие», а другой WAN.
+WAN_STATE="$RUNTIME/omavpn-net.wan"
 TUN_IFACE="${OMAVPN_TUN_IFACE:-omavpn0}"
 # Сколько ждать физический WAN после сна/смены сети. Если его нет, TUN нужно
 # снять: иначе он забирает весь трафик и «интернета нет» остаётся даже после
@@ -35,10 +39,11 @@ PROBE="https://www.cloudflare.com/cdn-cgi/trace"
 
 log() { logger -t omavpn-net -- "$*" 2>/dev/null || true; }
 
-# Есть ли default route через реальный интерфейс. Маршрут через собственный
-# omavpn0 за WAN не считаем: после сна sing-box мог пересоздать TUN раньше
-# Wi-Fi, и такой «default» только маскирует отсутствие сети.
-physical_default() {
+# Физический WAN из `ip route show default` (первый не наш TUN и не lo).
+# Маршрут через собственный omavpn0 за WAN не считаем: после сна sing-box мог
+# пересоздать TUN раньше Wi-Fi, и такой «default» только маскирует отсутствие
+# сети. Печатает имя интерфейса; rc=1 — физического WAN нет.
+default_wan() {
   local line dev j
   local -a f
   while IFS= read -r line; do
@@ -51,11 +56,14 @@ physical_default() {
       fi
     done
     if [ -n "$dev" ] && [ "$dev" != "$TUN_IFACE" ] && [ "$dev" != "lo" ]; then
+      printf '%s' "$dev"
       return 0
     fi
   done < <(ip route show default 2>/dev/null)
   return 1
 }
+
+physical_default() { [ -n "$(default_wan)" ]; }
 
 if [ ! -x "$OMAVPN" ]; then
   log "CLI не найден: $BASE/.local/bin/omavpn и $SYS_BIN/omavpn — не восстанавливаю"
@@ -100,7 +108,7 @@ if ! physical_default; then
         >/dev/null 2>&1; then
       # Следующее событие сети должно восстановить VPN сразу, а не ждать
       # анти-флап от только что снятого (но не восстановленного) туннеля.
-      rm -f "$MARK"
+      rm -f "$MARK" "$WAN_STATE"
     else
       log "suspend завершился с ошибкой — TUN мог остаться"
     fi
@@ -133,6 +141,16 @@ fi
 if [ "$running" != "true" ] && [ "$session" != "on" ]; then
   log "VPN выключен (running=$running, session=${session:-нет}) — не восстанавливаю"
   exit 0
+fi
+
+# Реальная смена WAN (Wi-Fi → Ethernet) — не повторное событие: анти-флап
+# должен уступить, иначе первый же handover в пределах минуты останется без
+# пересборки, а TUN будет собран под старый интерфейс.
+current_wan=$(default_wan 2>/dev/null || true)
+last_wan=$(cat "$WAN_STATE" 2>/dev/null || true)
+if [ -n "$current_wan" ] && [ "$current_wan" != "$last_wan" ]; then
+  log "WAN сменился (${last_wan:-нет} → $current_wan) — анти-флап сброшен"
+  rm -f "$MARK"
 fi
 
 # Анти-флап: не чаще одного восстановления в 60 с.
@@ -174,6 +192,7 @@ fi
 
 if [ "$healthy" = 1 ] && [ "$route_lost" = 0 ]; then
   log "в порядке: mode=$mode socks=$socks tun=$tun tun_stack=$tun_stack_ok iface=$iface — ничего не перезапускаю"
+  printf '%s\n' "$current_wan" >"$WAN_STATE" 2>/dev/null || true
   exit 0
 fi
 
@@ -199,4 +218,5 @@ if [ "$rc" -ne 0 ]; then
   exit "$rc"
 fi
 printf '%s\n' "$now" >"$MARK" 2>/dev/null || true
+printf '%s\n' "$current_wan" >"$WAN_STATE" 2>/dev/null || true
 exit 0
