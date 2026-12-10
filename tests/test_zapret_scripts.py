@@ -540,6 +540,33 @@ def test_check_wan_refuses_without_marker_file(tmp_path: Path):
     assert cfg.read_text() == DEFAULT_OPT, "чужой конфиг не трогаем"
 
 
+def test_check_wan_waits_for_late_default_route(tmp_path: Path):
+    env, cfg, _ = _check_wan_env(tmp_path, marker=True)
+    bindir = tmp_path / "bin"
+    (bindir / "ip").rename(bindir / "ip-ready")
+    _stub(bindir, "ip", 'dir=$(dirname "$0"); [ -f "$dir/ready" ] && exec "$dir/ip-ready" "$@"')
+    _stub(bindir, "sleep", '[ "$1" = 1 ] && touch "$(dirname "$0")/ready"')
+    env["ZAPRET2_WAN_WAIT_SECONDS"] = "20"
+
+    done = _run("check-wan", env=env)
+
+    assert done.returncode == 0, done.stderr
+    assert (bindir / "ready").exists()
+    assert 'IFACE_WAN="eth0"' in cfg.read_text(encoding="utf-8")
+
+
+def test_check_wan_rejects_missing_route_without_changing_config(tmp_path: Path):
+    env, cfg, _ = _check_wan_env(tmp_path, marker=True)
+    _stub(tmp_path / "bin", "ip", "exit 0")
+    env["ZAPRET2_WAN_WAIT_SECONDS"] = "0"
+
+    done = _run("check-wan", env=env)
+
+    assert done.returncode == 1
+    assert "нет физического WAN" in done.stderr
+    assert cfg.read_text(encoding="utf-8") == DEFAULT_OPT
+
+
 # --- zapret2 hostlist: MODE_FILTER и управляемый список доменов ------------
 
 WAN_SH = ZDIR / "zapret2-wan.sh"

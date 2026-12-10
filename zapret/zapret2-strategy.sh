@@ -698,12 +698,19 @@ case "${1:-run}" in
       # записи (нет прав на /etc) — не повод отказывать в старте.
       zapret2_adopted "$CFG" || zapret2_mark "$CFG" || true
     elif ! zapret2_adopted "$CFG"; then
-      exit 1
+      die "конфиг zapret2 не управляется omavpn: $CFG"
     fi
-    zapret2_wan || exit 1
+    wait_seconds="${ZAPRET2_WAN_WAIT_SECONDS:-0}"
+    [[ "$wait_seconds" =~ ^(0|[1-9][0-9]?)$ ]] ||
+      die "ZAPRET2_WAN_WAIT_SECONDS должен быть целым числом от 0 до 99"
+    deadline=$((SECONDS + wait_seconds))
+    until zapret2_wan; do
+      (( SECONDS < deadline )) || die "нет физического WAN с маршрутом по умолчанию"
+      sleep 1
+    done
     if ! zapret2_scope "$CFG" check; then
-      zapret2_scope "$CFG" setup || exit 1
-      zapret2_scope "$CFG" check || exit 1
+      zapret2_scope "$CFG" setup || die "не удалось настроить привязку к WAN"
+      zapret2_scope "$CFG" check || die "не удалось проверить привязку к WAN"
     fi
     # Список доменов — вне пакета, но `pacman -Syu` может его перезаписать;
     # ExecStartPre поднимает службу, значит, и список возвращает здесь.
