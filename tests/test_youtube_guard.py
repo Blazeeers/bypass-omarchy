@@ -22,6 +22,33 @@ def _env(home: Path) -> dict[str, str]:
 
 
 @pytest.mark.skipif(not shutil.which("jq"), reason="guard requires jq")
+@pytest.mark.parametrize("session,runtime,expected", [
+    ("on", '{"running":false,"last_error":""}', "on"),
+    ("off", '{"running":false,"last_error":"старая ошибка"}', "off"),
+])
+def test_intent_read_prefers_session_over_transient_state(
+        tmp_path, session, runtime, expected):
+    """Сессия — воля пользователя; running=false во время restart не off."""
+    home = tmp_path / "home"
+    state = home / ".local" / "state" / "omavpn"
+    state.mkdir(parents=True)
+    (state / "liveness-session.json").write_text(f'{{"state":"{session}"}}')
+    (state / "state.json").write_text(runtime)
+
+    definitions, marker, _ = GUARD.read_text().partition("# --- точка входа")
+    assert marker
+    harness = tmp_path / "guard-harness"
+    harness.write_text(definitions + '''
+vpn_alive() { return 1; }
+intent_read
+''')
+    done = subprocess.run(["bash", str(harness)], capture_output=True, text=True,
+                          env=_env(home), timeout=10)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert done.stdout.strip() == expected
+
+
+@pytest.mark.skipif(not shutil.which("jq"), reason="guard requires jq")
 @pytest.mark.parametrize("second_network,second_ok,expected", [
     ("network-a", True, "network-a"),
     ("network-b", True, None),

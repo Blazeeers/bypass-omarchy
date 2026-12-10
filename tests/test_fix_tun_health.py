@@ -155,7 +155,8 @@ def test_zapret_start_ignores_active_tun(monkeypatch):
     assert calls and calls[0][0] == "systemctl"
 
 
-def _prepare_cmd_on(cli, monkeypatch, tmp_path, *, wait: bool = True):
+def _prepare_cmd_on(cli, monkeypatch, tmp_path, *, wait: bool = True,
+                    patch_session: bool = True):
     """Общая песочница для `_cmd_on`; возвращает список предупреждений."""
     (tmp_path / "xray").write_text("")
     (tmp_path / "sing-box").write_text("")
@@ -191,6 +192,7 @@ def _prepare_cmd_on(cli, monkeypatch, tmp_path, *, wait: bool = True):
     monkeypatch.setattr(cli, "save_singbox_config", lambda cfg: "")
     monkeypatch.setattr(cli, "set_settings", lambda **k: None)
     monkeypatch.setattr(cli, "wait_default_route", lambda: wait)
+    monkeypatch.setattr(cli, "has_physical_default_route", lambda: wait)
     monkeypatch.setattr(cli, "_cmd_off", lambda *a, **k: {"ok": True})
     monkeypatch.setattr(cli, "spawn", lambda *a, **k: object())
     monkeypatch.setattr(cli, "wait_port", lambda *a, **k: True)
@@ -201,7 +203,8 @@ def _prepare_cmd_on(cli, monkeypatch, tmp_path, *, wait: bool = True):
     monkeypatch.setattr(cli, "_tun_ok", lambda *a, **k: True)
     monkeypatch.setattr(cli, "stop_proc", lambda *a, **k: None)
     monkeypatch.setattr(cli, "profiles", lambda: [{"name": "p0"}])
-    monkeypatch.setattr(cli, "_session_on", lambda *a, **k: None)
+    if patch_session:
+        monkeypatch.setattr(cli, "_session_on", lambda *a, **k: None)
     return warned
 
 
@@ -227,6 +230,35 @@ def test_on_without_physical_wan_suspends_tunnel(cli, monkeypatch, tmp_path):
         cli._cmd_on(0, -1, "tun")
 
     assert reasons and "физический default route" in reasons[0]
+
+
+def test_failed_on_without_wan_keeps_session_on(cli, monkeypatch, tmp_path):
+    """Неудачный `on` не должен выглядеть как ручной off для guard."""
+    _prepare_cmd_on(cli, monkeypatch, tmp_path, wait=False, patch_session=False)
+    session = tmp_path / "session.json"
+    session.write_text('{"state":"off"}')
+    monkeypatch.setattr(cli, "SESSION", session)
+
+    with pytest.raises(RuntimeError, match="физический default route"):
+        cli._cmd_on(0, -1, "tun")
+
+    assert json.loads(session.read_text())["state"] == "on"
+
+
+def test_failed_restart_keeps_session_on(cli, monkeypatch, tmp_path):
+    """Автоматический restart не закрывает сессию при отказе старта."""
+    _prepare_cmd_on(cli, monkeypatch, tmp_path, patch_session=False)
+    session = tmp_path / "session.json"
+    session.write_text('{"state":"on"}')
+    monkeypatch.setattr(cli, "SESSION", session)
+    real_off = cli._cmd_off
+    monkeypatch.setattr(cli, "_cmd_off", real_off)
+    monkeypatch.setattr(cli, "_wait_port_free", lambda *a: False)
+
+    with pytest.raises(RuntimeError, match="10810"):
+        cli._cmd_on(0, -1, "tun", restart=True)
+
+    assert json.loads(session.read_text())["state"] == "on"
 
 
 def test_supervisor_clears_old_degraded_on_success(sandbox):

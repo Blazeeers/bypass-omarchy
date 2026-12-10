@@ -123,6 +123,13 @@ mode=$(printf '%s' "$STATUS_JSON" | jq -r '.mode // "tun"' 2>/dev/null || echo t
 sbox_alive=$(printf '%s' "$STATUS_JSON" | jq -r '.sbox_alive // false' 2>/dev/null || echo false)
 iface=$(printf '%s' "$STATUS_JSON" | jq -r '.tun_iface // "omavpn0"' 2>/dev/null || echo omavpn0)
 session=$(jq -r '.state // empty' "$SESSION" 2>/dev/null || true)
+# Явный off сильнее любого «running=true»: state мог остаться от прошлого
+# запуска, а сессию пользователь уже закрыл. Иначе worker поднимет VPN вопреки
+# выключению.
+if [ "$session" = "off" ]; then
+  log "VPN выключен пользователем (session=off) — не восстанавливаю"
+  exit 0
+fi
 if [ "$running" != "true" ] && [ "$session" != "on" ]; then
   log "VPN выключен (running=$running, session=${session:-нет}) — не восстанавливаю"
   exit 0
@@ -170,7 +177,14 @@ if [ "$healthy" = 1 ] && [ "$route_lost" = 0 ]; then
   exit 0
 fi
 
-printf '%s\n' "$now" >"$MARK" 2>/dev/null || true
+# Пока шли пробы (до 16 с), человек мог нажать «выключить». Перечитываем
+# сессию перед restart: автоматика не должна отменять ручной off.
+session_now=$(jq -r '.state // empty' "$SESSION" 2>/dev/null || true)
+if [ "$session_now" = "off" ]; then
+  log "VPN выключили во время пробы (session=off) — не перезапускаю"
+  exit 0
+fi
+
 log "восстановление: mode=$mode socks=$socks tun=$tun tun_stack=$tun_stack_ok sbox=$sbox_alive iface=$iface route_lost=$route_lost"
 out=$("$OMAVPN" restart 2>&1)
 rc=$?
@@ -178,5 +192,11 @@ log "omavpn restart: код $rc${out:+ — $(printf '%s' "$out" | tr '\n' ' ' | 
 sleep 3
 st=$("$OMAVPN" status 2>&1 | head -1)
 log "после: ${st:-статус не получен}"
-if [ "$rc" -ne 0 ]; then exit "$rc"; fi
+if [ "$rc" -ne 0 ]; then
+  # Неудачный restart не должен включать анти-флап: следующий сетевой event
+  # обязан иметь право попробовать снова (в т.ч. на другой ноде).
+  rm -f "$MARK"
+  exit "$rc"
+fi
+printf '%s\n' "$now" >"$MARK" 2>/dev/null || true
 exit 0

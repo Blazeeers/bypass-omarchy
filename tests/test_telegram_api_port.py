@@ -61,6 +61,7 @@ def vpn(sandbox, monkeypatch):
         "direct_domains": lambda *a, **k: [],
         "bootstrap_doh_ip": lambda: "",
         "wait_default_route": lambda: True,
+        "has_physical_default_route": lambda: True,
         "stop_proc": lambda pidfile, marker, timeout=6.0: stops.append((pidfile, marker)),
         "wait_port": lambda port, timeout, proc=None: True,
         "wait_iface": lambda *a, **k: True,

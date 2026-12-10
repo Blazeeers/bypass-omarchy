@@ -37,6 +37,7 @@ def vpn(sandbox, monkeypatch):
         "bootstrap_doh_ip": lambda: "",
         "save_singbox_config": lambda cfg: "",
         "wait_default_route": lambda: True,
+        "has_physical_default_route": lambda: True,
         "stop_proc": lambda *a: None,
         "spawn": lambda *a, **k: object(),
         "wait_port": lambda *a: True,
@@ -65,8 +66,8 @@ def test_restart_proceeds_with_active_zapret(vpn, monkeypatch, capsys):
 
 
 @pytest.mark.parametrize("command, fails, state_at_spawn", [
-    ("restart", False, "off"),
-    ("restart", True, "off"),
+    ("restart", False, "on"),
+    ("restart", True, "on"),
     ("on", True, "on"),
 ])
 def test_session_boundary_at_spawn(vpn, monkeypatch, command, fails, state_at_spawn):

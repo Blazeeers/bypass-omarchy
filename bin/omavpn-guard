@@ -38,6 +38,7 @@ LAST_SWITCH="$STATE_DIR/last_switch"
 SWITCH_HISTORY="$STATE_DIR/switch_history"
 LAST_NET_FILE="$STATE_DIR/last_net"
 VPN_STATE="$HOME_DIR/.local/state/omavpn/state.json"
+SESSION_FILE="$HOME_DIR/.local/state/omavpn/liveness-session.json"
 XRAY_PID_FILE="$HOME_DIR/.local/state/omavpn/xray.pid"
 VPN_SETTINGS="$HOME_DIR/.config/omavpn/settings.json"
 SINGBOX_CFG="$HOME_DIR/.local/state/omavpn/singbox.json"
@@ -335,7 +336,19 @@ wait_vpn() {
 # omavpn пишет running=false и при ошибке запуска, и в переходные моменты,
 # поэтому живой VPN = «включён», а непустой last_error = «упало, не выключали».
 intent_read() {
-    local err prev
+    local err prev session
+    # Сессия — главный признак воли пользователя. Она остаётся on во время
+    # автоматического restart и после его неудачи; без этой проверки guard
+    # видел промежуточный running=false и решал, что VPN выключили руками.
+    session=$(jq -r '.state // empty' "$SESSION_FILE" 2>/dev/null || true)
+    if [ "$session" = "on" ]; then
+        echo on
+        return
+    fi
+    if [ "$session" = "off" ]; then
+        echo off
+        return
+    fi
     if [ ! -f "$VPN_STATE" ]; then
         cat "$INTENT_FILE" 2>/dev/null || echo on
         return
