@@ -17,6 +17,16 @@ MARK="$RUNTIME/omavpn-net.last"
 BASE="${OMAVPN_ROOT:-$HOME_DIR}"
 SYS_BIN="${OMAVPN_SYSTEM_BIN:-/usr/local/libexec/omavpn}"
 SBLOG="$BASE/.local/state/omavpn/singbox.log"
+STATE="$BASE/.local/state/omavpn/state.json"
+TUN_IFACE="${OMAVPN_TUN_IFACE:-omavpn0}"
+# Сколько ждать физический WAN после сна/смены сети. Если его нет, TUN нужно
+# снять: иначе он забирает весь трафик и «интернета нет» остаётся даже после
+# возврата сети. 20 с — DHCP после сна обычно укладывается, а чёрная дыра
+# заметно короче прежних 30 с. Переопределяется для тестов.
+WAN_WAIT="${OMAVPN_NET_WAN_WAIT:-20}"
+case "$WAN_WAIT" in ''|*[!0-9]*) WAN_WAIT=20 ;; esac
+WAN_WAIT=$((10#$WAN_WAIT))
+[ "$WAN_WAIT" -gt 60 ] && WAN_WAIT=60
 # Рабочий CLI — пользовательский: его обновляет панель. Root-копия — fallback
 # для установок, где пользовательского бинарника нет.
 OMAVPN="$BASE/.local/bin/omavpn"
@@ -24,6 +34,28 @@ OMAVPN="$BASE/.local/bin/omavpn"
 PROBE="https://www.cloudflare.com/cdn-cgi/trace"
 
 log() { logger -t omavpn-net -- "$*" 2>/dev/null || true; }
+
+# Есть ли default route через реальный интерфейс. Маршрут через собственный
+# omavpn0 за WAN не считаем: после сна sing-box мог пересоздать TUN раньше
+# Wi-Fi, и такой «default» только маскирует отсутствие сети.
+physical_default() {
+  local line dev j
+  local -a f
+  while IFS= read -r line; do
+    dev=""
+    read -ra f <<<"$line"
+    for ((j = 0; j < ${#f[@]} - 1; j++)); do
+      if [ "${f[j]}" = "dev" ]; then
+        dev="${f[j + 1]}"
+        break
+      fi
+    done
+    if [ -n "$dev" ] && [ "$dev" != "$TUN_IFACE" ] && [ "$dev" != "lo" ]; then
+      return 0
+    fi
+  done < <(ip route show default 2>/dev/null)
+  return 1
+}
 
 if [ ! -x "$OMAVPN" ]; then
   log "CLI не найден: $BASE/.local/bin/omavpn и $SYS_BIN/omavpn — не восстанавливаю"
@@ -33,15 +65,48 @@ fi
 now=$(date +%s)
 log "старт: пересборка TUN после события сети/сна"
 
-# Сеть после сна появляется не сразу: ждём default route максимум 30 с.
+# Свежий признак «sing-box не нашёл default interface» = туннель собран мимо
+# сети. Старые записи (лог не менялся 2 минуты) не считаем.
+route_lost=0
+if [ -f "$SBLOG" ]; then
+  mt=$(stat -c %Y "$SBLOG" 2>/dev/null || echo 0)
+  if [ $(( now - mt )) -le 120 ] \
+      && tail -n 40 "$SBLOG" 2>/dev/null | grep -q 'missing default interface'; then
+    route_lost=1
+  fi
+fi
+
+# Сеть после сна появляется не сразу: ждём ФИЗИЧЕСКИЙ default route. Если
+# sing-box уже потерял интерфейс, мёртвый TUN не держим лишние секунды —
+# хватает короткой паузы на DHCP. Маршрут через omavpn0 WAN не считается.
+wait_for="$WAN_WAIT"
+[ "$route_lost" = 1 ] && [ "$wait_for" -gt 3 ] && wait_for=3
 i=0
-while [ "$i" -lt 15 ]; do
-  ip route show default 2>/dev/null | grep -q . && break
-  sleep 2
+until physical_default; do
+  [ "$i" -ge "$wait_for" ] && break
+  sleep 1
   i=$((i + 1))
 done
-if ! ip route show default 2>/dev/null | grep -q .; then
-  log "нет default route через 30 с — не трогаю"
+if ! physical_default; then
+  # state.json читаем напрямую: `omavpn --json status` ходит в сеть, которой
+  # сейчас нет, и может занять десятки секунд.
+  state_running=$(jq -r '.running // false' "$STATE" 2>/dev/null || echo false)
+  state_mode=$(jq -r '.mode // "tun"' "$STATE" 2>/dev/null || echo tun)
+  if ip link show dev "$TUN_IFACE" >/dev/null 2>&1 \
+      || { [ "$state_mode" = "tun" ] && [ "$state_running" = "true" ]; }; then
+    log "нет физического WAN через ${wait_for} с — снимаю TUN, сессию сохраняю"
+    if "$OMAVPN" suspend \
+        --reason "нет физического WAN — туннель снят до появления сети" \
+        >/dev/null 2>&1; then
+      # Следующее событие сети должно восстановить VPN сразу, а не ждать
+      # анти-флап от только что снятого (но не восстановленного) туннеля.
+      rm -f "$MARK"
+    else
+      log "suspend завершился с ошибкой — TUN мог остаться"
+    fi
+  else
+    log "нет физического WAN через ${wait_for} с — VPN не запущен, не трогаю"
+  fi
   exit 0
 fi
 
@@ -69,17 +134,6 @@ case "${last:-}" in ''|*[!0-9]*) last=0 ;; esac
 if [ $(( now - last )) -lt 60 ]; then
   log "пропуск: восстановление было $(( now - last )) с назад"
   exit 0
-fi
-
-# Свежий признак «sing-box не нашёл default interface» = туннель собран мимо
-# сети. Старые записи (лог не менялся 2 минуты) не считаем.
-route_lost=0
-if [ -f "$SBLOG" ]; then
-  mt=$(stat -c %Y "$SBLOG" 2>/dev/null || echo 0)
-  if [ $(( now - mt )) -le 120 ] \
-      && tail -n 40 "$SBLOG" 2>/dev/null | grep -q 'missing default interface'; then
-    route_lost=1
-  fi
 fi
 
 # Две пробы: SOCKS (xray+нода) и обычный запрос (путь через TUN).

@@ -88,6 +88,48 @@ def test_route_via_tun_detects_tun_and_physical(cli, monkeypatch):
     assert cli.route_via_tun("203.0.113.7") is False
 
 
+def test_default_route_ignores_own_tun(cli, monkeypatch):
+    """Default через omavpn0 — не доказательство живого WAN после сна."""
+    monkeypatch.setattr(
+        cli, "_run_out",
+        lambda cmd, timeout: "default dev omavpn0 scope link metric 100",
+    )
+    assert cli.has_default_route() is True
+    assert cli.has_physical_default_route() is False
+    assert cli.wait_default_route(timeout=0) is False
+
+
+def test_default_route_accepts_physical_interface(cli, monkeypatch):
+    monkeypatch.setattr(
+        cli, "_run_out",
+        lambda cmd, timeout: (
+            "default via 192.0.2.1 dev eth0 proto dhcp metric 600\n"
+            "default dev omavpn0 table 2022"
+        ),
+    )
+    assert cli.has_physical_default_route() is True
+    assert cli.wait_default_route(timeout=0) is True
+
+
+def test_suspend_tunnel_preserves_session_and_records_reason(cli, monkeypatch):
+    """Без WAN TUN снимаем, но сессию не закрываем: guard поднимет VPN."""
+    seen = {}
+    monkeypatch.setattr(
+        cli, "_cmd_off",
+        lambda **kwargs: seen.update(off=kwargs) or {"ok": True},
+    )
+    monkeypatch.setattr(cli, "_runtime_dict", lambda: {"mode": "tun"})
+    monkeypatch.setattr(
+        cli, "save_json", lambda path, data: seen.update(saved=data)
+    )
+
+    cli._suspend_tunnel("нет WAN")
+
+    assert seen["off"] == {"quiet": True, "preserve_session": True}
+    assert seen["saved"]["running"] is False
+    assert seen["saved"]["last_error"] == "нет WAN"
+
+
 def test_zapret_start_ignores_active_tun(monkeypatch):
     # VPN и системный zapret больше не блокируют друг друга (4.0.1): проверки
     # «omavpn0 поднят» в действии нет, запуск идёт обычным путём.
@@ -113,8 +155,8 @@ def test_zapret_start_ignores_active_tun(monkeypatch):
     assert calls and calls[0][0] == "systemctl"
 
 
-def test_on_ignores_active_zapret(cli, monkeypatch, tmp_path):
-    """Активный zapret не мешает `on`: ни отказа, ни предупреждения."""
+def _prepare_cmd_on(cli, monkeypatch, tmp_path, *, wait: bool = True):
+    """Общая песочница для `_cmd_on`; возвращает список предупреждений."""
     (tmp_path / "xray").write_text("")
     (tmp_path / "sing-box").write_text("")
     monkeypatch.setattr(cli, "ensure_dirs", lambda: None)
@@ -148,7 +190,7 @@ def test_on_ignores_active_zapret(cli, monkeypatch, tmp_path):
     })
     monkeypatch.setattr(cli, "save_singbox_config", lambda cfg: "")
     monkeypatch.setattr(cli, "set_settings", lambda **k: None)
-    monkeypatch.setattr(cli, "wait_default_route", lambda: True)
+    monkeypatch.setattr(cli, "wait_default_route", lambda: wait)
     monkeypatch.setattr(cli, "_cmd_off", lambda *a, **k: {"ok": True})
     monkeypatch.setattr(cli, "spawn", lambda *a, **k: object())
     monkeypatch.setattr(cli, "wait_port", lambda *a, **k: True)
@@ -160,10 +202,31 @@ def test_on_ignores_active_zapret(cli, monkeypatch, tmp_path):
     monkeypatch.setattr(cli, "stop_proc", lambda *a, **k: None)
     monkeypatch.setattr(cli, "profiles", lambda: [{"name": "p0"}])
     monkeypatch.setattr(cli, "_session_on", lambda *a, **k: None)
+    return warned
+
+
+def test_on_ignores_active_zapret(cli, monkeypatch, tmp_path):
+    """Активный zapret не мешает `on`: ни отказа, ни предупреждения."""
+    warned = _prepare_cmd_on(cli, monkeypatch, tmp_path)
 
     result = cli._cmd_on(0, -1, "tun")
     assert result["ok"] is True and result["running"] is True
     assert not any("zapret" in text for text in warned)
+
+
+def test_on_without_physical_wan_suspends_tunnel(cli, monkeypatch, tmp_path):
+    """Без физического WAN `on` не поднимает TUN, а снимает старый."""
+    _prepare_cmd_on(cli, monkeypatch, tmp_path, wait=False)
+    reasons = []
+    monkeypatch.setattr(
+        cli, "_suspend_tunnel",
+        lambda reason: reasons.append(reason) or {"ok": True},
+    )
+
+    with pytest.raises(RuntimeError, match="физический default route"):
+        cli._cmd_on(0, -1, "tun")
+
+    assert reasons and "физический default route" in reasons[0]
 
 
 def test_supervisor_clears_old_degraded_on_success(sandbox):

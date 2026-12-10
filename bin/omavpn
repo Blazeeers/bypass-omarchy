@@ -163,10 +163,12 @@ TELEGRAM_API_BLOCK_TAG = "telegram-api-block"
 TUN_IFACE = "omavpn0"
 TUN_ADDR = "172.19.0.1/30"
 
-# Сколько ждать появления default route перед подъёмом туннеля. После сна
-# NetworkManager активирует Wi-Fi позже, чем стартует VPN: если sing-box
-# собирается без default route, он не находит интерфейс и остаётся без outbound
-# навсегда («missing default interface» в singbox.log, 2026-11-17).
+# Сколько ждать появления ФИЗИЧЕСКОГО default route перед подъёмом туннеля.
+# После сна NetworkManager активирует Wi-Fi позже, чем стартует VPN: если
+# sing-box собирается без физического маршрута, он не находит интерфейс и
+# остаётся без outbound навсегда («missing default interface» в singbox.log,
+# 2026-11-17). Default через собственный omavpn0 за WAN не считаем — иначе
+# старый TUN после сна маскирует отсутствие сети.
 DEFAULT_ROUTE_WAIT = 25.0
 # Сколько попыток поднять sing-box, если трафик не пошёл.
 TUN_ATTEMPTS = 2
@@ -4275,21 +4277,40 @@ def wait_iface(iface: str, timeout: float, proc: subprocess.Popen | None = None)
     return False
 
 
-def has_default_route() -> bool:
-    """Есть ли в таблице маршрутизации хоть один default route.
+def _default_route_devs() -> list[str]:
+    """Интерфейсы из `ip route show default` (IPv4, основная таблица)."""
+    out = _run_out(["ip", "route", "show", "default"], 5)
+    devs: list[str] = []
+    for line in out.splitlines():
+        parts = line.split()
+        if "dev" in parts:
+            idx = parts.index("dev")
+            if idx + 1 < len(parts):
+                devs.append(parts[idx + 1])
+    return devs
 
-    Проверяем «любой default», а не конкретно через физический интерфейс: при
-    уже поднятом туннеле default может идти через omavpn0 (strict_route), и
-    ожидание «физического» маршрута означало бы заведомый таймаут.
+
+def has_default_route() -> bool:
+    """Есть ли в таблице маршрутизации хоть один default route."""
+    return bool(_default_route_devs())
+
+
+def has_physical_default_route(iface: str = TUN_IFACE) -> bool:
+    """Есть ли default route через реальный интерфейс, а не через наш TUN.
+
+    Маршрут через omavpn0 не доказывает, что физическая сеть жива: после сна
+    sing-box мог пересоздать TUN раньше Wi-Fi. Если принять такой default за
+    WAN, sing-box собирается без физического интерфейса и навсегда пишет
+    ``missing default interface`` — при этом TUN уже забирает весь трафик.
     """
-    return bool(_run_out(["ip", "route", "show", "default"], 5))
+    return any(dev not in (iface, "lo") for dev in _default_route_devs())
 
 
 def wait_default_route(timeout: float = DEFAULT_ROUTE_WAIT) -> bool:
-    """Ждёт непустой default route, но не дольше `timeout` (не вечный цикл)."""
+    """Ждёт физический default route, но не дольше `timeout`."""
     deadline = time.time() + timeout
     while True:
-        if has_default_route():
+        if has_physical_default_route():
             return True
         if time.time() >= deadline:
             return False
@@ -4398,6 +4419,29 @@ def _cmd_off(quiet: bool = False, *, preserve_session: bool = False) -> dict:
     if not preserve_session:
         _session_off()
     return {"ok": True, "running": False}
+
+
+def _suspend_tunnel(reason: str) -> dict:
+    """Снимает процессы, но оставляет сессию разрешённой.
+
+    Нужен, когда физической сети нет: оставлять TUN нельзя — он забирает весь
+    трафик, и после возврата WAN интернет остаётся мёртвым до перезапуска.
+    ``preserve_session`` + непустой ``last_error`` говорят guard/net-rebuild,
+    что это не ручной ``off`` и VPN нужно поднять, когда сеть появится.
+    """
+    res = _cmd_off(quiet=True, preserve_session=True)
+    st = _runtime_dict()
+    st.update({
+        "running": False,
+        "last_error": reason or "туннель снят: нет физического WAN",
+    })
+    save_json(RUNTIME, st)
+    return res
+
+
+def cmd_suspend(reason: str = "") -> dict:
+    with ctrl_lock():
+        return _suspend_tunnel(reason)
 
 
 def cmd_on(profile_index: int | None, node_index: int | None, mode: str | None,
@@ -4564,12 +4608,18 @@ def _cmd_on(profile_index: int | None, node_index: int | None, mode: str | None,
     set_settings(profile_index=profile_index, node_index=node_index, mode=mode)
 
     # Сеть проверяем ДО остановки туннеля: после сна NetworkManager поднимает
-    # Wi-Fi позже, чем стартует VPN, и sing-box, собранный без default route,
-    # навсегда остаётся без outbound (2026-11-17). Ждём любой default route, в
-    # том числе через omavpn0, поэтому зациклиться на этом ожидании нельзя.
+    # Wi-Fi позже, чем стартует VPN, и sing-box, собранный без физического
+    # маршрута, навсегда остаётся без outbound (2026-11-17). Default через
+    # собственный omavpn0 не считается: иначе старый TUN после сна маскирует
+    # отсутствие WAN, и мы снова поднимаем туннель в пустоту. Если физической
+    # сети нет — снимаем TUN (сессию сохраняем) и выходим с ошибкой: так
+    # вернувшаяся сеть сразу даёт прямой интернет, а guard/net-rebuild поднимут
+    # VPN, когда появится настоящий default route.
     if not wait_default_route():
-        warn(f"default route не появился за {int(DEFAULT_ROUTE_WAIT)} с — "
-             "поднимаю туннель как есть")
+        msg = (f"физический default route не появился за {int(DEFAULT_ROUTE_WAIT)} с — "
+               "туннель не поднимаю (нет Wi-Fi/Ethernet)")
+        _suspend_tunnel(msg)
+        raise RuntimeError(msg)
 
     # Явный restart закрывает старую сессию как off+on, но только после
     # предзапусковых проверок: отказ (например, отклонённый конфиг) не гасит VPN.
@@ -5938,6 +5988,10 @@ def main(argv: list) -> int:
     son.add_argument("--expect-mode", choices=["tun", "proxy"], default=None,
                      help=argparse.SUPPRESS)
     sub.add_parser("off", help="отключить")
+    # Внутренняя команда net-rebuild: снять TUN, не закрывая сессию, чтобы VPN
+    # вернулся сам, когда появится физический WAN. В общем help не показываем.
+    ssus = sub.add_parser("suspend", help=argparse.SUPPRESS)
+    ssus.add_argument("--reason", default="", help=argparse.SUPPRESS)
     sub.add_parser("restart", help="перезапустить")
     sub.add_parser("toggle", help="переключить")
     sub.add_parser("check", help="проверить внешний IP")
@@ -6110,6 +6164,8 @@ def main(argv: list) -> int:
             emit(res, on_text(res))
         elif args.cmd == "off":
             emit(cmd_off(), "Отключено")
+        elif args.cmd == "suspend":
+            emit(cmd_suspend(args.reason), "Туннель снят, сессия сохранена")
         elif args.cmd == "restart":
             res = cmd_on(None, None, None, restart=True)
             emit(res, "Перезапущено")
