@@ -85,6 +85,9 @@ WATCH_WINDOW=$((10#$WATCH_WINDOW))
 RESTART_TIMEOUT="${OMAVPN_NET_RESTART_TIMEOUT:-150}"
 case "$RESTART_TIMEOUT" in ''|*[!0-9]*) RESTART_TIMEOUT=150 ;; esac
 RESTART_TIMEOUT=$((10#$RESTART_TIMEOUT))
+# 0 = «без таймаута» вернул бы исходный баг (oneshot живёт до systemd-таймаута),
+# поэтому ноль и меньше единицы трактуем как дефолт.
+[ "$RESTART_TIMEOUT" -lt 1 ] && RESTART_TIMEOUT=150
 
 log() { logger -t omavpn-net -- "$*" 2>/dev/null || true; }
 
@@ -178,7 +181,7 @@ if [ ! -x "$OMAVPN" ]; then
 fi
 
 now=$(date +%s)
-log "старт: пересборка TUN после события сети/сна"
+log "старт: пересборка TUN после события сети/сна (restart не дольше ${RESTART_TIMEOUT} с)"
 
 # Даём NetworkManager доиграть смену default route: в логах 20.12 событие up
 # пришло в 20:15:04, а policy на Ethernet — только в 20:15:09. Без паузы
@@ -401,8 +404,9 @@ out_file="$RUNTIME/omavpn-net.restart.out"
 # TimeoutStartSec юнита: systemd убьёт worker, trap погасит ребёнка, и fail-open
 # ниже не выполнится — останется мёртвый TUN. Поэтому restart идёт под
 # `timeout`: при 124/137 управление возвращается сюда и fail-open успевает.
-# `timeout` запускает команду в своей группе процессов, но туннель поднимают
-# демоны через start_new_session — их таймаут не тронет.
+# Без `--foreground` timeout сигналит контролируемому процессу (и может
+# зацепить его группу), но демоны туннеля живы, потому что spawn() в bin/omavpn
+# запускает их с start_new_session=True — они в собственной сессии.
 timeout --kill-after=5 "$RESTART_TIMEOUT" "$OMAVPN" "${restart_args[@]}" >"$out_file" 2>&1 &
 CHILD_PID=$!
 wait "$CHILD_PID"
@@ -413,8 +417,11 @@ if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
   log "restart не уложился в ${RESTART_TIMEOUT} с — считаю неудачей и снимаю TUN (fail-open)"
 fi
 log "omavpn restart: код $rc${out:+ — $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-200)}"
-if [ "$rc" -ne 0 ] && [[ "$out" == *"старт отменён"* ]]; then
+if [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ] && [ "$rc" -ne 137 ] \
+    && [[ "$out" == *"старт отменён"* ]]; then
   # Пользователь успел нажать off/сменить сессию: это не сбой ремонта.
+  # Таймаут (124/137) сюда не попадает: обрыв restart — не отмена, TUN надо
+  # снять, иначе останется чёрная дыра.
   log "сессия изменилась во время restart — отмена без fail-open"
   exit 0
 fi

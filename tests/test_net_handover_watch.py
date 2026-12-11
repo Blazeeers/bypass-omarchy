@@ -299,3 +299,11 @@ def test_hung_restart_times_out_and_fails_open(tmp_path):
     assert "не уложился в 1 с" in res["log"], res["log"]
     assert res["suspended"], "после таймаута restart TUN оставлен поднятым"
     assert "--force" in res["suspend_args"]
+
+
+def test_zero_restart_timeout_falls_back_to_default(tmp_path):
+    """RESTART_TIMEOUT=0 (или мусор) вернул бы исходный баг: oneshot без
+    ограничения живёт до таймаута systemd. Эффективное значение видно в логе."""
+    res = _run_worker(tmp_path, healthy=True, restart_timeout=0)
+    assert res["rc"] == 0
+    assert "restart не дольше 150 с" in res["log"], res["log"]
