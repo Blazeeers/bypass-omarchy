@@ -170,6 +170,8 @@ say "systemd: zapret2-strategy.service + .timer"
 write_file "$UNIT_DIR/zapret2.service.d/90-omavpn-wan.conf" 644 <<'EOF'
 # Managed by omavpn zapret2
 [Service]
+# network-online.target может наступить до появления физического интерфейса.
+Environment=ZAPRET2_WAN_WAIT_SECONDS=20
 ExecStartPre=/usr/local/bin/zapret2-strategy check-wan
 EOF
 
