@@ -82,6 +82,12 @@ def _run_worker(
     wan: str = "eth0",
     prev_wan: str | None = None,
     watch: tuple[str, int] | None = None,
+    iface: str = "omavpn0",
+    route_dev: str | None = None,
+    fail_next: int | None = None,
+    mark_ago: int | None = None,
+    restart_hang: bool = False,
+    restart_timeout: int = 150,
 ) -> dict:
     home = tmp / "home"
     root = tmp / "root"
@@ -103,13 +109,15 @@ def _run_worker(
         "running": True,
         "mode": "tun",
         "sbox_alive": True,
-        "tun_iface": "omavpn0",
+        "tun_iface": iface,
     }
     cli = dbindir / "omavpn"
     cli.write_text(
         "#!/bin/bash\n"
         'if [ "$1" = "--json" ]; then printf \'%s\\n\' "$FAKE_STATUS"; exit 0; fi\n'
-        'if [ "$1" = "restart" ]; then touch "$RESTART_MARK"; echo restart; exit "$RESTART_RC"; fi\n'
+        'if [ "$1" = "restart" ]; then touch "$RESTART_MARK"; '
+        'if [ "$RESTART_HANG" = 1 ]; then exec /bin/sleep 30; fi; '
+        'echo restart; exit "$RESTART_RC"; fi\n'
         'if [ "$1" = "suspend" ]; then printf \'%s\\n\' "$*" >> "$SUSPEND_ARGS"; '
         "touch \"$SUSPEND_MARK\"; echo ok; exit 0; fi\n"
         'if [ "$1" = "status" ]; then echo "подключён"; exit 0; fi\n'
@@ -127,11 +135,12 @@ def _run_worker(
         '  *) echo "$TUN_CODE" ;;\n'
         "esac\n"
     ))
+    dev = route_dev or iface
     _stub(bindir, "ip", (
         'case "$*" in\n'
         '  "link show dev"*) exit 0 ;;\n'
-        '  "route show table all"*) echo "default dev omavpn0 table 2022"; exit 0 ;;\n'
-        '  "route get "*) echo "1.1.1.1 via 172.19.0.2 dev omavpn0 src 172.19.0.1"; exit 0 ;;\n'
+        f'  "route show table all"*) echo "default dev {dev} table 2022"; exit 0 ;;\n'
+        f'  "route get "*) echo "1.1.1.1 via 172.19.0.2 dev {dev} src 172.19.0.1"; exit 0 ;;\n'
         f'  "route show default") echo "default via 192.0.2.1 dev {wan} proto dhcp"; exit 0 ;;\n'
         "  *) exit 0 ;;\n"
         "esac\n"
@@ -147,6 +156,14 @@ def _run_worker(
         (runtime / "omavpn-net.watch").write_text(
             f"{watch[0]} {watch[1]}\n", encoding="utf-8"
         )
+    if fail_next is not None:
+        (runtime / "omavpn-net.fail").write_text(
+            f"{fail_next}\n2\n", encoding="utf-8"
+        )
+    if mark_ago is not None:
+        (runtime / "omavpn-net.last").write_text(
+            f"{int(time.time()) - mark_ago}\n", encoding="utf-8"
+        )
 
     env = {
         "PATH": str(bindir) + ":" + os.environ.get("PATH", ""),
@@ -160,6 +177,8 @@ def _run_worker(
         "SUSPEND_ARGS": str(marks["suspend_args"]),
         "FOLLOWUP_MARK": str(marks["followup"]),
         "RESTART_RC": str(restart_rc),
+        "RESTART_HANG": "1" if restart_hang else "0",
+        "OMAVPN_NET_RESTART_TIMEOUT": str(restart_timeout),
         "SOCKS_CODE": "200" if healthy else "000",
         "TUN_CODE": "200" if healthy else "000",
         "OMAVPN_NET_WAN_WAIT": "0",
@@ -236,3 +255,47 @@ def test_watch_heals_when_tunnel_stalls_after_handover(tmp_path):
     assert res["rc"] == 0
     assert res["restarted"], "провалившаяся проверка окна не перезапустила VPN"
     assert res["followup"], "после лечения окно не продолжило наблюдение"
+
+
+def test_backoff_keeps_watch_alive(tmp_path):
+    """Пауза после неудачного ремонта не должна обрывать окно наблюдения."""
+    res = _run_worker(tmp_path, healthy=True, prev_wan="eth0",
+                      watch=("eth0", int(time.time()) + 300),
+                      fail_next=int(time.time()) + 120)
+    assert res["rc"] == 0
+    assert not res["restarted"], "во время паузы ремонт запускаться не должен"
+    assert "пауза после неудачного ремонта" in res["log"]
+    assert res["watch"].is_file(), "пауза сбросила окно наблюдения"
+    assert res["followup"], "пауза не поставила следующую проверку окна"
+
+
+def test_antiflap_keeps_watch_alive(tmp_path):
+    """Анти-флап не должен обрывать окно наблюдения."""
+    res = _run_worker(tmp_path, healthy=True, prev_wan="eth0",
+                      watch=("eth0", int(time.time()) + 300), mark_ago=5)
+    assert res["rc"] == 0
+    assert not res["restarted"]
+    assert "пропуск: восстановление было" in res["log"]
+    assert res["watch"].is_file(), "анти-флап сбросил окно наблюдения"
+    assert res["followup"], "анти-флап не поставил следующую проверку окна"
+
+
+def test_tun_route_match_is_literal(tmp_path):
+    """Точка в имени интерфейса — не regex: `grep -q` без -F ложно матчил
+    чужой маршрут (`omavpn.1` против `omavpnX1`) и выдавал мёртвый стек за живой."""
+    res = _run_worker(tmp_path, healthy=True, iface="omavpn.1",
+                      route_dev="omavpnX1")
+    assert res["restarted"], "чужой интерфейс принят за TUN — точка сыграла regex"
+    assert "восстановление:" in res["log"]
+
+
+def test_hung_restart_times_out_and_fails_open(tmp_path):
+    """Подвисший restart не должен держать oneshot до systemd-таймаута: по
+    `timeout` управление возвращается в worker, и fail-open снимает TUN."""
+    res = _run_worker(tmp_path, healthy=False, restart_hang=True,
+                      restart_timeout=1)
+    assert res["restarted"], "restart не запускался"
+    assert res["rc"] == 124, f"код {res['rc']}: таймаут restart не сработал"
+    assert "не уложился в 1 с" in res["log"], res["log"]
+    assert res["suspended"], "после таймаута restart TUN оставлен поднятым"
+    assert "--force" in res["suspend_args"]

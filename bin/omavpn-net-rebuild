@@ -79,6 +79,12 @@ case "$WATCH_WINDOW" in ''|*[!0-9]*) WATCH_WINDOW=300 ;; esac
 WATCH_WINDOW=$((10#$WATCH_WINDOW))
 [ "$WATCH_WINDOW" -lt "$WATCH_STEP" ] && WATCH_WINDOW=$WATCH_STEP
 [ "$WATCH_WINDOW" -gt 1800 ] && WATCH_WINDOW=1800
+# Потолок на `omavpn restart`: 150 с — с запасом внутри TimeoutStartSec юнита
+# (см. расчёт бюджета в system/omavpn-net-rebuild.service). Переопределяется
+# для тестов, чтобы проверить fail-open по таймауту без 150-секундной паузы.
+RESTART_TIMEOUT="${OMAVPN_NET_RESTART_TIMEOUT:-150}"
+case "$RESTART_TIMEOUT" in ''|*[!0-9]*) RESTART_TIMEOUT=150 ;; esac
+RESTART_TIMEOUT=$((10#$RESTART_TIMEOUT))
 
 log() { logger -t omavpn-net -- "$*" 2>/dev/null || true; }
 
@@ -292,12 +298,20 @@ if [ -n "${watch_wan:-}" ] && [ "$watch_wan" != "$current_wan" ]; then
   watch_until=0
 fi
 
+# Паузы выше (SETTLE, ожидание WAN) съели часть времени: `now` с начала прогона
+# уже устарел, а от него считаются пауза после неудачи и анти-флап. Перечитываем,
+# иначе окно анти-флапа укорачивается на длительность прогона.
+now=$(date +%s)
+
 # Неудачный ремонт не должен молотить на каждом событии. Держим короткий
 # backoff; смена WAN выше его сбрасывает, чтобы новый интерфейс пробовался сразу.
 fail_next=$(sed -n '1p' "$FAIL_STATE" 2>/dev/null || true)
 case "${fail_next:-}" in ''|*[!0-9]*) fail_next=0 ;; esac
 if [ "$fail_next" -gt "$now" ]; then
   log "пауза после неудачного ремонта до $(date -d "@$fail_next" '+%F %T' 2>/dev/null || echo "$fail_next")"
+  # Пауза не должна обрывать окно наблюдения: иначе живой туннель после
+  # неудачного ремонта останется без перепроверки.
+  schedule_watch "$now"
   exit 0
 fi
 
@@ -306,6 +320,7 @@ last=$(cat "$MARK" 2>/dev/null)
 case "${last:-}" in ''|*[!0-9]*) last=0 ;; esac
 if [ $(( now - last )) -lt 60 ]; then
   log "пропуск: восстановление было $(( now - last )) с назад"
+  schedule_watch "$now"
   exit 0
 fi
 
@@ -328,8 +343,8 @@ if [ "$mode" != "tun" ]; then
   tun_stack_ok=1
 elif [ "$sbox_alive" = "true" ] \
      && ip link show dev "$iface" >/dev/null 2>&1 \
-     && ip route show table all 2>/dev/null | grep -q " dev $iface" \
-     && ip route get 1.1.1.1 2>/dev/null | grep -q " dev $iface"; then
+     && ip route show table all 2>/dev/null | grep -qF " dev $iface" \
+     && ip route get 1.1.1.1 2>/dev/null | grep -qF " dev $iface"; then
   # Не любая подсеть через omavpn0, а именно путь пробы: иначе HTTP 200,
   # ушедший через wlan0, выглядит как живой TUN.
   tun_stack_ok=1
@@ -348,6 +363,9 @@ if [ "$healthy" = 1 ] && [ "$route_lost" = 0 ]; then
   printf '%s\n' "$current_wan" >"$WAN_STATE" 2>/dev/null || true
   rm -f "$FAIL_STATE"
   if [ "$wan_changed" = 1 ]; then
+    # Пробы заняли до 16 с — окно наблюдения считаем от текущего момента, а не
+    # от старта прогона, иначе оно молча короче заявленного.
+    now=$(date +%s)
     watch_until=$(( now + WATCH_WINDOW ))
     printf '%s %s\n' "$current_wan" "$watch_until" >"$WATCH" 2>/dev/null || true
     log "новый WAN: наблюдаю за туннелем ${WATCH_WINDOW} с — сеанс к ноде мог остаться на прежнем пути"
@@ -379,12 +397,21 @@ restart_args=(restart)
 [ -n "$session_node" ] && restart_args+=(--expect-node "$session_node")
 [ -n "$session_mode" ] && restart_args+=(--expect-mode "$session_mode")
 out_file="$RUNTIME/omavpn-net.restart.out"
-"$OMAVPN" "${restart_args[@]}" >"$out_file" 2>&1 &
+# `omavpn restart` может идти минуты. Без ограничения oneshot упрётся в
+# TimeoutStartSec юнита: systemd убьёт worker, trap погасит ребёнка, и fail-open
+# ниже не выполнится — останется мёртвый TUN. Поэтому restart идёт под
+# `timeout`: при 124/137 управление возвращается сюда и fail-open успевает.
+# `timeout` запускает команду в своей группе процессов, но туннель поднимают
+# демоны через start_new_session — их таймаут не тронет.
+timeout --kill-after=5 "$RESTART_TIMEOUT" "$OMAVPN" "${restart_args[@]}" >"$out_file" 2>&1 &
 CHILD_PID=$!
 wait "$CHILD_PID"
 rc=$?
 CHILD_PID=""
 out=$(cat "$out_file" 2>/dev/null || true)
+if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+  log "restart не уложился в ${RESTART_TIMEOUT} с — считаю неудачей и снимаю TUN (fail-open)"
+fi
 log "omavpn restart: код $rc${out:+ — $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-200)}"
 if [ "$rc" -ne 0 ] && [[ "$out" == *"старт отменён"* ]]; then
   # Пользователь успел нажать off/сменить сессию: это не сбой ремонта.
@@ -419,6 +446,9 @@ if [ "$rc" -ne 0 ]; then
   fi
   exit "$rc"
 fi
+# Анти-флап отсчитывается от фактического завершения ремонта, а не от старта
+# прогона: restart мог занять больше минуты.
+now=$(date +%s)
 printf '%s\n' "$now" >"$MARK" 2>/dev/null || true
 printf '%s\n' "$current_wan" >"$WAN_STATE" 2>/dev/null || true
 rm -f "$FAIL_STATE"

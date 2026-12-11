@@ -4525,7 +4525,12 @@ def _ensure_session_on(profile_index: int, node_index: int, mode: str,
 
 
 def cmd_suspend(reason: str = "", *, force: bool = False) -> dict:
-    with ctrl_lock():
+    # suspend зовётся автоматикой ровно при смене сети — в момент, когда
+    # restart/on может держать лок десятки секунд. Без ожидания он падал
+    # «другой процесс управляет VPN», и TUN оставался поверх мёртвой сети.
+    # 15 повторов по CTRL_LOCK_RETRY_DELAY (0,2 с) — около 3 с: короткий чужой
+    # лок переживаем, долгий по-прежнему честно отвечаем «занято».
+    with ctrl_lock(15):
         # Пока ждали ctrl_lock, сеть могла вернуться. Снимать живой TUN в этом
         # случае нельзя: suspend зовётся автоматикой, а не по кнопке.
         if not force and has_physical_default_route():
@@ -6411,8 +6416,13 @@ def main(argv: list) -> int:
         elif args.cmd == "off":
             emit(cmd_off(), "Отключено")
         elif args.cmd == "suspend":
-            emit(cmd_suspend(args.reason, force=args.force),
-                 "Туннель снят, сессия сохранена")
+            res = cmd_suspend(args.reason, force=args.force)
+            # suspended=False — сеть вернулась, пока ждали лок: TUN не снимали,
+            # обещать «туннель снят» нельзя. JSON остаётся как есть.
+            if res.get("suspended", True) is False:
+                emit(res, "Туннель не снимался: сеть вернулась")
+            else:
+                emit(res, "Туннель снят, сессия сохранена")
         elif args.cmd == "restart":
             res = cmd_on(None, None, None, restart=True,
                          expect_session=args.expect_session,
