@@ -4,7 +4,7 @@
 Формат — [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 версии — [SemVer](https://semver.org/lang/ru/).
 
-## [Не выпущено]
+## [4.1.4] — 2026-12-11
 
 ### Исправлено
 - **TUN больше не остаётся без физического WAN после сна.** Появление
@@ -58,6 +58,20 @@
   поэтому устаревший снапшот не отменяет `suspend`/`off`.
 - **Неудачные ремонты worker'а ограничены по частоте:** после ошибки
   действует короткий backoff с ростом до 15 минут; смена WAN его сбрасывает.
+- **zapret2 не падает на старте без готового WAN.**
+  `network-online.target` может наступить раньше физического маршрута по
+  умолчанию; теперь служба ограниченно ждёт реальный default route (drop-in
+  `ZAPRET2_WAN_WAIT_SECONDS`, по умолчанию 20 с) и при его отсутствии
+  завершается с причиной в журнале вместо мгновенной ошибки.
+  PR [#19](https://github.com/Blazeeers/bypass-omarchy/pull/19).
+- **Пересборка TUN после сети укладывается в бюджет юнита.** `TimeoutStartSec`
+  поднят до 300 с, `omavpn restart` внутри worker'а ограничен `timeout` 150 с
+  (переопределяется `OMAVPN_NET_RESTART_TIMEOUT`, 0/мусор → дефолт), таймаут
+  всегда ведёт в fail-open `suspend --force`, окно наблюдения не обрывается в
+  ветках паузы/анти-флапа, `suspend` переживает короткий чужой `ctrl.lock`.
+  PR [#20](https://github.com/Blazeeers/bypass-omarchy/pull/20).
+
+Спасибо [@ferlhd](https://github.com/ferlhd) за PR [#19](https://github.com/Blazeeers/bypass-omarchy/pull/19) и [#20](https://github.com/Blazeeers/bypass-omarchy/pull/20): аудит сети, исправления и тесты.
 
 ## [4.1.3] — 2026-12-09
 
