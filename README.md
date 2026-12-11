@@ -2,7 +2,7 @@
 
 **Виджет для бара Omarchy, который держит YouTube, Discord, Telegram и нужные сервисы рабочими в любой сети — и обычно вы его не замечаете.**
 
-![release](https://img.shields.io/badge/release-v4.1.3-6f42c1?style=flat-square)
+![release](https://img.shields.io/badge/release-v4.1.4-6f42c1?style=flat-square)
 ![license](https://img.shields.io/badge/license-MIT-2ea44f?style=flat-square)
 ![platform](https://img.shields.io/badge/platform-Arch%20Linux%20%2F%20Omarchy-1793d1?style=flat-square)
 
