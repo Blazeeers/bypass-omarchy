@@ -6,7 +6,12 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 ExecStart=%h/.local/bin/omavpn-net-rebuild
-TimeoutStartSec=120
+# Бюджет худшего прогона worker'а: SETTLE 15 + ожидание физического WAN 60 +
+# две пробы по 8 с + restart под `timeout 150` + sleep 3 = 244 с. 300 с дают
+# запас: если systemd убьёт oneshot посреди `omavpn restart`, trap погасит
+# ребёнка, и fail-open `omavpn suspend --force` не выполнится — останется
+# ровно тот мёртвый TUN, который этот юнит и лечит.
+TimeoutStartSec=300
 # xray/sing-box запускаются из этого юнита; после oneshot они должны остаться,
 # иначе туннель умрёт сразу после «успешной» пересборки.
 KillMode=process

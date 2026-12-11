@@ -9,6 +9,18 @@
 # journal с меткой omavpn-net; rate-limit — 60 секунд.
 set -uo pipefail
 
+# KillMode=process у юнита останавливает только этот shell. Управляющий
+# `omavpn restart` — отдельный процесс; без trap он пережил бы остановку
+# worker'а и продолжил ремонт. Держим его PID и гасим по TERM/INT.
+CHILD_PID=""
+cleanup_child() {
+  if [ -n "$CHILD_PID" ]; then
+    kill "$CHILD_PID" 2>/dev/null || true
+    wait "$CHILD_PID" 2>/dev/null || true
+  fi
+}
+trap 'cleanup_child; exit 143' TERM INT
+
 HOME_DIR="${HOME:?}"
 RUNTIME="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 MARK="$RUNTIME/omavpn-net.last"
@@ -17,13 +29,151 @@ MARK="$RUNTIME/omavpn-net.last"
 BASE="${OMAVPN_ROOT:-$HOME_DIR}"
 SYS_BIN="${OMAVPN_SYSTEM_BIN:-/usr/local/libexec/omavpn}"
 SBLOG="$BASE/.local/state/omavpn/singbox.log"
+STATE="$BASE/.local/state/omavpn/state.json"
+# Какой физический интерфейс был WAN при последнем успешном ремонте. Нужен,
+# чтобы анти-флап не пропустил первое событие после реальной смены сети:
+# Wi-Fi → Ethernet в пределах 60 с — это не «повторное событие», а другой WAN.
+WAN_STATE="$RUNTIME/omavpn-net.wan"
+FAIL_STATE="$RUNTIME/omavpn-net.fail"
+TUN_IFACE="${OMAVPN_TUN_IFACE:-omavpn0}"
+# Сколько ждать физический WAN после сна/смены сети. Если его нет, TUN нужно
+# снять: иначе он забирает весь трафик и «интернета нет» остаётся даже после
+# возврата сети. 20 с — DHCP после сна обычно укладывается, а чёрная дыра
+# заметно короче прежних 30 с. Переопределяется для тестов.
+WAN_WAIT="${OMAVPN_NET_WAN_WAIT:-20}"
+case "$WAN_WAIT" in ''|*[!0-9]*) WAN_WAIT=20 ;; esac
+WAN_WAIT=$((10#$WAN_WAIT))
+[ "$WAN_WAIT" -gt 60 ] && WAN_WAIT=60
+# NetworkManager присылает up раньше, чем переключает default route: в логах
+# 20.12 up был в 20:15:04, а policy на Ethernet — в 20:15:09. Без паузы worker
+# видит старый Wi-Fi WAN, пропускает событие по анти-флапу и оставляет TUN
+# собранным под прошлый интерфейс. Ждём стабильный WAN до SETTLE секунд.
+SETTLE="${OMAVPN_NET_SETTLE:-8}"
+case "$SETTLE" in ''|*[!0-9]*) SETTLE=8 ;; esac
+SETTLE=$((10#$SETTLE))
+[ "$SETTLE" -gt 15 ] && SETTLE=15
 # Рабочий CLI — пользовательский: его обновляет панель. Root-копия — fallback
 # для установок, где пользовательского бинарника нет.
 OMAVPN="$BASE/.local/bin/omavpn"
 [ -x "$OMAVPN" ] || OMAVPN="$SYS_BIN/omavpn"
 PROBE="https://www.cloudflare.com/cdn-cgi/trace"
+# Проба пути через TUN — по IP, без DNS: сразу после смены WAN системный
+# резолвер на несколько секунд отваливается (замер 2026-12-10: 5-секундный
+# таймаут на 20:42:57). DNS-зависимая проба в этот момент выдаёт живой туннель
+# за мёртвый → лишний restart, который падает на тех же пробах («TUN поднят,
+# но трафик через него не идёт»). 1.1.1.1 не в route_exclude_address, поэтому
+# идёт в TUN, а внутри sing-box — в direct.
+PROBE_IP="https://1.1.1.1/cdn-cgi/trace"
+# Окно наблюдения после смены WAN. Туннель может выглядеть живым сразу после
+# handover, а сеанс к ноде (h2/gRPC) умирает позже: в замере 2026-12-10 SOCKS
+# перестал отвечать через 2 мин после переключения и восстановился сам через
+# 40 с. Пока окно активно, worker перепроверяет туннель и лечит по результату.
+WATCH="$RUNTIME/omavpn-net.watch"
+WATCH_STEP="${OMAVPN_NET_WATCH_STEP:-75}"
+case "$WATCH_STEP" in ''|*[!0-9]*) WATCH_STEP=75 ;; esac
+WATCH_STEP=$((10#$WATCH_STEP))
+[ "$WATCH_STEP" -lt 20 ] && WATCH_STEP=20
+[ "$WATCH_STEP" -gt 300 ] && WATCH_STEP=300
+WATCH_WINDOW="${OMAVPN_NET_WATCH_WINDOW:-300}"
+case "$WATCH_WINDOW" in ''|*[!0-9]*) WATCH_WINDOW=300 ;; esac
+WATCH_WINDOW=$((10#$WATCH_WINDOW))
+[ "$WATCH_WINDOW" -lt "$WATCH_STEP" ] && WATCH_WINDOW=$WATCH_STEP
+[ "$WATCH_WINDOW" -gt 1800 ] && WATCH_WINDOW=1800
+# Потолок на `omavpn restart`: 150 с — с запасом внутри TimeoutStartSec юнита
+# (см. расчёт бюджета в system/omavpn-net-rebuild.service). Переопределяется
+# для тестов, чтобы проверить fail-open по таймауту без 150-секундной паузы.
+RESTART_TIMEOUT="${OMAVPN_NET_RESTART_TIMEOUT:-150}"
+case "$RESTART_TIMEOUT" in ''|*[!0-9]*) RESTART_TIMEOUT=150 ;; esac
+RESTART_TIMEOUT=$((10#$RESTART_TIMEOUT))
+# 0 = «без таймаута» вернул бы исходный баг (oneshot живёт до systemd-таймаута),
+# поэтому ноль и меньше единицы трактуем как дефолт.
+[ "$RESTART_TIMEOUT" -lt 1 ] && RESTART_TIMEOUT=150
 
 log() { logger -t omavpn-net -- "$*" 2>/dev/null || true; }
+
+# Интерфейс не может быть физическим WAN: свой TUN, loopback, Docker/veth,
+# туннели. Реальный bridge/bond/VLAN с именем br0/bond0/vlan100 не запрещаем.
+dev_ok() {
+  case "$1" in
+    ''|lo|"$TUN_IFACE"|docker*|veth*|virbr*|br-*|cni*|flannel*|podman*|lxc*|vnet*|vmnet*|tun*|tap*|wg*|zt*|tailscale*)
+      return 1 ;;
+  esac
+  return 0
+}
+
+# Строка default route -> "dev table" (пусто, если linkdown/нет dev).
+route_dev_table() {
+  local line="$1" dev="" table="254" j
+  local -a f
+  read -ra f <<<"$line"
+  case " ${f[*]} " in *" linkdown "*) return 0 ;; esac
+  for ((j = 0; j < ${#f[@]} - 1; j++)); do
+    [ "${f[j]}" = "dev" ] && dev="${f[j + 1]}"
+    [ "${f[j]}" = "table" ] && table="${f[j + 1]}"
+  done
+  [ -n "$dev" ] && printf '%s %s' "$dev" "$table"
+}
+
+# Физический WAN: IPv4 main, IPv6, затем policy-таблицы, на которые ссылается
+# RPDB. Маршрут через собственный omavpn0/lo/Docker/veth и linkdown — не WAN.
+default_wan() {
+  local line dev table used
+  while IFS= read -r line; do
+    read -r dev table <<<"$(route_dev_table "$line")"
+    if [ -n "$dev" ] && dev_ok "$dev"; then
+      printf '%s' "$dev"
+      return 0
+    fi
+  done < <(ip route show default 2>/dev/null)
+  while IFS= read -r line; do
+    read -r dev table <<<"$(route_dev_table "$line")"
+    if [ -n "$dev" ] && dev_ok "$dev"; then
+      printf '%s' "$dev"
+      return 0
+    fi
+  done < <(ip -6 route show default 2>/dev/null)
+  used=" $(ip rule show 2>/dev/null | sed -n 's/.*lookup \([0-9][0-9]*\).*/\1/p' | tr '\n' ' ') "
+  while IFS= read -r line; do
+    case "$line" in default*) ;; *) continue ;; esac
+    read -r dev table <<<"$(route_dev_table "$line")"
+    [ -n "$dev" ] && dev_ok "$dev" || continue
+    if [ "$table" = "254" ] || [ "$table" = "main" ] || [[ "$used" == *" $table "* ]]; then
+      printf '%s' "$dev"
+      return 0
+    fi
+  done < <(ip route show table all 2>/dev/null)
+  return 1
+}
+
+physical_default() { [ -n "$(default_wan)" ]; }
+
+# Просим systemd пользователя запустить этот же юнит ещё раз. Пауза внутри
+# worker'а заняла бы oneshot-юнит целиком, а `systemctl start` активного юнита —
+# no-op: события NM, пришедшие во время паузы, потерялись бы. Отдельный
+# транзиентный таймер не блокирует обработку сети.
+schedule_watch() {
+  local at="$1" left step
+  [ -f "$WATCH" ] || return 0
+  if [ "$watch_until" -le "$at" ]; then
+    rm -f "$WATCH"
+    return 0
+  fi
+  if ! command -v systemd-run >/dev/null 2>&1; then
+    log "окно наблюдения: systemd-run недоступен — отложенной проверки не будет"
+    return 0
+  fi
+  left=$(( watch_until - at ))
+  step=$(( left < WATCH_STEP ? left : WATCH_STEP ))
+  [ "$step" -lt 1 ] && step=1
+  if systemd-run --user --quiet --collect --on-active="${step}s" \
+      --unit=omavpn-net-followup \
+      systemctl --user start --no-block omavpn-net-rebuild.service \
+      >/dev/null 2>&1; then
+    log "окно наблюдения: проверю туннель ещё раз через ${step} с"
+  else
+    log "окно наблюдения: проверка уже поставлена или таймер не создался"
+  fi
+}
 
 if [ ! -x "$OMAVPN" ]; then
   log "CLI не найден: $BASE/.local/bin/omavpn и $SYS_BIN/omavpn — не восстанавливаю"
@@ -31,17 +181,58 @@ if [ ! -x "$OMAVPN" ]; then
 fi
 
 now=$(date +%s)
-log "старт: пересборка TUN после события сети/сна"
+log "старт: пересборка TUN после события сети/сна (restart не дольше ${RESTART_TIMEOUT} с)"
 
-# Сеть после сна появляется не сразу: ждём default route максимум 30 с.
+# Даём NetworkManager доиграть смену default route: в логах 20.12 событие up
+# пришло в 20:15:04, а policy на Ethernet — только в 20:15:09. Без паузы
+# worker видит старый Wi-Fi WAN и пропускает handover по анти-флапу. Пауза
+# не блокирует NM: юнит запускается через --no-block.
+if [ "$SETTLE" -gt 0 ]; then
+  sleep "$SETTLE"
+fi
+
+# Свежий признак «sing-box не нашёл default interface» = туннель собран мимо
+# сети. Старые записи (лог не менялся 2 минуты) не считаем.
+route_lost=0
+if [ -f "$SBLOG" ]; then
+  mt=$(stat -c %Y "$SBLOG" 2>/dev/null || echo 0)
+  if [ $(( now - mt )) -le 120 ] \
+      && tail -n 40 "$SBLOG" 2>/dev/null | grep -q 'missing default interface'; then
+    route_lost=1
+  fi
+fi
+
+# Сеть после сна появляется не сразу: ждём ФИЗИЧЕСКИЙ default route. Если
+# sing-box уже потерял интерфейс, мёртвый TUN не держим лишние секунды —
+# хватает короткой паузы на DHCP. Маршрут через omavpn0 WAN не считается.
+wait_for="$WAN_WAIT"
+[ "$route_lost" = 1 ] && [ "$wait_for" -gt 3 ] && wait_for=3
 i=0
-while [ "$i" -lt 15 ]; do
-  ip route show default 2>/dev/null | grep -q . && break
-  sleep 2
+until physical_default; do
+  [ "$i" -ge "$wait_for" ] && break
+  sleep 1
   i=$((i + 1))
 done
-if ! ip route show default 2>/dev/null | grep -q .; then
-  log "нет default route через 30 с — не трогаю"
+if ! physical_default; then
+  # state.json читаем напрямую: `omavpn --json status` ходит в сеть, которой
+  # сейчас нет, и может занять десятки секунд.
+  state_running=$(jq -r '.running // false' "$STATE" 2>/dev/null || echo false)
+  state_mode=$(jq -r '.mode // "tun"' "$STATE" 2>/dev/null || echo tun)
+  if ip link show dev "$TUN_IFACE" >/dev/null 2>&1 \
+      || { [ "$state_mode" = "tun" ] && [ "$state_running" = "true" ]; }; then
+    log "нет физического WAN через ${wait_for} с — снимаю TUN, сессию сохраняю"
+    if "$OMAVPN" suspend \
+        --reason "нет физического WAN — туннель снят до появления сети" \
+        >/dev/null 2>&1; then
+      # Следующее событие сети должно восстановить VPN сразу, а не ждать
+      # анти-флап от только что снятого (но не восстановленного) туннеля.
+      rm -f "$MARK" "$WAN_STATE" "$WATCH" "$FAIL_STATE"
+    else
+      log "suspend завершился с ошибкой — TUN мог остаться"
+    fi
+  else
+    log "нет физического WAN через ${wait_for} с — VPN не запущен, не трогаю"
+  fi
   exit 0
 fi
 
@@ -58,8 +249,72 @@ mode=$(printf '%s' "$STATUS_JSON" | jq -r '.mode // "tun"' 2>/dev/null || echo t
 sbox_alive=$(printf '%s' "$STATUS_JSON" | jq -r '.sbox_alive // false' 2>/dev/null || echo false)
 iface=$(printf '%s' "$STATUS_JSON" | jq -r '.tun_iface // "omavpn0"' 2>/dev/null || echo omavpn0)
 session=$(jq -r '.state // empty' "$SESSION" 2>/dev/null || true)
+session_gen=$(jq -r '.generation // empty' "$SESSION" 2>/dev/null || true)
+session_profile=$(jq -r '.profile_index // empty' "$SESSION" 2>/dev/null || true)
+session_node=$(jq -r '.node_index // empty' "$SESSION" 2>/dev/null || true)
+session_mode=$(jq -r '.mode // empty' "$SESSION" 2>/dev/null || true)
+# Явный off сильнее любого «running=true»: state мог остаться от прошлого
+# запуска, а сессию пользователь уже закрыл. Иначе worker поднимет VPN вопреки
+# выключению.
+if [ "$session" = "off" ]; then
+  rm -f "$WATCH"
+  log "VPN выключен пользователем (session=off) — не восстанавливаю"
+  exit 0
+fi
 if [ "$running" != "true" ] && [ "$session" != "on" ]; then
+  rm -f "$WATCH"
   log "VPN выключен (running=$running, session=${session:-нет}) — не восстанавливаю"
+  exit 0
+fi
+
+# Реальная смена WAN (Wi-Fi → Ethernet) — не повторное событие: анти-флап
+# должен уступить, иначе первый же handover в пределах минуты останется без
+# пересборки, а TUN будет собран под старый интерфейс.
+current_wan=$(default_wan 2>/dev/null || true)
+last_wan=$(cat "$WAN_STATE" 2>/dev/null || true)
+wan_changed=0
+if [ -n "$current_wan" ]; then
+  # Ключ сети фиксируем сразу: иначе неудачный ремонт на том же WAN
+  # выглядел бы как «смена WAN» на каждом следующем событии и сбрасывал
+  # и анти-флап, и fail-backoff.
+  [ "$current_wan" != "$last_wan" ] && wan_changed=1
+  if [ "$wan_changed" = 1 ]; then
+    log "WAN сменился (${last_wan:-нет} → $current_wan) — анти-флап сброшен"
+    rm -f "$MARK" "$FAIL_STATE"
+  fi
+  printf '%s\n' "$current_wan" >"$WAN_STATE" 2>/dev/null || true
+fi
+
+# Состояние окна наблюдения — «WAN до epoch». Окно ставится на смене WAN и
+# живёт WATCH_WINDOW секунд: последние сеансы к ноде могли остаться на старом
+# пути и умереть позже, чем их поймает одна проверка сразу после handover.
+watch_wan=""
+watch_until=0
+if [ -f "$WATCH" ]; then
+  read -r watch_wan watch_until <"$WATCH" 2>/dev/null || true
+fi
+case "${watch_until:-}" in ''|*[!0-9]*) watch_until=0 ;; esac
+if [ -n "${watch_wan:-}" ] && [ "$watch_wan" != "$current_wan" ]; then
+  log "WAN сменился ($watch_wan → ${current_wan:-нет}) — окно наблюдения сброшено"
+  rm -f "$WATCH"
+  watch_wan=""
+  watch_until=0
+fi
+
+# Паузы выше (SETTLE, ожидание WAN) съели часть времени: `now` с начала прогона
+# уже устарел, а от него считаются пауза после неудачи и анти-флап. Перечитываем,
+# иначе окно анти-флапа укорачивается на длительность прогона.
+now=$(date +%s)
+
+# Неудачный ремонт не должен молотить на каждом событии. Держим короткий
+# backoff; смена WAN выше его сбрасывает, чтобы новый интерфейс пробовался сразу.
+fail_next=$(sed -n '1p' "$FAIL_STATE" 2>/dev/null || true)
+case "${fail_next:-}" in ''|*[!0-9]*) fail_next=0 ;; esac
+if [ "$fail_next" -gt "$now" ]; then
+  log "пауза после неудачного ремонта до $(date -d "@$fail_next" '+%F %T' 2>/dev/null || echo "$fail_next")"
+  # Пауза не должна обрывать окно наблюдения: иначе живой туннель после
+  # неудачного ремонта останется без перепроверки.
+  schedule_watch "$now"
   exit 0
 fi
 
@@ -68,25 +323,17 @@ last=$(cat "$MARK" 2>/dev/null)
 case "${last:-}" in ''|*[!0-9]*) last=0 ;; esac
 if [ $(( now - last )) -lt 60 ]; then
   log "пропуск: восстановление было $(( now - last )) с назад"
+  schedule_watch "$now"
   exit 0
 fi
 
-# Свежий признак «sing-box не нашёл default interface» = туннель собран мимо
-# сети. Старые записи (лог не менялся 2 минуты) не считаем.
-route_lost=0
-if [ -f "$SBLOG" ]; then
-  mt=$(stat -c %Y "$SBLOG" 2>/dev/null || echo 0)
-  if [ $(( now - mt )) -le 120 ] \
-      && tail -n 40 "$SBLOG" 2>/dev/null | grep -q 'missing default interface'; then
-    route_lost=1
-  fi
-fi
-
-# Две пробы: SOCKS (xray+нода) и обычный запрос (путь через TUN).
+# Две пробы: SOCKS (xray+нода) и обычный запрос (путь через TUN). TUN-проба
+# идёт по IP: DNS после смены сети отваливается на секунды, и проба по имени
+# врала «туннель мёртв» (см. PROBE_IP).
 socks=$(curl -4 -s -o /dev/null -w '%{http_code}' --max-time 8 \
   --socks5-hostname 127.0.0.1:10808 "$PROBE" 2>/dev/null)
 tun=$(curl -4 --noproxy '*' -s -o /dev/null -w '%{http_code}' --max-time 8 \
-  "$PROBE" 2>/dev/null)
+  "$PROBE_IP" 2>/dev/null)
 case "${socks:-000}" in 2??|3??) socks_ok=1 ;; *) socks_ok=0 ;; esac
 case "${tun:-000}" in 2??|3??) tun_ok=1 ;; *) tun_ok=0 ;; esac
 
@@ -99,7 +346,10 @@ if [ "$mode" != "tun" ]; then
   tun_stack_ok=1
 elif [ "$sbox_alive" = "true" ] \
      && ip link show dev "$iface" >/dev/null 2>&1 \
-     && ip route show table all 2>/dev/null | grep -q " dev $iface"; then
+     && ip route show table all 2>/dev/null | grep -qF " dev $iface" \
+     && ip route get 1.1.1.1 2>/dev/null | grep -qF " dev $iface"; then
+  # Не любая подсеть через omavpn0, а именно путь пробы: иначе HTTP 200,
+  # ушедший через wlan0, выглядит как живой TUN.
   tun_stack_ok=1
 fi
 
@@ -113,16 +363,101 @@ fi
 
 if [ "$healthy" = 1 ] && [ "$route_lost" = 0 ]; then
   log "в порядке: mode=$mode socks=$socks tun=$tun tun_stack=$tun_stack_ok iface=$iface — ничего не перезапускаю"
+  printf '%s\n' "$current_wan" >"$WAN_STATE" 2>/dev/null || true
+  rm -f "$FAIL_STATE"
+  if [ "$wan_changed" = 1 ]; then
+    # Пробы заняли до 16 с — окно наблюдения считаем от текущего момента, а не
+    # от старта прогона, иначе оно молча короче заявленного.
+    now=$(date +%s)
+    watch_until=$(( now + WATCH_WINDOW ))
+    printf '%s %s\n' "$current_wan" "$watch_until" >"$WATCH" 2>/dev/null || true
+    log "новый WAN: наблюдаю за туннелем ${WATCH_WINDOW} с — сеанс к ноде мог остаться на прежнем пути"
+  fi
+  schedule_watch "$now"
   exit 0
 fi
 
-printf '%s\n' "$now" >"$MARK" 2>/dev/null || true
+# Пока шли пробы (до 16 с), человек мог нажать «выключить». Перечитываем
+# сессию перед restart: автоматика не должна отменять ручной off.
+session_now=$(jq -r '.state // empty' "$SESSION" 2>/dev/null || true)
+if [ "$session_now" = "off" ]; then
+  log "VPN выключили во время пробы (session=off) — не перезапускаю"
+  exit 0
+fi
+
 log "восстановление: mode=$mode socks=$socks tun=$tun tun_stack=$tun_stack_ok sbox=$sbox_alive iface=$iface route_lost=$route_lost"
-out=$("$OMAVPN" restart 2>&1)
+# Последняя точка перед стартом: logger/пробы могли занять секунды, и за это
+# время пользователь мог выключить VPN. CLI всё равно проверит поколение под
+# ctrl.lock, но этот дешёвый re-read закрывает детерминированное окно.
+session_after=$(jq -r '.state // empty' "$SESSION" 2>/dev/null || true)
+if [ "$session_after" = "off" ]; then
+  log "VPN выключили перед restart (session=off) — не перезапускаю"
+  exit 0
+fi
+restart_args=(restart)
+[ -n "$session_gen" ] && restart_args+=(--expect-session "$session_gen")
+[ -n "$session_profile" ] && restart_args+=(--expect-profile "$session_profile")
+[ -n "$session_node" ] && restart_args+=(--expect-node "$session_node")
+[ -n "$session_mode" ] && restart_args+=(--expect-mode "$session_mode")
+out_file="$RUNTIME/omavpn-net.restart.out"
+# `omavpn restart` может идти минуты. Без ограничения oneshot упрётся в
+# TimeoutStartSec юнита: systemd убьёт worker, trap погасит ребёнка, и fail-open
+# ниже не выполнится — останется мёртвый TUN. Поэтому restart идёт под
+# `timeout`: при 124/137 управление возвращается сюда и fail-open успевает.
+# Без `--foreground` timeout сигналит контролируемому процессу (и может
+# зацепить его группу), но демоны туннеля живы, потому что spawn() в bin/omavpn
+# запускает их с start_new_session=True — они в собственной сессии.
+timeout --kill-after=5 "$RESTART_TIMEOUT" "$OMAVPN" "${restart_args[@]}" >"$out_file" 2>&1 &
+CHILD_PID=$!
+wait "$CHILD_PID"
 rc=$?
+CHILD_PID=""
+out=$(cat "$out_file" 2>/dev/null || true)
+if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+  log "restart не уложился в ${RESTART_TIMEOUT} с — считаю неудачей и снимаю TUN (fail-open)"
+fi
 log "omavpn restart: код $rc${out:+ — $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-200)}"
+if [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ] && [ "$rc" -ne 137 ] \
+    && [[ "$out" == *"старт отменён"* ]]; then
+  # Пользователь успел нажать off/сменить сессию: это не сбой ремонта.
+  # Таймаут (124/137) сюда не попадает: обрыв restart — не отмена, TUN надо
+  # снять, иначе останется чёрная дыра.
+  log "сессия изменилась во время restart — отмена без fail-open"
+  exit 0
+fi
 sleep 3
 st=$("$OMAVPN" status 2>&1 | head -1)
 log "после: ${st:-статус не получен}"
-if [ "$rc" -ne 0 ]; then exit "$rc"; fi
+if [ "$rc" -ne 0 ]; then
+  # Неудачный restart не должен включать анти-флап: следующий сетевой event
+  # обязан иметь право попробовать снова (в т.ч. на другой ноде). И он не
+  # должен оставлять TUN, перехватывающий весь IPv4 без выхода: если стек не
+  # доказал трафик, снимаем туннель — прямой интернет важнее VPN. Сессия
+  # остаётся on, поэтому следующий event или guard поднимут VPN заново.
+  rm -f "$MARK"
+  fail_count=$(sed -n '2p' "$FAIL_STATE" 2>/dev/null || true)
+  case "${fail_count:-}" in ''|*[!0-9]*) fail_count=0 ;; esac
+  fail_count=$((fail_count + 1))
+  [ "$fail_count" -gt 6 ] && fail_count=6
+  fail_delay=$((60 * (1 << (fail_count - 1))))
+  [ "$fail_delay" -gt 900 ] && fail_delay=900
+  printf '%s\n%s\n' "$(( $(date +%s) + fail_delay ))" "$fail_count" >"$FAIL_STATE" 2>/dev/null || true
+  log "restart не удался — снимаю TUN (fail-open), сессию не закрываю; повтор через ${fail_delay} с"
+  if "$OMAVPN" suspend --force \
+      --reason "restart не удался после события сети — TUN снят, чтобы прямой интернет остался" \
+      >/dev/null 2>&1; then
+    rm -f "$WATCH"
+    log "TUN снят: прямой интернет доступен, VPN поднимет следующий event или guard"
+  else
+    log "suspend --force завершился с ошибкой — TUN мог остаться"
+  fi
+  exit "$rc"
+fi
+# Анти-флап отсчитывается от фактического завершения ремонта, а не от старта
+# прогона: restart мог занять больше минуты.
+now=$(date +%s)
+printf '%s\n' "$now" >"$MARK" 2>/dev/null || true
+printf '%s\n' "$current_wan" >"$WAN_STATE" 2>/dev/null || true
+rm -f "$FAIL_STATE"
+schedule_watch "$now"
 exit 0

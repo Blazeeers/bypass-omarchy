@@ -9,6 +9,8 @@ from __future__ import annotations
 import importlib.machinery
 import importlib.util
 import json
+import os
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -88,6 +90,48 @@ def test_route_via_tun_detects_tun_and_physical(cli, monkeypatch):
     assert cli.route_via_tun("203.0.113.7") is False
 
 
+def test_default_route_ignores_own_tun(cli, monkeypatch):
+    """Default через omavpn0 — не доказательство живого WAN после сна."""
+    monkeypatch.setattr(
+        cli, "_run_out",
+        lambda cmd, timeout: "default dev omavpn0 scope link metric 100",
+    )
+    assert cli.has_default_route() is True
+    assert cli.has_physical_default_route() is False
+    assert cli.wait_default_route(timeout=0) is False
+
+
+def test_default_route_accepts_physical_interface(cli, monkeypatch):
+    monkeypatch.setattr(
+        cli, "_run_out",
+        lambda cmd, timeout: (
+            "default via 192.0.2.1 dev eth0 proto dhcp metric 600\n"
+            "default dev omavpn0 table 2022"
+        ),
+    )
+    assert cli.has_physical_default_route() is True
+    assert cli.wait_default_route(timeout=0) is True
+
+
+def test_suspend_tunnel_preserves_session_and_records_reason(cli, monkeypatch):
+    """Без WAN TUN снимаем, но сессию не закрываем: guard поднимет VPN."""
+    seen = {}
+    monkeypatch.setattr(
+        cli, "_cmd_off",
+        lambda **kwargs: seen.update(off=kwargs) or {"ok": True},
+    )
+    monkeypatch.setattr(cli, "_runtime_dict", lambda: {"mode": "tun"})
+    monkeypatch.setattr(
+        cli, "save_json", lambda path, data: seen.update(saved=data)
+    )
+
+    cli._suspend_tunnel("нет WAN")
+
+    assert seen["off"] == {"quiet": True, "preserve_session": True}
+    assert seen["saved"]["running"] is False
+    assert seen["saved"]["last_error"] == "нет WAN"
+
+
 def test_zapret_start_ignores_active_tun(monkeypatch):
     # VPN и системный zapret больше не блокируют друг друга (4.0.1): проверки
     # «omavpn0 поднят» в действии нет, запуск идёт обычным путём.
@@ -113,8 +157,9 @@ def test_zapret_start_ignores_active_tun(monkeypatch):
     assert calls and calls[0][0] == "systemctl"
 
 
-def test_on_ignores_active_zapret(cli, monkeypatch, tmp_path):
-    """Активный zapret не мешает `on`: ни отказа, ни предупреждения."""
+def _prepare_cmd_on(cli, monkeypatch, tmp_path, *, wait: bool = True,
+                    patch_session: bool = True):
+    """Общая песочница для `_cmd_on`; возвращает список предупреждений."""
     (tmp_path / "xray").write_text("")
     (tmp_path / "sing-box").write_text("")
     monkeypatch.setattr(cli, "ensure_dirs", lambda: None)
@@ -148,7 +193,8 @@ def test_on_ignores_active_zapret(cli, monkeypatch, tmp_path):
     })
     monkeypatch.setattr(cli, "save_singbox_config", lambda cfg: "")
     monkeypatch.setattr(cli, "set_settings", lambda **k: None)
-    monkeypatch.setattr(cli, "wait_default_route", lambda: True)
+    monkeypatch.setattr(cli, "wait_default_route", lambda: wait)
+    monkeypatch.setattr(cli, "has_physical_default_route", lambda: wait)
     monkeypatch.setattr(cli, "_cmd_off", lambda *a, **k: {"ok": True})
     monkeypatch.setattr(cli, "spawn", lambda *a, **k: object())
     monkeypatch.setattr(cli, "wait_port", lambda *a, **k: True)
@@ -159,11 +205,62 @@ def test_on_ignores_active_zapret(cli, monkeypatch, tmp_path):
     monkeypatch.setattr(cli, "_tun_ok", lambda *a, **k: True)
     monkeypatch.setattr(cli, "stop_proc", lambda *a, **k: None)
     monkeypatch.setattr(cli, "profiles", lambda: [{"name": "p0"}])
-    monkeypatch.setattr(cli, "_session_on", lambda *a, **k: None)
+    if patch_session:
+        monkeypatch.setattr(cli, "_session_on", lambda *a, **k: None)
+    return warned
+
+
+def test_on_ignores_active_zapret(cli, monkeypatch, tmp_path):
+    """Активный zapret не мешает `on`: ни отказа, ни предупреждения."""
+    warned = _prepare_cmd_on(cli, monkeypatch, tmp_path)
 
     result = cli._cmd_on(0, -1, "tun")
     assert result["ok"] is True and result["running"] is True
     assert not any("zapret" in text for text in warned)
+
+
+def test_on_without_physical_wan_suspends_tunnel(cli, monkeypatch, tmp_path):
+    """Без физического WAN `on` не поднимает TUN, а снимает старый."""
+    _prepare_cmd_on(cli, monkeypatch, tmp_path, wait=False)
+    reasons = []
+    monkeypatch.setattr(
+        cli, "_suspend_tunnel",
+        lambda reason: reasons.append(reason) or {"ok": True},
+    )
+
+    with pytest.raises(RuntimeError, match="физический default route"):
+        cli._cmd_on(0, -1, "tun")
+
+    assert reasons and "физический default route" in reasons[0]
+
+
+def test_failed_on_without_wan_keeps_session_on(cli, monkeypatch, tmp_path):
+    """Неудачный `on` не должен выглядеть как ручной off для guard."""
+    _prepare_cmd_on(cli, monkeypatch, tmp_path, wait=False, patch_session=False)
+    session = tmp_path / "session.json"
+    session.write_text('{"state":"off"}')
+    monkeypatch.setattr(cli, "SESSION", session)
+
+    with pytest.raises(RuntimeError, match="физический default route"):
+        cli._cmd_on(0, -1, "tun")
+
+    assert json.loads(session.read_text())["state"] == "on"
+
+
+def test_failed_restart_keeps_session_on(cli, monkeypatch, tmp_path):
+    """Автоматический restart не закрывает сессию при отказе старта."""
+    _prepare_cmd_on(cli, monkeypatch, tmp_path, patch_session=False)
+    session = tmp_path / "session.json"
+    session.write_text('{"state":"on"}')
+    monkeypatch.setattr(cli, "SESSION", session)
+    real_off = cli._cmd_off
+    monkeypatch.setattr(cli, "_cmd_off", real_off)
+    monkeypatch.setattr(cli, "_wait_port_free", lambda *a: False)
+
+    with pytest.raises(RuntimeError, match="10810"):
+        cli._cmd_on(0, -1, "tun", restart=True)
+
+    assert json.loads(session.read_text())["state"] == "on"
 
 
 def test_supervisor_clears_old_degraded_on_success(sandbox):
@@ -310,6 +407,39 @@ def test_update_component_refuses_missing_sha(tmp_path):
 def test_agent_unit_keeps_vpn_on_restart():
     unit = (REPO / "system" / "omavpn-agent.service").read_text(encoding="utf-8")
     assert "KillMode=process" in unit
+
+
+def test_network_hook_triggers_on_loss_and_ipv6(tmp_path):
+    """down/dhcp6-change — тоже повод пересобрать TUN, не только up."""
+    hook = (REPO / "system" / "95-omavpn-net").read_text(encoding="utf-8")
+    hook = hook.replace("@USER@", "tester").replace("@UID@", "1000")
+    hook_path = tmp_path / "95-omavpn-net"
+    hook_path.write_text(hook, encoding="utf-8")
+    hook_path.chmod(0o755)
+
+    recorded = tmp_path / "recorded"
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    runuser = bindir / "runuser"
+    runuser.write_text(
+        '#!/bin/bash\nprintf \'%s\\n\' "$*" >>"$RECORDED"\nexit 0\n',
+        encoding="utf-8",
+    )
+    runuser.chmod(0o755)
+    env = {
+        **os.environ,
+        "PATH": f"{bindir}:{os.environ['PATH']}",
+        "RECORDED": str(recorded),
+    }
+
+    for event in ("up", "dhcp4-change", "down", "dhcp6-change"):
+        recorded.unlink(missing_ok=True)
+        subprocess.run(["bash", str(hook_path), "enu1c2", event], check=True, env=env)
+        assert recorded.exists() and "omavpn-net-rebuild.service" in recorded.read_text()
+
+    recorded.unlink(missing_ok=True)
+    subprocess.run(["bash", str(hook_path), "omavpn0", "down"], check=True, env=env)
+    assert not recorded.exists(), "свой TUN не должен запускать пересборку"
 
 
 def test_installer_ships_root_owned_binaries_and_uses_them_in_hook():

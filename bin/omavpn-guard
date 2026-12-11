@@ -38,6 +38,7 @@ LAST_SWITCH="$STATE_DIR/last_switch"
 SWITCH_HISTORY="$STATE_DIR/switch_history"
 LAST_NET_FILE="$STATE_DIR/last_net"
 VPN_STATE="$HOME_DIR/.local/state/omavpn/state.json"
+SESSION_FILE="$HOME_DIR/.local/state/omavpn/liveness-session.json"
 XRAY_PID_FILE="$HOME_DIR/.local/state/omavpn/xray.pid"
 VPN_SETTINGS="$HOME_DIR/.config/omavpn/settings.json"
 SINGBOX_CFG="$HOME_DIR/.local/state/omavpn/singbox.json"
@@ -319,7 +320,10 @@ vpn_alive() {
     fi
     [ "$(vpn_mode)" = "proxy" ] || return 1
     [ "$(runtime_field running)" = "true" ] || return 1
-    xray_up
+    xray_up || return 1
+    # process-only проверки мало: xray может быть жив, а нода не передавать
+    # трафик. В proxy TUN нет, поэтому единственное доказательство — SOCKS-проба.
+    vpn_traffic_ok
 }
 
 wait_vpn() {
@@ -335,7 +339,19 @@ wait_vpn() {
 # omavpn пишет running=false и при ошибке запуска, и в переходные моменты,
 # поэтому живой VPN = «включён», а непустой last_error = «упало, не выключали».
 intent_read() {
-    local err prev
+    local err prev session
+    # Сессия — главный признак воли пользователя. Она остаётся on во время
+    # автоматического restart и после его неудачи; без этой проверки guard
+    # видел промежуточный running=false и решал, что VPN выключили руками.
+    session=$(jq -r '.state // empty' "$SESSION_FILE" 2>/dev/null || true)
+    if [ "$session" = "on" ]; then
+        echo on
+        return
+    fi
+    if [ "$session" = "off" ]; then
+        echo off
+        return
+    fi
     if [ ! -f "$VPN_STATE" ]; then
         cat "$INTENT_FILE" 2>/dev/null || echo on
         return
@@ -692,16 +708,36 @@ health_ok_quiet() {
 
 # --- VPN -------------------------------------------------------------------
 
+# Аргументы условного старта: автоматика не должна поднимать VPN, если
+# пользователь успел нажать off. Проверка поколения выполняется внутри CLI
+# под ctrl.lock — между чтением здесь и стартом сессия может измениться.
+vpn_session_args() {
+    local gen prof node mode
+    gen=$(jq -r '.generation // empty' "$SESSION_FILE" 2>/dev/null || true)
+    [ -n "$gen" ] || return 1
+    printf '%s\n' --expect-session "$gen"
+    prof=$(jq -r '.profile_index // empty' "$SESSION_FILE" 2>/dev/null || true)
+    node=$(jq -r '.node_index // empty' "$SESSION_FILE" 2>/dev/null || true)
+    mode=$(jq -r '.mode // empty' "$SESSION_FILE" 2>/dev/null || true)
+    [ -n "$prof" ] && printf '%s\n' --expect-profile "$prof"
+    [ -n "$node" ] && printf '%s\n' --expect-node "$node"
+    [ -n "$mode" ] && printf '%s\n' --expect-mode "$mode"
+}
+
 vpn_up() {
     vpn_alive && return 0
-    timeout 90 "$OMAVPN" on >/dev/null 2>&1
+    local -a args=()
+    while IFS= read -r line; do args+=("$line"); done < <(vpn_session_args)
+    timeout 90 "$OMAVPN" on "${args[@]}" >/dev/null 2>&1
     vpn_traffic_reset
     wait_vpn
 }
 
 vpn_restart() {
     local rc=0
-    timeout 90 "$OMAVPN" restart >/dev/null 2>&1 || rc=$?
+    local -a args=()
+    while IFS= read -r line; do args+=("$line"); done < <(vpn_session_args)
+    timeout 90 "$OMAVPN" restart "${args[@]}" >/dev/null 2>&1 || rc=$?
     vpn_traffic_reset
     # Сверка политики не должна маскировать отказ рестарта здоровьем старого
     # туннеля или запускать второй рестарт через vpn_up.
@@ -1780,25 +1816,16 @@ cmd_check() {
                 return 0
             fi
         fi
-        # Перед включением VPN проверяем ещё раз: за время перебора (до 20 мин)
-        # сеть могла ожить сама, и поднимать туннель вопреки выключению не за что.
+        # Явный off — полный запрет автоматического VPN до нового ручного on.
+        # Раньше здесь был fallback `vpn_up`, и guard включал VPN вопреки
+        # выключению. Теперь даже если обход не тянет, VPN не поднимаем.
         broken=$(broken_services_quiet)
         if [ -z "$broken" ]; then
             mark_ok
             log "сервисы заработали сами — VPN не трогаю"
             return 0
         fi
-        log "обход не тянет (не работают:$broken) — поднимаю VPN"
-        if [ "$VPN_BLOCKED" = 1 ]; then
-            log "VPN-шаги запрещены (нет cap_net_admin/sing-box) — поднять нечем"
-            mark_fail
-            return 1
-        fi
-        if vpn_up && health_ok_quiet; then
-            mark_ok
-            notify "Обход в этой сети не справляется, включил VPN"
-            return 0
-        fi
+        log "обход не тянет (не работают:$broken) — VPN выключен пользователем, не поднимаю"
         mark_fail
         return 1
     fi

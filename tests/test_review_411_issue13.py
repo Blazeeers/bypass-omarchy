@@ -177,8 +177,20 @@ def _stub(path: Path, name: str, body: str) -> None:
     target.chmod(0o755)
 
 
-def _run_net_rebuild(tmp: Path, status: dict, *, tun_route: bool, tun_link: bool,
-                     socks: str = "200", direct: str = "200") -> tuple[int, str, Path]:
+def _run_net_rebuild(
+    tmp: Path,
+    status: dict,
+    *,
+    tun_route: bool,
+    tun_link: bool,
+    socks: str = "200",
+    direct: str = "200",
+    wan_route: bool = True,
+    wan_dev: str = "eth0",
+    wan_first: str | None = None,
+    wan_switch_at: int | None = None,
+    settle: int = 0,
+) -> tuple[int, str, Path, Path]:
     home = tmp / "home"
     root = tmp / "root"
     runtime = tmp / "run"
@@ -186,7 +198,10 @@ def _run_net_rebuild(tmp: Path, status: dict, *, tun_route: bool, tun_link: bool
     for directory in (home, root, runtime, bindir, root / ".local" / "bin"):
         directory.mkdir(parents=True, exist_ok=True)
     restart_mark = tmp / "restarted"
+    suspend_mark = tmp / "suspended"
     log = tmp / "log"
+    elapsed = tmp / "elapsed"
+    elapsed.write_text("0", encoding="utf-8")
     binpath = root / ".local" / "bin" / "omavpn"
     binpath.write_text(
         "#!/bin/bash\n"
@@ -194,11 +209,17 @@ def _run_net_rebuild(tmp: Path, status: dict, *, tun_route: bool, tun_link: bool
         '  printf \'%s\\n\' "$FAKE_STATUS"; exit 0\n'
         "fi\n"
         'if [ "$1" = "restart" ]; then touch "$RESTART_MARK"; echo ok; exit 0; fi\n'
+        'if [ "$1" = "suspend" ]; then touch "$SUSPEND_MARK"; echo ok; exit 0; fi\n'
         'if [ "$1" = "status" ]; then echo "VPN: on"; exit 0; fi\n',
         encoding="utf-8",
     )
     binpath.chmod(0o755)
     _stub(bindir, "logger", f'echo "$*" >>"{log}"\n')
+    # Виртуальное время: sleep не тормозит тест, но переключает WAN по времени.
+    _stub(bindir, "sleep", (
+        'echo "$(( $(cat "$ELAPSED" 2>/dev/null || echo 0) + ${1:-0} ))" '
+        '> "$ELAPSED"\n'
+    ))
     # Разделяем SOCKS и прямой запрос по наличию --socks5-hostname.
     _stub(bindir, "curl", (
         'case "$*" in\n'
@@ -206,6 +227,21 @@ def _run_net_rebuild(tmp: Path, status: dict, *, tun_route: bool, tun_link: bool
         f'  *) echo {direct} ;;\n'
         "esac\n"
     ))
+    if wan_route and wan_switch_at is not None:
+        first = wan_first or wan_dev
+        wan = (
+            'if [ "$(cat "$ELAPSED" 2>/dev/null || echo 0)" '
+            f'-ge {wan_switch_at} ]; then '
+            f'echo "default via 192.0.2.1 dev {wan_dev} proto dhcp"; '
+            f'else echo "default via 192.0.2.1 dev {first} proto dhcp"; fi; '
+            "exit 0"
+        )
+    elif wan_route:
+        wan = f'echo "default via 192.0.2.1 dev {wan_dev} proto dhcp"; exit 0'
+    elif tun_route:
+        wan = 'echo "default dev omavpn0 scope link"; exit 0'
+    else:
+        wan = "exit 0"
     _stub(bindir, "ip", (
         'case "$*" in\n'
         '  "link show dev"*) exit ' + ("0" if tun_link else "1") + " ;;\n"
@@ -213,7 +249,13 @@ def _run_net_rebuild(tmp: Path, status: dict, *, tun_route: bool, tun_link: bool
             'echo "default dev omavpn0 table 2022"; exit 0' if tun_route
             else 'exit 0'
         ) + " ;;\n"
-        '  "route show default") echo "default via 192.0.2.1 dev eth0"; exit 0 ;;\n'
+        '  "route show default") ' + wan + " ;;\n"
+        # Путь пробы: живой TUN отдаёт omavpn0, мёртвый — физический WAN.
+        '  "route get "*) ' + (
+            'echo "1.1.1.1 via 172.19.0.2 dev omavpn0 src 172.19.0.1"; exit 0'
+            if tun_route else
+            'echo "1.1.1.1 via 192.0.2.1 dev eth0 src 192.0.2.10"; exit 0'
+        ) + " ;;\n"
         "  *) exit 0 ;;\n"
         "esac\n"
     ))
@@ -224,19 +266,26 @@ def _run_net_rebuild(tmp: Path, status: dict, *, tun_route: bool, tun_link: bool
         "XDG_RUNTIME_DIR": str(runtime),
         "FAKE_STATUS": json.dumps(status),
         "RESTART_MARK": str(restart_mark),
+        "SUSPEND_MARK": str(suspend_mark),
+        "ELAPSED": str(elapsed),
+        # Не ждём DHCP и стабилизации WAN в тестах: сценарий должен
+        # завершаться сразу (кроме теста, где пауза и есть предмет проверки).
+        "OMAVPN_NET_WAN_WAIT": "0",
+        "OMAVPN_NET_SETTLE": str(settle),
         "TMPDIR": str(tmp),
         "LANG": "C.UTF-8",
     }
     done = subprocess.run(
         ["bash", str(NET_REBUILD)], capture_output=True, text=True, env=env, timeout=60
     )
-    return done.returncode, log.read_text("utf-8") if log.exists() else "", restart_mark
+    out = log.read_text("utf-8") if log.exists() else ""
+    return done.returncode, out, restart_mark, suspend_mark
 
 
 def test_net_rebuild_restores_tun_when_singbox_is_dead(tmp_path):
     status = {"running": True, "mode": "tun", "sbox_alive": False,
               "tun_iface": "omavpn0"}
-    rc, _, restarted = _run_net_rebuild(
+    rc, _, restarted, _ = _run_net_rebuild(
         tmp_path, status, tun_route=False, tun_link=False
     )
     assert rc == 0
@@ -246,7 +295,7 @@ def test_net_rebuild_restores_tun_when_singbox_is_dead(tmp_path):
 def test_net_rebuild_does_not_need_tun_in_proxy_mode(tmp_path):
     status = {"running": True, "mode": "proxy", "sbox_alive": False,
               "tun_iface": "omavpn0"}
-    rc, _, restarted = _run_net_rebuild(
+    rc, _, restarted, _ = _run_net_rebuild(
         tmp_path, status, tun_route=False, tun_link=False
     )
     assert rc == 0
@@ -256,11 +305,88 @@ def test_net_rebuild_does_not_need_tun_in_proxy_mode(tmp_path):
 def test_net_rebuild_leaves_healthy_tun_alone(tmp_path):
     status = {"running": True, "mode": "tun", "sbox_alive": True,
               "tun_iface": "omavpn0"}
-    rc, _, restarted = _run_net_rebuild(
+    rc, _, restarted, _ = _run_net_rebuild(
         tmp_path, status, tun_route=True, tun_link=True
     )
     assert rc == 0
     assert not restarted.exists()
+
+
+def test_net_rebuild_network_change_bypasses_anti_flap(tmp_path):
+    """Wi-Fi → Ethernet в пределах минуты — новый WAN, а не повтор события."""
+    status = {"running": True, "mode": "tun", "sbox_alive": True,
+              "tun_iface": "omavpn0"}
+    rc, _, restarted, _ = _run_net_rebuild(
+        tmp_path, status, tun_route=True, tun_link=True, socks="000",
+        wan_dev="wlan0",
+    )
+    assert rc == 0 and restarted.is_file()
+    rc, log, _, _ = _run_net_rebuild(
+        tmp_path, status, tun_route=True, tun_link=True, socks="000",
+        wan_dev="enu1c2",
+    )
+    assert rc == 0
+    assert "WAN сменился" in log
+    assert "пропуск" not in log
+    assert log.count("omavpn restart: код") == 2
+
+
+def test_net_rebuild_waits_settle_before_reading_wan(tmp_path):
+    """NM присылает up раньше policy: worker должен дождаться нового default."""
+    status = {"running": True, "mode": "tun", "sbox_alive": True,
+              "tun_iface": "omavpn0"}
+    runtime = tmp_path / "run"
+    runtime.mkdir(parents=True, exist_ok=True)
+    (runtime / "omavpn-net.wan").write_text("wlan0", encoding="utf-8")
+    (runtime / "omavpn-net.last").write_text(str(int(time.time())), encoding="utf-8")
+
+    rc, log, restarted, _ = _run_net_rebuild(
+        tmp_path, status, tun_route=True, tun_link=True,
+        wan_dev="enu1c2", wan_first="wlan0", wan_switch_at=5, settle=8,
+    )
+    assert rc == 0
+    assert "WAN сменился (wlan0 → enu1c2)" in log
+    assert "пропуск" not in log
+    assert not restarted.exists(), "здоровый TUN после handover не перезапускаем"
+
+
+def test_net_rebuild_same_wan_still_rate_limited(tmp_path):
+    status = {"running": True, "mode": "tun", "sbox_alive": True,
+              "tun_iface": "omavpn0"}
+    _run_net_rebuild(tmp_path, status, tun_route=True, tun_link=True,
+                     socks="000", wan_dev="wlan0")
+    rc, log, _, _ = _run_net_rebuild(
+        tmp_path, status, tun_route=True, tun_link=True, socks="000",
+        wan_dev="wlan0",
+    )
+    assert rc == 0
+    assert "пропуск" in log
+    assert log.count("omavpn restart: код") == 1
+
+
+def test_net_rebuild_suspends_tun_when_only_own_default_exists(tmp_path):
+    """Default через omavpn0 — не WAN: TUN снимаем, сессию не закрываем."""
+    status = {"running": True, "mode": "tun", "sbox_alive": True,
+              "tun_iface": "omavpn0"}
+    rc, log, restarted, suspended = _run_net_rebuild(
+        tmp_path, status, tun_route=True, tun_link=True, wan_route=False
+    )
+    assert rc == 0
+    assert suspended.is_file(), "TUN без физического WAN оставлен поднятым"
+    assert not restarted.exists(), "нельзя перезапускать VPN без WAN"
+    assert "снимаю TUN" in log
+
+
+def test_net_rebuild_does_not_touch_vpn_when_wan_missing_and_tun_down(tmp_path):
+    status = {"running": False, "mode": "tun", "sbox_alive": False,
+              "tun_iface": "omavpn0"}
+    rc, log, restarted, suspended = _run_net_rebuild(
+        tmp_path, status, tun_route=False, tun_link=False, wan_route=False
+    )
+    assert rc == 0
+    assert not restarted.exists()
+    assert not suspended.exists()
+    assert "VPN не запущен" in log
 
 
 # --------------------------------------------------------------------------- #
