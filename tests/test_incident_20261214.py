@@ -311,3 +311,118 @@ def test_invalidate_health_forces_recheck():
     fake._last_health = 12345.0
     fake.invalidate_health()
     assert fake._last_health == 0.0
+
+
+# --------------------------------------------------------------------------- #
+# 8. Неудачный сон — не пробуждение
+# --------------------------------------------------------------------------- #
+#
+# apple-dcp на Asahi отказывает в power transition (-16/EBUSY) при подключённом
+# доке, и systemd повторяет попытку каждые ~30 с. Каждая попытка дёргала NM,
+# пересобирала TUN и перезапускала автоподбор. 14.12.2026: 401 попытка за 4.5
+# часа, 772 перезапуска стратегии — до перезагрузки и переустановки.
+
+
+def _run_sleep_hook(tmp_path: Path, phase: str, uptime: str) -> None:
+    (tmp_path / "uptime").write_text(uptime, encoding="utf-8")
+    env = dict(os.environ)
+    env.update(
+        {
+            "OMAVPN_SLEEP_DIR": str(tmp_path),
+            "OMAVPN_UPTIME_FILE": str(tmp_path / "uptime"),
+            "OMAVPN_NET_HOOK": str(tmp_path / "hook"),
+        }
+    )
+    subprocess.run(
+        [BASH, str(REPO / "system/omavpn-net-sleep"), phase, "suspend"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=True,
+    )
+
+
+@pytest.fixture
+def sleep_hook(tmp_path):
+    hook = tmp_path / "hook"
+    hook.write_text(f'#!/bin/bash\nprintf "%s\\n" "$*" >>"{tmp_path}/called"\n')
+    hook.chmod(0o755)
+    return tmp_path
+
+
+def test_sleep_hook_skips_failed_suspend(sleep_hook):
+    _run_sleep_hook(sleep_hook, "pre", "1000.00 2000.00")
+    assert (sleep_hook / "omavpn-sleep.pre").exists()
+    _run_sleep_hook(sleep_hook, "post", "1002.00 2000.00")
+    assert not (sleep_hook / "called").exists(), "сеть трогать нельзя: сна не было"
+    assert (sleep_hook / "omavpn-sleep.failed").exists()
+    assert not (sleep_hook / "omavpn-sleep.pre").exists()
+
+
+def test_sleep_hook_runs_after_real_sleep(sleep_hook):
+    _run_sleep_hook(sleep_hook, "pre", "1000.00 2000.00")
+    _run_sleep_hook(sleep_hook, "post", "1300.00 2400.00")
+    called = sleep_hook / "called"
+    for _ in range(50):
+        if called.exists():
+            break
+        import time
+
+        time.sleep(0.02)
+    assert called.exists(), "после настоящего сна пересборка должна запуститься"
+    assert called.read_text().startswith("post")
+
+
+def _nm_hook_script(tmp_path: Path) -> Path:
+    text = (REPO / "system/95-omavpn-net").read_text(encoding="utf-8")
+    text = text.replace("@USER@", "lhd").replace("@UID@", "1000")
+    script = tmp_path / "95-omavpn-net"
+    script.write_text(text, encoding="utf-8")
+    script.chmod(0o755)
+    return script
+
+
+def _nm_hook_env(tmp_path: Path) -> dict:
+    stub = tmp_path / "stubbin"
+    stub.mkdir(exist_ok=True)
+    (stub / "runuser").write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" >>"{tmp_path}/calls"\n')
+    (stub / "runuser").chmod(0o755)
+    env = dict(os.environ)
+    env.update(
+        {
+            "OMAVPN_SLEEP_DIR": str(tmp_path),
+            "PATH": f"{stub}:{env.get('PATH', '')}",
+        }
+    )
+    return env
+
+
+def test_nm_hook_ignores_events_during_suspend_attempt(tmp_path):
+    script = _nm_hook_script(tmp_path)
+    env = _nm_hook_env(tmp_path)
+    (tmp_path / "omavpn-sleep.pre").write_text("1000", encoding="utf-8")
+    subprocess.run([BASH, str(script), "wlan0", "up"], env=env, timeout=10, check=True)
+    assert not (tmp_path / "calls").exists(), (
+        "событие NM посреди попытки сна не должно запускать пересборку"
+    )
+
+
+def test_nm_hook_ignores_events_right_after_failed_suspend(tmp_path):
+    script = _nm_hook_script(tmp_path)
+    env = _nm_hook_env(tmp_path)
+    (tmp_path / "omavpn-sleep.failed").write_text("x", encoding="utf-8")  # mtime = сейчас
+    subprocess.run([BASH, str(script), "wlan0", "up"], env=env, timeout=10, check=True)
+    assert not (tmp_path / "calls").exists()
+
+
+def test_nm_hook_runs_after_stale_failure(tmp_path):
+    script = _nm_hook_script(tmp_path)
+    env = _nm_hook_env(tmp_path)
+    failed = tmp_path / "omavpn-sleep.failed"
+    failed.write_text("x", encoding="utf-8")
+    old = __import__("time").time() - 60
+    os.utime(failed, (old, old))
+    subprocess.run([BASH, str(script), "wlan0", "up"], env=env, timeout=10, check=True)
+    assert (tmp_path / "calls").exists(), "старый провал сна не должен блокировать сеть"
+

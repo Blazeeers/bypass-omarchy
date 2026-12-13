@@ -261,6 +261,18 @@ write_file "$NM_DIR/90-zapret2-strategy" 755 <<'EOF'
 # адреса только перевязывают WAN, без сканирования.
 mark=/run/omavpn-zapret2.dispatcher
 now="$(date +%s)"
+# Провалившаяся попытка сна (apple-dcp -16 при подключённом доке) не должна
+# запускать перебор: NetworkManager в это время снимает и поднимает сеть, но
+# это не пробуждение. 14.12.2026 такие события за 4.5 часа дали 401 «сон» и
+# 772 перезапуска стратегии, каждый — с SIGTERM идущему перебору.
+if [ -e /run/omavpn-sleep.pre ]; then exit 0; fi
+if [ -e /run/omavpn-sleep.failed ]; then
+  failed_at="$(stat -c %Y /run/omavpn-sleep.failed 2>/dev/null || echo 0)"
+  case "$failed_at" in ''|*[!0-9]*) failed_at=0 ;; esac
+  if [ "$failed_at" -gt 0 ] && [ $((now - failed_at)) -lt 15 ]; then
+    exit 0
+  fi
+fi
 if [ "${2:-}" = up ]; then
   /usr/local/bin/zapret2-strategy physical "${1:-}" || exit 0
   if systemctl is-active --quiet zapret2-strategy.service; then exit 0; fi
