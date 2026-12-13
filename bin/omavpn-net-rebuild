@@ -52,6 +52,16 @@ SETTLE="${OMAVPN_NET_SETTLE:-8}"
 case "$SETTLE" in ''|*[!0-9]*) SETTLE=8 ;; esac
 SETTLE=$((10#$SETTLE))
 [ "$SETTLE" -gt 15 ] && SETTLE=15
+# Пауза между попытками restart, когда ctrl.lock занят чужим процессом
+# (аудит маршрутов, guard, heal). На загрузке пересборка TUN стартует вместе с
+# ними, и раньше первый же отказ «занято» уходил в fail-open: TUN снимался, а
+# VPN оставался выключенным до следующего события сети (инцидент 14.12.2026).
+RESTART_LOCK_WAIT="${OMAVPN_NET_LOCK_WAIT:-5}"
+case "$RESTART_LOCK_WAIT" in ''|*[!0-9]*) RESTART_LOCK_WAIT=5 ;; esac
+RESTART_LOCK_WAIT=$((10#$RESTART_LOCK_WAIT))
+RESTART_LOCK_TRIES="${OMAVPN_NET_LOCK_TRIES:-6}"
+case "$RESTART_LOCK_TRIES" in ''|*[!0-9]*) RESTART_LOCK_TRIES=6 ;; esac
+RESTART_LOCK_TRIES=$((10#$RESTART_LOCK_TRIES))
 # Рабочий CLI — пользовательский: его обновляет панель. Root-копия — fallback
 # для установок, где пользовательского бинарника нет.
 OMAVPN="$BASE/.local/bin/omavpn"
@@ -400,22 +410,41 @@ restart_args=(restart)
 [ -n "$session_node" ] && restart_args+=(--expect-node "$session_node")
 [ -n "$session_mode" ] && restart_args+=(--expect-mode "$session_mode")
 out_file="$RUNTIME/omavpn-net.restart.out"
-# `omavpn restart` может идти минуты. Без ограничения oneshot упрётся в
-# TimeoutStartSec юнита: systemd убьёт worker, trap погасит ребёнка, и fail-open
-# ниже не выполнится — останется мёртвый TUN. Поэтому restart идёт под
-# `timeout`: при 124/137 управление возвращается сюда и fail-open успевает.
-# Без `--foreground` timeout сигналит контролируемому процессу (и может
-# зацепить его группу), но демоны туннеля живы, потому что spawn() в bin/omavpn
-# запускает их с start_new_session=True — они в собственной сессии.
-timeout --kill-after=5 "$RESTART_TIMEOUT" "$OMAVPN" "${restart_args[@]}" >"$out_file" 2>&1 &
-CHILD_PID=$!
-wait "$CHILD_PID"
-rc=$?
-CHILD_PID=""
-out=$(cat "$out_file" 2>/dev/null || true)
-if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
-  log "restart не уложился в ${RESTART_TIMEOUT} с — считаю неудачей и снимаю TUN (fail-open)"
-fi
+restart_try=0
+while : ; do
+  restart_try=$((restart_try + 1))
+  # `omavpn restart` может идти минуты. Без ограничения oneshot упрётся в
+  # TimeoutStartSec юнита: systemd убьёт worker, trap погасит ребёнка, и fail-open
+  # ниже не выполнится — останется мёртвый TUN. Поэтому restart идёт под
+  # `timeout`: при 124/137 управление возвращается сюда и fail-open успевает.
+  # Без `--foreground` timeout сигналит контролируемому процессу (и может
+  # зацепить его группу), но демоны туннеля живы, потому что spawn() в bin/omavpn
+  # запускает их с start_new_session=True — они в собственной сессии.
+  timeout --kill-after=5 "$RESTART_TIMEOUT" "$OMAVPN" "${restart_args[@]}" >"$out_file" 2>&1 &
+  CHILD_PID=$!
+  wait "$CHILD_PID"
+  rc=$?
+  CHILD_PID=""
+  out=$(cat "$out_file" 2>/dev/null || true)
+  if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+    log "restart не уложился в ${RESTART_TIMEOUT} с — считаю неудачей и снимаю TUN (fail-open)"
+  fi
+  # Занятый ctrl.lock — не приговор: аудит/guard держат его десятки секунд.
+  # Повторяем, но не бесконечно и с уважением к ручному off. Таймаут (124/137)
+  # не повторяем: это не «занято», а уже отработавший бюджет restart'а.
+  if [ "$rc" -eq 0 ] || [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ] \
+     || [[ "$out" != *"другой процесс управляет VPN"* ]] \
+     || [ "$restart_try" -ge "$RESTART_LOCK_TRIES" ]; then
+    break
+  fi
+  log "restart: лок занят ($restart_try/$RESTART_LOCK_TRIES) — жду ${RESTART_LOCK_WAIT} с"
+  sleep "$RESTART_LOCK_WAIT"
+  session_mid=$(jq -r '.state // empty' "$SESSION" 2>/dev/null || true)
+  if [ "$session_mid" = "off" ]; then
+    log "VPN выключили во время ожидания лока — не перезапускаю"
+    exit 0
+  fi
+done
 log "omavpn restart: код $rc${out:+ — $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-200)}"
 if [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ] && [ "$rc" -ne 137 ] \
     && [[ "$out" == *"старт отменён"* ]]; then

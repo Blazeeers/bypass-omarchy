@@ -252,17 +252,35 @@ say "NM dispatcher: $NM_DIR/90-zapret2-strategy"
 write_file "$NM_DIR/90-zapret2-strategy" 755 <<'EOF'
 #!/bin/sh
 # Managed by omavpn zapret2
+#
+# Одно и то же «up» приходит от NetworkManager пачками (переподключение Wi-Fi,
+# DHCP, смена адреса). Полный перебор на каждое событие держал обход
+# выключенным по 10–20 минут и нередко оставлял его выключенным — на этом сгорел
+# день 14.12.2026. Поэтому: «up» того же интерфейса в пределах двух минут, а
+# также «up» во время уже идущего перебора перебор не запускают; «down» и смена
+# адреса только перевязывают WAN, без сканирования.
+mark=/run/omavpn-zapret2.dispatcher
+now="$(date +%s)"
+if [ "${2:-}" = up ]; then
+  /usr/local/bin/zapret2-strategy physical "${1:-}" || exit 0
+  if systemctl is-active --quiet zapret2-strategy.service; then exit 0; fi
+  last_iface=""; last_at=0
+  [ -r "$mark" ] && read -r last_iface last_at <"$mark" 2>/dev/null
+  case "$last_at" in ''|*[!0-9]*) last_at=0 ;; esac
+  if [ "$last_iface" = "${1:-}" ] && [ $((now - last_at)) -lt 120 ]; then
+    exit 0
+  fi
+  printf '%s %s\n' "${1:-}" "$now" >"$mark" 2>/dev/null || true
+  # restart, а не start: start для активного юнита — no-op, и новый WAN остался
+  # бы без подбора до таймера.
+  systemctl restart --no-block zapret2-strategy.service
+  exit 0
+fi
 case "${2:-}" in
-  up)
-    /usr/local/bin/zapret2-strategy physical "${1:-}" || exit 0
-    # Новая физическая сеть: прежний перебор уже неактуален. restart, а не
-    # start: start для активного юнита — no-op, и новый WAN остался бы без
-    # подбора до таймера.
-    systemctl restart --no-block zapret2-strategy.service ;;
   down|dhcp4-change|dhcp6-change)
-    /usr/local/bin/zapret2-strategy physical "${1:-}" || exit 0
-    systemctl start --no-block zapret2-strategy.service ;;
-  connectivity-change) ;;
+    # Перебор без сети бессмысленен: blockcheck упадёт, а сервис останется
+    # выключенным. Перевязываем только WAN; подбор сделает следующий «up».
+    /usr/local/bin/zapret2-strategy physical "${1:-}" || exit 0 ;;
   *) exit 0 ;;
 esac
 EOF

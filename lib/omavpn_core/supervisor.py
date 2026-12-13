@@ -1340,6 +1340,17 @@ class Supervisor:
             self._pending_health = None
         return pending
 
+    def invalidate_health(self) -> None:
+        """Пересчитать health на ближайшем тике, не дожидаясь интервала.
+
+        Действия пользователя (vpn.on/off/restart, zapret.start/stop) меняют
+        картину мгновенно, а отчёт health живёт до 10 минут. Из-за этого панель
+        писала «VPN выключен» уже после включения, а «zapret2 1.0.8» — после
+        обновления (инцидент 14.12.2026).
+        """
+        with self._lock:
+            self._last_health = 0.0
+
     # --- безопасные обёртки ----------------------------------------------
     def _safe_collect(self, settings: dict, *, health: bool) -> dict | None:
         try:
