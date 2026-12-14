@@ -699,7 +699,7 @@ if [ -f "$HERE/bin/omavpn-agent" ] && [ -d "$HERE/lib/omavpn_core" ] \
     warn "Уберите симлинк/файл вручную и повторите install.sh."
     exit 1
   fi
-  for target in "$LOCAL_BIN/omavpn-agent" "$LOCAL_BIN/omavpnctl"; do
+  for target in "$LOCAL_BIN/omavpn-agent" "$LOCAL_BIN/omavpnctl" "$LOCAL_BIN/omavpn-profile"; do
     if [ -L "$target" ] || { [ -e "$target" ] && [ ! -f "$target" ]; }; then
       warn "$target — симлинк или не обычный файл. Runtime не трогаю."
       exit 1
@@ -851,7 +851,8 @@ if [ -f "$HERE/bin/omavpn-agent" ] && [ -d "$HERE/lib/omavpn_core" ] \
     exit 1
   fi
   if ! install -m 0755 "$HERE/bin/omavpn-agent" "$STAGE_BIN/omavpn-agent" \
-     || ! install -m 0755 "$HERE/bin/omavpnctl" "$STAGE_BIN/omavpnctl"; then
+     || ! install -m 0755 "$HERE/bin/omavpnctl" "$STAGE_BIN/omavpnctl" \
+     || ! install -m 0755 "$HERE/bin/omavpn-profile" "$STAGE_BIN/omavpn-profile"; then
     tx_cleanup
     warn "Не удалось подготовить staging CLI — ничего не изменено."
     exit 1
@@ -872,6 +873,8 @@ if [ -f "$HERE/bin/omavpn-agent" ] && [ -d "$HERE/lib/omavpn_core" ] \
     || tx_fail "Установка omavpn-agent не удалась."
   commit_step "$STAGE_BIN/omavpnctl" "$LOCAL_BIN/omavpnctl" \
     || tx_fail "Установка omavpnctl не удалась."
+  commit_step "$STAGE_BIN/omavpn-profile" "$LOCAL_BIN/omavpn-profile" \
+    || tx_fail "Установка omavpn-profile не удалась."
   if [ "$UNIT_ACTION" = "install" ]; then
     commit_step "$STAGE_UNIT/omavpn-agent.service" "$AGENT_UNIT" \
       || tx_fail "Установка omavpn-agent.service не удалась."

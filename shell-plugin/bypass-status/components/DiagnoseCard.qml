@@ -39,6 +39,22 @@ Rectangle {
   property string notice: ""
   property string failText: ""
 
+  Connections {
+    target: Backend
+
+    function onRevChanged() {
+      if (root.busyAction === "") {
+        root.failText = ""
+        root.notice = ""
+      }
+    }
+
+    function onConnectedChanged() {
+      if (Backend.connected === true && root.busyAction === "")
+        root.failText = ""
+    }
+  }
+
   readonly property string fontFamily: Style.font.family
   readonly property color dim: Qt.darker(root.foreground, 1.55)
   readonly property color cardFill: Qt.rgba(root.foreground.r, root.foreground.g,

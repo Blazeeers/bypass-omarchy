@@ -258,6 +258,9 @@ omavpn-telegram               # поставить Telegram и подключи�
 omavpn-telegram --check       # только состояние Telegram и моста
 omavpn --json status          # всё состояние в JSON
 omavpnctl status              # снимок от агента (для панели)
+./omavpn-profile --label before-wifi  # профиль из checkout: работает без установки и сети
+omavpn-profile --label before-wifi   # после install.sh — из ~/.local/bin
+omavpnctl profile             # то же через omavpnctl
 ```
 
 ---
@@ -278,6 +281,11 @@ omavpnctl restart-agent       # перезапустить только аген
 Что можно и чего нельзя — [docs/support/contract.json](docs/support/contract.json); пошаговая установка —
 [docs/support/setup.md](docs/support/setup.md), разбор аварий — [docs/support/runbook.md](docs/support/runbook.md). Подписка,
 ключи и токены в отчёт не попадают.
+
+Когда состояние может исчезнуть (переключение Ethernet ↔ Wi‑Fi, сон, перезапуск агента), сначала снимите полный локальный профиль:
+`./omavpn-profile --label before-wifi` (прямо из корня репозитория, без установки и интернета), `omavpn-profile --label before-wifi`
+или `omavpnctl profile --label before-wifi`. Профиль ляжет в
+`~/.local/state/omavpn/profiles/<время>-<метка>/` и `.tar.gz` рядом; он не требует агента и сети, секреты не читает и маскирует.
 
 </details>
 

@@ -147,3 +147,32 @@ def test_fallback_watch_waits_at_least_five_seconds_before_retry(qml, tmp_path):
     assert len(launches) == 2, f"expected initial launch and one retry, got {launches}"
     # Allow small fork/exec scheduling variation; retry ticks are 1500 ms apart.
     assert launches[1] - launches[0] >= 4900, launches
+
+
+def test_state_accepts_fresh_snapshot_after_rev_reset_and_marks_stale(qml, tmp_path):
+    result = qml("""
+        property int step: 0
+        Timer {
+            interval: 40; repeat: true; running: true
+            onTriggered: {
+                if (step === 0) {
+                    backend._applyState({ rev: 10, updated: 100, mark: "first" }, 10)
+                    step = 1
+                } else if (step === 1) {
+                    backend._applyState({ rev: 5, updated: 200, mark: "reset" }, 5)
+                    step = 2
+                } else if (step === 2) {
+                    backend._applyState({ rev: 4, updated: 150, mark: "old" }, 4)
+                    var fresh = backend.snapshotStale
+                    backend._snapshotAt = Date.now() - 60000
+                    backend._clockTick += 1
+                    console.log("STATE", backend.rev, backend.snapshot.mark,
+                                fresh, backend.snapshotStale)
+                    Qt.quit()
+                }
+            }
+        }
+        Timer { interval: 5000; running: true; onTriggered: Qt.quit() }
+    """)
+    assert result.returncode == 0, result.stdout
+    assert "STATE 5 reset false true" in result.stdout, result.stdout

@@ -86,3 +86,35 @@ def test_unknown_event_type_rejected():
     bus = EventBus()
     with pytest.raises(ValueError):
         bus.emit({"type": "teleport"})
+
+
+def test_state_burst_delivers_latest_trailing_state():
+    """Последний state из серии быстрых изменений не теряется на дросселе."""
+    now = [0.0]
+    bus = EventBus(clock=lambda: now[0])
+    events: queue.Queue = queue.Queue()
+    bus.subscribe(events_queue=events)
+
+    assert bus.emit(state_event(snapshot(1))) == 1
+    now[0] = 0.2
+    assert bus.emit(state_event(snapshot(2))) == 0  # отложен
+    now[0] = 0.23
+    assert bus.emit(state_event(snapshot(3))) == 0  # заменил pending
+    now[0] = 0.4
+    assert bus.emit({"type": "traffic", "rx": 1}) == 2  # pending + traffic
+
+    delivered = [events.get_nowait() for _ in range(events.qsize())]
+    assert [event.get("rev") for event in delivered if event["type"] == "state"] == [1, 3]
+    assert delivered[-1]["type"] == "traffic"
+
+
+def test_state_throttle_flushes_latest_without_next_event():
+    """На реальных часах хвостовой state доставляется таймером, а не теряется."""
+    bus = EventBus(state_throttle=0.05)
+    events: queue.Queue = queue.Queue()
+    bus.subscribe(events_queue=events)
+
+    assert bus.emit(state_event(snapshot(1))) == 1
+    assert bus.emit(state_event(snapshot(2))) == 0
+    assert events.get(timeout=1)["rev"] == 1
+    assert events.get(timeout=1)["rev"] == 2

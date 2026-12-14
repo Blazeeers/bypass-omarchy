@@ -62,8 +62,23 @@ Item {
     target: Backend
 
     function onConnectedChanged() {
-      if (Backend.connected && !root.preview && root.presets.length === 0) root.load()
+      if (!Backend.connected || root.preview) return
+      root.clearTransportNotice()
+      if (root.presets.length === 0) root.load()
     }
+
+    function onRevChanged() {
+      if (!root.preview) root.clearTransportNotice()
+    }
+  }
+
+  function clearTransportNotice() {
+    var text = String(root.notice || "")
+    if (text.indexOf("агент недоступен") === 0
+        || text.indexOf("сокет агента недоступен") === 0
+        || text.indexOf("агент не ответил") === 0
+        || text.indexOf("соединение с агентом потеряно") === 0)
+      root.notice = ""
   }
 
   function load() {
