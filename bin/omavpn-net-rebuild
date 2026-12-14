@@ -430,14 +430,24 @@ while : ; do
     log "restart не уложился в ${RESTART_TIMEOUT} с — считаю неудачей и снимаю TUN (fail-open)"
   fi
   # Занятый ctrl.lock — не приговор: аудит/guard держат его десятки секунд.
-  # Повторяем, но не бесконечно и с уважением к ручному off. Таймаут (124/137)
-  # не повторяем: это не «занято», а уже отработавший бюджет restart'а.
+  # Пустой старт сразу после смены WAN тоже: sing-box ещё не привязался к новой
+  # сети, проба «трафик через TUN не идёт» валит попытку, а со следующей она
+  # проходит. Раньше такой отказ уходил в fail-open с первого раза, и пока
+  # Ethernet был подключён, VPN не поднимался вообще (14.12.2026, 03:35–03:43).
+  # Между попытками TUN снят, поэтому прямой интернет работает.
+  # Таймаут (124/137) не повторяем: бюджет restart'а уже израсходован.
+  retryable=0
+  case "$out" in
+    *"другой процесс управляет VPN"*) retryable=1 ;;
+    *"TUN поднят, но трафик через него не идёт"*) retryable=1 ;;
+    *"missing default interface"*) retryable=1 ;;
+  esac
   if [ "$rc" -eq 0 ] || [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ] \
-     || [[ "$out" != *"другой процесс управляет VPN"* ]] \
+     || [ "$retryable" -eq 0 ] \
      || [ "$restart_try" -ge "$RESTART_LOCK_TRIES" ]; then
     break
   fi
-  log "restart: лок занят ($restart_try/$RESTART_LOCK_TRIES) — жду ${RESTART_LOCK_WAIT} с"
+  log "restart: переходный отказ ($restart_try/$RESTART_LOCK_TRIES) — жду ${RESTART_LOCK_WAIT} с"
   sleep "$RESTART_LOCK_WAIT"
   session_mid=$(jq -r '.state // empty' "$SESSION" 2>/dev/null || true)
   if [ "$session_mid" = "off" ]; then

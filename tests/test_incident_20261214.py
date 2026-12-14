@@ -206,7 +206,10 @@ case "$*" in
     n=$((n + 1))
     echo "$n" > "$AUDIT_DIR/restarts"
     if [ "$n" -le 2 ]; then
-      echo 'omavpn: другой процесс управляет VPN (перезапуск, аудит маршрутов или heal) — повторите через несколько секунд' >&2
+      case "${AUDIT_RESTART_FAIL:-lock}" in
+        traffic) echo 'omavpn: TUN поднят, но трафик через него не идёт: probe' >&2 ;;
+        *) echo 'omavpn: другой процесс управляет VPN (перезапуск, аудит маршрутов или heal) — повторите через несколько секунд' >&2 ;;
+      esac
       exit 1
     fi
     exit 0 ;;
@@ -236,6 +239,18 @@ def test_rebuild_retries_when_ctrl_lock_is_busy(rebuild):
     actions = tmp_path / "actions"
     text = actions.read_text() if actions.exists() else ""
     assert "suspend" not in text, "fail-open при занятом локе — причина инцидента"
+
+
+def test_rebuild_retries_when_tunnel_has_no_traffic_yet(rebuild, monkeypatch):
+    """Смена WAN: sing-box ещё не привязался к новой сети — это не «VPN мёртв»."""
+    monkeypatch.setenv("AUDIT_RESTART_FAIL", "traffic")
+    tmp_path, run = rebuild
+    run()
+    restarts = int((tmp_path / "restarts").read_text())
+    assert restarts == 3, "переходный отказ «трафик через TUN не идёт» надо повторить"
+    actions = tmp_path / "actions"
+    text = actions.read_text() if actions.exists() else ""
+    assert "suspend" not in text, "fail-open с первой попытки оставлял VPN выключенным"
 
 
 # --------------------------------------------------------------------------- #
