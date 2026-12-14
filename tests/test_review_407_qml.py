@@ -114,3 +114,22 @@ def test_settings_export_can_include_subscription_behind_toggle():
     assert "property bool transferSecrets" in text
     # Тумблер включён по умолчанию не должен быть: это ключ доступа.
     assert "property bool transferSecrets: false" in text
+
+
+def test_networkmap_has_outside_tun_lane_above_direct():
+    text = _text("components/NetworkMap.qml")
+    outside = text.index('pathName: "outside"')
+    direct = text.index('pathName: "direct"')
+    assert outside < direct, "ветка «вне TUN» должна быть над «Прямо»"
+    assert 'title: "Вне TUN"' in text
+    assert 'chipLabel: "Вне TUN"' in text
+    assert "root.outsideOn" in text
+    assert 'p: "outside", t: "вне TUN"' in text
+    assert 'if (intended === "outside") return "outside"' in text
+    assert "direct_outside_tun.txt" in text
+
+
+def test_traffic_page_knows_outside_path():
+    text = _text("pages/TrafficPage.qml")
+    assert 'if (text === "outside") return "outside"' in text
+    assert 'if (path === "outside") return "напрямую вне TUN"' in text

@@ -28,8 +28,9 @@ def test_nodes_and_edges_shape():
     result = build_map(_state(), {"youtube_via_vpn": True})
 
     ids = [node["id"] for node in result["nodes"]]
-    assert ids == ["wan", "tun", "direct", "dpi", "vpn"]
+    assert ids == ["wan", "outside", "tun", "direct", "dpi", "vpn"]
     assert {"from": "tun", "to": "vpn"} in result["edges"]
+    assert {"from": "wan", "to": "outside"} in result["edges"]
     assert result["vpn_on"] is True
     assert result["zapret_active"] is True
 
@@ -860,3 +861,85 @@ def test_foreign_akamaihd_domain_is_not_steam():
     steam = _target(result, "svc:steam")
     assert steam["domains"] == ["steamcommunity-a.akamaihd.net"]
     assert _target(result, "dom:akamaihd.net")["label"] == "eaassets-a.akamaihd.net"
+
+
+# --- критичные сервисы вне TUN ------------------------------------------
+
+def test_outside_tun_gets_separate_path_and_not_duplicated_direct():
+    state = _state(
+        routes={
+            "entries": [
+                {"domain": "deepseek.com", "path": "direct", "source": "always"},
+                {"domain": "deepseek.ai", "path": "direct", "source": "always"},
+                {"domain": "example.org", "path": "direct", "source": "override"},
+            ],
+            "overrides": [],
+            "youtube_path": {},
+            "telegram_path": {},
+            "outside_tun": {
+                "enabled": True,
+                "domains": ["api.deepseek.com", "deepseek.com", "deepseek.ai",
+                            "example.org"],
+                "cidrs": ["203.0.113.0/24"],
+            },
+        }
+    )
+    result = build_map(state, {"youtube_via_vpn": True})
+
+    deepseek = _target(result, "svc:deepseek")
+    assert deepseek["path"] == deepseek["intended"] == "outside"
+    assert deepseek["label"] == "DeepSeek"
+    assert deepseek["count"] == 3
+    assert deepseek["domains"] == ["api.deepseek.com", "deepseek.com", "deepseek.ai"]
+    assert result["paths"]["deepseek.com"]["path"] == "outside"
+
+    # Свой домен из direct_outside_tun.txt — отдельный адресат «вне TUN».
+    custom = _target(result, "dom:example.org")
+    assert custom["path"] == "outside"
+    assert custom["domains"] == ["example.org"]
+    assert result["paths"]["example.org"]["path"] == "outside"
+    # В обычном «Напрямую» этих адресатов больше нет.
+    assert not [t for t in result["targets"]
+                if t["path"] == "direct" and "example.org" in t.get("domains", [])]
+
+    cidr = _target(result, "cidr:203.0.113.0/24")
+    assert cidr["path"] == "outside"
+    assert cidr["label"] == "203.0.113.0/24"
+
+    assert result["outside_tun"] == {
+        "enabled": True,
+        "domains": ["api.deepseek.com", "deepseek.com", "deepseek.ai", "example.org"],
+        "cidrs": ["203.0.113.0/24"],
+    }
+    outside_node = next(n for n in result["nodes"] if n["id"] == "outside")
+    assert outside_node["active"] is True
+
+
+def test_outside_tun_disabled_in_max_mode():
+    state = _state(
+        routes={
+            "entries": [
+                {"domain": "deepseek.com", "path": "proxy", "source": "always"},
+            ],
+            "overrides": [],
+            "youtube_path": {},
+            "telegram_path": {},
+            "outside_tun": {"enabled": True, "domains": ["deepseek.com"],
+                            "cidrs": []},
+        }
+    )
+    result = build_map(state, {"routing_mode": "all", "youtube_via_vpn": False})
+
+    assert result["outside_tun"]["enabled"] is False
+    assert _target(result, "svc:deepseek")["path"] == "vpn"
+    assert not [t for t in result["targets"] if t["path"] == "outside"]
+    outside_node = next(n for n in result["nodes"] if n["id"] == "outside")
+    assert outside_node["active"] is False
+
+
+def test_outside_tun_absent_keeps_old_direct_behaviour():
+    state = _state(routes=_routes(("deepseek.com", "direct")))
+    result = build_map(state, {"youtube_via_vpn": True})
+
+    assert _target(result, "svc:deepseek")["path"] == "direct"
+    assert result["outside_tun"] == {"enabled": False, "domains": [], "cidrs": []}

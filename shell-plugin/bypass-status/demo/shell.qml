@@ -88,6 +88,11 @@ ShellRoot {
     netmap: {
       vpn_on: true, zapret_active: true, tgws_on: true, telegram_via: "tgws",
       vpn_mode: "tun", vpn_server: "Германия · auto", tun_iface: "omavpn0",
+      outside_tun: {
+        enabled: true,
+        domains: ["api.deepseek.com", "deepseek.com", "deepseek.ai"],
+        cidrs: []
+      },
       targets: [
         { id: "youtube", label: "YouTube", path: "vpn", reason: "youtube_via_vpn",
           count: 12, domains: ["googlevideo.com", "youtu.be", "youtube-nocookie.com",
@@ -103,8 +108,9 @@ ShellRoot {
         { id: "svc:yandex", label: "Яндекс", path: "direct", reason: "российский сервис",
           count: 7, domains: ["webdav.yandex.ru", "ya.ru", "yandex-team.ru", "yandex.com",
             "yandex.net", "yandex.ru", "yastatic.net"] },
-        { id: "svc:deepseek", label: "DeepSeek", path: "direct", reason: "российский сервис",
-          count: 2, domains: ["deepseek.ai", "deepseek.com"] },
+        { id: "svc:deepseek", label: "DeepSeek", path: "outside",
+          intended: "outside", reason: "вне TUN: не зависит от VPN",
+          count: 3, domains: ["api.deepseek.com", "deepseek.com", "deepseek.ai"] },
         { id: "svc:tailscale", label: "Tailscale", path: "direct", reason: "свой меш",
           count: 3, domains: ["tailscale.com", "tailscale.io", "ts.net"] },
         { id: "svc:max", label: "MAX", path: "direct", reason: "российский сервис",

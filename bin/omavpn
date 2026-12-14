@@ -436,6 +436,22 @@ DIRECT_DOMAINS_FILE = CONF / "direct_domains.txt"
 # сборке конфига: 20.11.2026 оказалось, что файл существовал, но генератор его
 # не читал, и правки в нём ничего не делали.
 DIRECT_CIDRS_FILE = CONF / "direct_cidrs.txt"
+# Домены и сети, которые выводятся из TUN целиком: не через outbound direct
+# внутри sing-box, а мимо интерфейса omavpn0. Они попадают в
+# route_exclude_address, поэтому идут через физический интерфейс и переживают
+# перезапуски/heal Xray и sing-box (обычный direct внутри TUN рвётся вместе с
+# ними). DeepSeek API критичен для ИИ-агентов (OpenCode) и стабильно работает
+# из РФ напрямую; остальное дополняется файлом direct_outside_tun.txt.
+BUILTIN_OUTSIDE_TUN_DOMAINS = [
+    "api.deepseek.com",
+    "deepseek.com",
+    "deepseek.ai",
+]
+DIRECT_OUTSIDE_TUN_FILE = CONF / "direct_outside_tun.txt"
+# Кэш резолва доменов из direct_outside_tun.txt: route_exclude_address
+# принимает только IP/CIDR, а DNS может отвечать медленно или быть недоступен.
+OUTSIDE_TUN_CACHE = CACHE / "outside_tun_ips.json"
+OUTSIDE_TUN_TTL = 600
 # Процессы, которым нужен прямой выход (Steam Remote Play: клиент соединяется
 # с ПК по IP пира, а внешний адрес Steam проверяет через steamwebhelper —
 # через туннель Steam видит «чужой» IP и отказывается стримить «вне дома»).
@@ -3369,6 +3385,114 @@ def direct_cidrs() -> list:
     return result
 
 
+def _resolve_outside_tun_domain(domain: str) -> list[str]:
+    """IPv4-адреса домена как /32 для route_exclude_address ("" — не вышло)."""
+    try:
+        infos = socket.getaddrinfo(domain, 443, family=socket.AF_INET,
+                                   type=socket.SOCK_STREAM)
+    except (OSError, UnicodeError, ValueError):
+        return []
+    result: set[str] = set()
+    for info in infos:
+        try:
+            ip = ipaddress.ip_address(info[4][0])
+        except (ValueError, IndexError, TypeError):
+            continue
+        if ip.version == 4:
+            result.add(f"{ip}/32")
+    return sorted(result)
+
+
+def outside_tun_entries() -> tuple[list[str], list[str]]:
+    """(домены, CIDR) из BUILTIN_OUTSIDE_TUN_DOMAINS и direct_outside_tun.txt.
+
+    Файл дополняет встроенный список (DeepSeek), а не заменяет его. В строке
+    можно указать домен (в т.ч. ссылку), IP или CIDR; `#` — комментарий.
+    Кривые строки пропускаем с предупреждением: опечатка не должна ронять
+    сборку конфига. Ручной `route set <домен> proxy` сильнее — такой домен из
+    TUN не выводим, иначе proxy-правило sing-box никогда не увидит его пакеты.
+    """
+    domains: list[str] = []
+    for raw in BUILTIN_OUTSIDE_TUN_DOMAINS:
+        dom = norm_domain(str(raw))
+        if dom and dom not in domains:
+            domains.append(dom)
+    cidrs: list[str] = []
+    try:
+        text = DIRECT_OUTSIDE_TUN_FILE.read_text(encoding="utf-8")
+    except (FileNotFoundError, OSError, UnicodeDecodeError):
+        text = ""
+    for line in text.splitlines():
+        line = line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        try:
+            net = ipaddress.ip_network(line, strict=False)
+        except ValueError:
+            raw_dom = _route_domain_input(line)
+            if not valid_domain(raw_dom):
+                warn(f"direct_outside_tun.txt: пропускаю «{line}» — не домен и не адрес")
+                continue
+            dom = norm_domain(raw_dom)
+            if dom not in domains:
+                domains.append(dom)
+        else:
+            text_net = str(net)
+            if text_net not in cidrs:
+                cidrs.append(text_net)
+    forced = proxy_domains()
+    domains = [dom for dom in domains
+               if not any(dom == root or dom.endswith("." + root)
+                          for root in forced)]
+    return domains, cidrs
+
+
+def _outside_tun_cache() -> dict:
+    data = load_json(OUTSIDE_TUN_CACHE, {})
+    domains = data.get("domains") if isinstance(data, dict) else None
+    return domains if isinstance(domains, dict) else {}
+
+
+def outside_tun_cidrs(*, allow_resolve: bool = True,
+                      ttl: int = OUTSIDE_TUN_TTL) -> list[str]:
+    """CIDR для route_exclude_address: IP/CIDR из файла + разрешённые домены.
+
+    Домены резолвятся системным DNS и кэшируются на ttl секунд. Если резолв не
+    удался, остаётся прежний кэш. allow_resolve=False только читает кэш и файл:
+    так build_singbox не ходит в сеть на каждом вызове и в тестах.
+    """
+    domains, cidrs = outside_tun_entries()
+    old = _outside_tun_cache()
+    now = time.time()
+    resolved: dict[str, dict] = {}
+    for dom in domains:
+        prev = old.get(dom) if isinstance(old.get(dom), dict) else {}
+        prev_ips = prev.get("ips") if isinstance(prev.get("ips"), list) else []
+        ips = [str(item) for item in prev_ips if isinstance(item, str)]
+        try:
+            ts = float(prev.get("ts") or 0)
+        except (TypeError, ValueError):
+            ts = 0.0
+        fresh = bool(ips) and ts > 0 and (now - ts) < ttl
+        if not fresh and allow_resolve:
+            found = _resolve_outside_tun_domain(dom)
+            if found:
+                ips, ts = found, now
+        if ips:
+            resolved[dom] = {"ts": ts, "ips": ips}
+    if allow_resolve and resolved != old:
+        try:
+            save_json(OUTSIDE_TUN_CACHE, {"version": 1, "domains": resolved})
+        except OSError as exc:
+            warn(f"не удалось сохранить кэш {OUTSIDE_TUN_CACHE.name}: {exc}")
+    result = list(cidrs)
+    for item in resolved.values():
+        for cidr in item["ips"]:
+            if cidr not in result:
+                result.append(cidr)
+    return result
+
+
 def direct_processes() -> list:
     """Имена процессов из ~/.config/omavpn/direct_processes.txt — мимо туннеля.
 
@@ -3777,8 +3901,15 @@ def build_singbox(profile_index: int, strict: bool, stack: str | None = None,
     # функция включена и файлы уже скачаны (иначе правила просто нет). В
     # «Максимуме» весь трафик и так в туннеле — набор и правила лишние.
     rf_sets, rf_rules = ([], []) if all_mode else refilter_rules()
-    # Адреса серверов подписки и весь tailnet Tailscale не заводим в туннель.
-    exclude = [*ips, *TAILSCALE_CIDRS, *PRIVATE_CIDRS]
+    # Адреса серверов подписки, tailnet Tailscale и критичные сервисы из
+    # direct_outside_tun.txt не заводим в туннель вовсе: route_exclude_address
+    # убирает их из таблицы маршрутов TUN, поэтому рестарты/heal VPN их не рвут.
+    # В «Максимуме» весь трафик обещан в туннель — исключения снимаются.
+    outside_tun = [] if all_mode else outside_tun_cidrs(allow_resolve=False)
+    exclude: list[str] = []
+    for cidr in (*ips, *TAILSCALE_CIDRS, *PRIVATE_CIDRS, *outside_tun):
+        if cidr not in exclude:
+            exclude.append(cidr)
     bypass = [{"ip_cidr": TAILSCALE_CIDRS, "outbound": "direct"}]
     if ips:
         bypass.append({"ip_cidr": ips, "outbound": "direct"})
@@ -4773,6 +4904,9 @@ def _cmd_on_impl(profile_index: int | None, node_index: int | None, mode: str | 
         # и для пост-проверки: маршрут к серверу не должен уходить в TUN.
         endpoints = server_endpoints(profile_index)
         server_ips, _ = endpoints
+        # Обновляем IP-исключения direct_outside_tun.txt до сборки: DNS-резолв
+        # с TTL делается здесь, а build_singbox только читает готовый кэш.
+        outside_tun_cidrs(ttl=0)
         strict_route = _truthy(s.get("strict_route", False))
         sb_cfg = build_singbox(profile_index, strict_route, endpoints=endpoints)
         # Проверка на временной копии ДО записи: рабочий singbox.json не
@@ -5002,6 +5136,9 @@ def _validate_choice(profile_index: int, node_index: int, mode: str, strict: boo
         if err:
             raise RuntimeError(f"конфиг Xray отклонён: {err}")
     if mode == "tun" and SB_BIN.exists():
+        # Резолвим direct_outside_tun.txt так же, как в on: проверочный конфиг
+        # должен совпадать с рабочим.
+        outside_tun_cidrs(ttl=0)
         path = STATE / "check-singbox.json"
         err = ""
         try:
@@ -6539,10 +6676,18 @@ def main(argv: list) -> int:
                 rules = _domain_rules(over, confirmed)
                 rows = route_entries(rules=rules)
                 active_rules = effective_domain_rules(rules)
+                outside_domains, outside_cidrs = outside_tun_entries()
                 suppressed = ([row[0] for path, group in rules
                                if path == "direct" for row in group]
                               if route_final() == "proxy" else [])
                 emit({"ok": True, "file": str(ROUTE_OVERRIDES_FILE),
+                      # Критичный трафик вне TUN (route_exclude_address):
+                      # enabled=False в «Максимуме», где direct-исключений нет.
+                      "outside_tun": {
+                          "enabled": route_final() != "proxy",
+                          "domains": outside_domains,
+                          "cidrs": outside_cidrs,
+                      },
                       "overrides": [{"domain": dom, **ent} for dom, ent in over.items()],
                       "youtube_confirmed": confirmed,
                       # Только действующие правила: direct-группы подавлены

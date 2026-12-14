@@ -2,6 +2,8 @@
 //
 // Читается слева-направо как поток: [Компьютер] -> [маршрут] -> [адресаты].
 // Обычный трафик идёт «Напрямую». Остальные ветки — только для проблемных:
+//   • «Напрямую вне TUN» — критичные сервисы (DeepSeek и direct_outside_tun.txt)
+//     идут мимо omavpn0 через route_exclude_address и не зависят от рестартов VPN;
 //   • «Через обход DPI» (zapret) — маскирует пакеты, но всё равно напрямую;
 //   • «Через VPN» — трафик уходит в VPN-туннель: в режиме «tun» через
 //     интерфейс omavpn0 на VPN-сервер (это и есть TUN), в режиме «proxy» —
@@ -47,6 +49,8 @@ Item {
   readonly property color boxFill: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.05)
   readonly property color tgwsColor: Qt.rgba(0.36, 0.67, 0.92, 1)
   readonly property color directColor: Qt.rgba(0.45, 0.78, 0.5, 1)
+  // «Вне TUN» — свой бирюзовый тон, чтобы отличать от обычного «Прямо» и VPN.
+  readonly property color outsideColor: Qt.rgba(0.35, 0.86, 0.87, 1)
   // DPI — отдельный цвет (фиолетовый), чтобы не путать с VPN (акцент/янтарь).
   readonly property color dpiColor: Qt.rgba(0.66, 0.50, 0.92, 1)
 
@@ -54,6 +58,17 @@ Item {
   readonly property bool vpnOn: root.netmap ? root.netmap.vpn_on === true : false
   readonly property bool zapretOn: root.netmap ? root.netmap.zapret_active === true : false
   readonly property bool tgwsOn: root.netmap ? root.netmap.tgws_on === true : false
+  // Критичные сервисы вне TUN: route_exclude_address, не зависит от VPN.
+  // Старый снапшот без outside_tun — ветки нет (fallback ниже безопасен).
+  readonly property bool outsideOn: {
+    if (!root.netmap) return false
+    var meta = root.netmap.outside_tun
+    if (meta && typeof meta === "object")
+      return meta.enabled === true
+    for (var i = 0; i < root.targets.length; i++)
+      if (String(root.targets[i].path || "") === "outside") return true
+    return false
+  }
   // Мост жив, а проба прямого канала до Telegram не проходит: ветка tg-ws
   // красная и пульсирует, бегущая точка не запускается.
   readonly property bool tgwsBroken: root.tgwsOn && root.netmap
@@ -84,9 +99,10 @@ Item {
   }
 
   function laneActive(i) {
-    if (i === 0) return true
-    if (i === 1) return root.zapretOn
-    if (i === 2) return root.vpnOn
+    if (i === 0) return root.outsideOn
+    if (i === 1) return true
+    if (i === 2) return root.zapretOn
+    if (i === 3) return root.vpnOn
     return root.tgwsOn
   }
   function targetById(id) {
@@ -108,6 +124,7 @@ Item {
 
   function pathColor(p, active) {
     if (!active) return root.dim
+    if (p === "outside") return root.outsideColor
     if (p === "dpi") return root.dpiColor
     if (p === "vpn") return root.accent
     if (p === "tgws") return root.tgwsColor
@@ -117,6 +134,7 @@ Item {
   // Фактический путь: сперва лёгкий инструмент (DPI или свой мост tg-ws),
   // VPN — только если он недоступен; если ничего нет — напрямую.
   function effectivePath(intended, id) {
+    if (intended === "outside") return "outside"
     if (id === "telegram") {
       if (intended === "vpn") return root.vpnOn ? "vpn" : (root.zapretOn ? "dpi" : "direct")
       if (root.tgwsOn) return "tgws"
@@ -223,6 +241,12 @@ Item {
     // «напрямую ↔ VPN», «обход DPI» включается/выключается тумблером ветки.
     // Настройки применяются при следующем on/restart VPN — приписка честная.
     var restart = "; применится при перезапуске VPN"
+    if (String(t.path || "") === "outside"
+        || root.intendedPath(t) === "outside") {
+      root.note = String(t.label || "поток")
+        + ": идёт вне TUN (список direct_outside_tun.txt)"
+      return
+    }
     if (t.id === "youtube") {
       var ytVpn = root.intendedPath(t) !== "vpn"
       root.invoke("youtube.via_vpn", { value: ytVpn },
@@ -324,6 +348,10 @@ Item {
     // Строка домена несёт настоящий домен в label; без точки — это не домен,
     // и route.set такой аргумент не примет.
     var label = String(row.label || "")
+    if (String(row.path || "") === "outside") {
+      root.note = label + ": идёт вне TUN (список direct_outside_tun.txt)"
+      return
+    }
     if (label.indexOf(".") <= 0) {
       root.note = label + ": не домен"
       return
@@ -357,10 +385,15 @@ Item {
     width: root.width
     spacing: 8 * root.s
 
-    Lane { idx: 0; pathName: "direct"; title: "Напрямую"; chipLabel: "Прямо"
+    Lane { idx: 0; pathName: "outside"; title: "Вне TUN"
+           chipLabel: "Вне TUN"
+           chipEnabled: false; tone: root.outsideColor; on: root.outsideOn
+           visible: root.outsideOn
+           sub: "напрямую · не зависит от VPN" }
+    Lane { idx: 1; pathName: "direct"; title: "Напрямую"; chipLabel: "Прямо"
            chipEnabled: false; tone: root.directColor; on: true
            sub: "↓ " + root.fmtRate(root.traffic.rx) + "  ↑ " + root.fmtRate(root.traffic.tx) }
-    Lane { idx: 1; pathName: "dpi"; title: "Обход DPI"
+    Lane { idx: 2; pathName: "dpi"; title: "Обход DPI"
            chipLabel: root.zapretOn ? "Обход вкл" : "Обход выкл"
            tone: root.zapretTuning ? root.tuningColor : root.dpiColor
            pulse: root.zapretTuning; pulseColor: root.tuningColor
@@ -368,7 +401,7 @@ Item {
            sub: root.zapretTuning ? "подбор стратегии…"
                 : (root.zapretOn ? "включён" : "выключен")
            onChipTapped: root.toggleZapret() }
-    Lane { idx: 2; pathName: "vpn"; title: "VPN"
+    Lane { idx: 3; pathName: "vpn"; title: "VPN"
            chipLabel: root.vpnOn ? "VPN вкл" : "VPN выкл"
            tone: root.vpnSelecting ? root.selectColor : root.accent
            pulse: root.vpnSelecting; pulseColor: root.selectColor
@@ -377,7 +410,7 @@ Item {
                 : (root.vpnOn ? (root.vpnMode === "tun" ? "туннель TUN" : "прокси")
                               : "не подключён")
            onChipTapped: root.toggleVpn() }
-    Lane { idx: 3; pathName: "tgws"; title: "tg-ws"
+    Lane { idx: 4; pathName: "tgws"; title: "tg-ws"
            chipLabel: root.tgwsBroken ? "tg-ws сломан"
                       : (root.tgwsOn ? "tg-ws вкл" : "tg-ws выкл")
            // Тревожный тон только по факту пробы; None (неизвестно) — как раньше.
@@ -430,8 +463,9 @@ Item {
     Row {
       spacing: 12 * root.s
       Repeater {
-        model: [ { p: "direct", t: "напрямую" }, { p: "dpi", t: "обход DPI" },
-                 { p: "vpn", t: "VPN" }, { p: "tgws", t: "tg-ws" } ]
+        model: [ { p: "outside", t: "вне TUN" }, { p: "direct", t: "напрямую" },
+                 { p: "dpi", t: "обход DPI" }, { p: "vpn", t: "VPN" },
+                 { p: "tgws", t: "tg-ws" } ]
         delegate: Row {
           required property var modelData
           spacing: 5 * root.s

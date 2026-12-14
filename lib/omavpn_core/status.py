@@ -357,10 +357,18 @@ def _routes_section(raw: dict, status: dict) -> dict:
         if isinstance(item, dict) and item.get("domain")
     ]
     direct_count = len({entry["domain"] for entry in entries if entry["path"] == "direct"})
+    outside_raw = _dict(raw.get("outside_tun"))
     return {
         "overrides": overrides,
         "entries": entries,
         "direct_count": direct_count,
+        # Трафик вне TUN (route_exclude_address): домены/CIDR и активность
+        # списка (в «Максимуме» выключен). QML рисует по нему отдельную ветку.
+        "outside_tun": {
+            "enabled": bool(outside_raw.get("enabled", False)),
+            "domains": [_str(x) for x in _list(outside_raw.get("domains")) if x],
+            "cidrs": [_str(x) for x in _list(outside_raw.get("cidrs")) if x],
+        },
         "always_direct": [_str(x) for x in _list(raw.get("always_direct")) if x],
         "always_proxy": [_str(x) for x in _list(raw.get("always_proxy")) if x],
         # Пути YouTube/Telegram — уже вычислены CLI без сети (по правилам/флагам).
