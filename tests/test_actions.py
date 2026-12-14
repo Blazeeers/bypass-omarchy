@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from omavpn_core import actions, paths, state as state_mod, vpn
+from omavpn_core import actions, paths, state as state_mod, vpn, zapret2
 
 
 class FakeOmavpn:
@@ -468,3 +468,91 @@ def test_zapret_unit_falls_back_to_zapret1(monkeypatch):
     # в тестовом окружении юнита zapret2 нет — откат на zapret1
     monkeypatch.setattr(actions.os.path, "exists", lambda p: False)
     assert actions._zapret_unit() == "zapret.service"
+
+
+# --- zapret.start сам доводит отложенную установку zapret2 -----------------
+
+def _pending_zapret2(sandbox, tmp_path, monkeypatch, cache):
+    monkeypatch.setenv("OMAVPN_ZAPRET_UNIT", actions.ZAPRET2_UNIT)
+    z2dir = zapret2.dir(sandbox)
+    z2dir.mkdir(parents=True, exist_ok=True)
+    (z2dir / "config").write_text('NFQWS2_ENABLE=0\nMODE_FILTER=none\n',
+                                  encoding="utf-8")
+    cache_path = zapret2.cache_path(sandbox)
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    cache_path.write_text(json.dumps(cache), encoding="utf-8")
+    installer = tmp_path / "omavpn-zapret2-install"
+    installer.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    installer.chmod(0o755)
+    monkeypatch.setenv("OMAVPN_ZAPRET2_INSTALL", str(installer))
+    return installer
+
+
+def test_zapret_start_runs_pending_zapret2_setup(sandbox, tmp_path, monkeypatch):
+    installer = _pending_zapret2(
+        sandbox, tmp_path, monkeypatch,
+        {"install_phase": "pending", "fresh": 1, "deferred": True},
+    )
+    fake = FakeCommand((0, "zapret2: установлен и мигрирован\n", ""))
+    monkeypatch.setattr(actions, "_run_command", fake)
+
+    result = actions.zapret("start")
+
+    assert result["ok"] is True and result["setup"] is True
+    assert result["action"] == "start" and result["unit"] == actions.ZAPRET2_UNIT
+    assert fake.calls == [[str(installer), "--quiet"]], \
+        "вместо systemctl должна запускаться миграция/настройка zapret2"
+
+
+def test_zapret_start_setup_deferred_to_terminal_is_ok(sandbox, tmp_path, monkeypatch):
+    _pending_zapret2(sandbox, tmp_path, monkeypatch,
+                     {"install_phase": "pending", "fresh": "1"})
+    fake = FakeCommand(
+        (3, "zapret2: отложено: открыт терминал — введи пароль\n", ""))
+    monkeypatch.setattr(actions, "_run_command", fake)
+
+    result = actions.zapret("start")
+
+    assert result["ok"] is True and result["deferred"] is True
+    assert result["setup"] is True
+
+
+def test_zapret_start_setup_failure_is_reported(sandbox, tmp_path, monkeypatch):
+    _pending_zapret2(sandbox, tmp_path, monkeypatch,
+                     {"install_phase": "pending", "fresh": 1})
+    fake = FakeCommand((5, "zapret2: провал миграции, бэкап: /tmp/bak\n", ""))
+    monkeypatch.setattr(actions, "_run_command", fake)
+
+    result = actions.zapret("start")
+
+    assert result["ok"] is False and result["setup"] is True
+    assert "/tmp/bak" in result["reason"]
+
+
+def test_zapret_start_does_not_touch_foreign_or_adopted(sandbox, tmp_path, monkeypatch):
+    monkeypatch.setenv("OMAVPN_ZAPRET_UNIT", actions.ZAPRET2_UNIT)
+    z2dir = zapret2.dir(sandbox)
+    z2dir.mkdir(parents=True, exist_ok=True)
+    (z2dir / "config").write_text('NFQWS2_ENABLE=0\n', encoding="utf-8")
+    installer = tmp_path / "omavpn-zapret2-install"
+    installer.write_text("#!/bin/sh\nexit 7\n", encoding="utf-8")
+    installer.chmod(0o755)
+    monkeypatch.setenv("OMAVPN_ZAPRET2_INSTALL", str(installer))
+    fake = FakeCommand((0, "", ""))
+    monkeypatch.setattr(actions, "_run_command", fake)
+
+    # Чужой /opt/zapret2 без нашего fresh/pending доказательства: только systemctl.
+    assert actions.zapret("start")["ok"] is True
+    assert fake.calls == [["systemctl", "enable", "--now", actions.ZAPRET2_UNIT]]
+
+    # Принятый zapret2 (маркер есть) — тоже обычный systemctl.
+    marker = zapret2.marker_path(sandbox)
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text("config=/opt/zapret2/config\n", encoding="utf-8")
+    cache_path = zapret2.cache_path(sandbox)
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    cache_path.write_text(json.dumps({"install_phase": "pending", "fresh": 1}),
+                          encoding="utf-8")
+    fake.calls.clear()
+    assert actions.zapret("start")["ok"] is True
+    assert fake.calls == [["systemctl", "enable", "--now", actions.ZAPRET2_UNIT]]

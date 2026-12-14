@@ -50,7 +50,9 @@ _METHOD_TIMEOUTS = {
     "refilter.update": 320.0,
     "checks.run": 320.0,
     "wizard.test": 320.0,
-    "zapret.start": 40.0,
+    # zapret.start может запустить отложенную установку/миграцию zapret2
+    # (pkexec/терминал + пакет + настройка) — держим тот же дедлайн, что панель.
+    "zapret.start": 960.0,
     "zapret.stop": 40.0,
     "zapret.restart": 40.0,
     "tgws.start": 40.0,
