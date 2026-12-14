@@ -82,6 +82,7 @@ BC_LOG = """\
 
 DEFAULT_OPT = """\
 NFQWS2_OPT="
+--bind-fix4
 --filter-tcp=80 --filter-l7=http <HOSTLIST> --payload=http_req --lua-desync=fake:blob=fake_default_http:tcp_md5 --lua-desync=multisplit:pos=method+2 --new
 --filter-tcp=443 --filter-l7=tls <HOSTLIST> --payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:tcp_md5:tcp_seq=-10000 --lua-desync=multidisorder:pos=1,midsld --new
 --filter-udp=443 --filter-l7=quic <HOSTLIST_NOAUTO> --payload=quic_initial --lua-desync=fake:blob=fake_default_quic:repeats=6
@@ -174,6 +175,34 @@ def test_merge_keeps_tls_default_for_http_strategy(tmp_path: Path):
     assert done.returncode == 0, done.stderr
     assert "--lua-desync=NEWHTTP" in done.stdout
     assert "tcp_seq=-10000" in done.stdout
+    assert done.stdout.count("--bind-fix4") == 1
+    assert done.stdout.startswith("--bind-fix4\n")
+
+
+def test_merge_keeps_bind_fix4_global_and_single(tmp_path: Path):
+    cfg = _write(tmp_path, "config", DEFAULT_OPT.replace("--bind-fix4\n", ""))
+    done = _run("merge", str(cfg), "--bind-fix4", "--filter-tcp=443",
+                "--filter-l7=tls", "--payload=tls_client_hello",
+                "--lua-desync=NEW",
+                env={"ZAPRET_FORCE_VERSION": "2"})
+    assert done.returncode == 0, done.stderr
+    body = done.stdout
+    assert body.splitlines()[0] == "--bind-fix4"
+    assert body.count("--bind-fix4") == 1, "глобальный флаг не должен размножаться"
+    assert "--lua-desync=NEW" in body
+    assert "--lua-desync=multisplit:pos=method+2" in body
+
+
+def test_merge_restores_filter_when_blockcheck_omits_it(tmp_path: Path):
+    cfg = _write(tmp_path, "config", DEFAULT_OPT.replace("--bind-fix4\n", ""))
+    done = _run("merge", str(cfg), "--payload=tls_client_hello",
+                "--lua-desync=NEW",
+                env={"ZAPRET_FORCE_VERSION": "2"})
+    assert done.returncode == 0, done.stderr
+    body = done.stdout
+    assert "--filter-tcp=443 --filter-l7=tls" in body
+    assert body.count("--filter-tcp=443") == 1, "tls-профиль должен замениться, а не добавиться"
+    assert "--bind-fix4" in body.splitlines()[0]
 
 
 # --- zapret2-strategy: ключ сети -------------------------------------------
@@ -597,6 +626,31 @@ def test_scope_setup_uses_hostlist_and_check_requires_it(tmp_path: Path):
     assert setup.returncode == 0, setup.stderr
     assert "MODE_FILTER=hostlist" in cfg.read_text().splitlines()
     assert _scope("check", cfg, tmp_path).returncode == 0
+
+
+def test_scope_setup_adds_bind_fix4_and_check_requires_it(tmp_path: Path):
+    """Без --bind-fix4 nfqws2 под omavpn шлёт desync-пакеты в TUN, а не в WAN."""
+    cfg = _write(
+        tmp_path, "config",
+        'IFACE_WAN="eth0"\nIFACE_WAN6="eth0"\nMODE_FILTER=hostlist\n'
+        'DISABLE_IPV4=0\nDISABLE_IPV6=1\nINIT_APPLY_FW=1\nNFQWS2_ENABLE=1\n'
+        'NFQWS2_OPT="\n--filter-tcp=443 --filter-l7=tls --payload=tls_client_hello"\n',
+    )
+    assert _scope("check", cfg, tmp_path).returncode != 0
+    setup = _scope("setup", cfg, tmp_path)
+    assert setup.returncode == 0, setup.stderr
+    text = cfg.read_text(encoding="utf-8")
+    assert "--bind-fix4" in text.split()
+    assert _scope("check", cfg, tmp_path).returncode == 0
+    # Повторный setup не плодит флаг.
+    assert _scope("setup", cfg, tmp_path).returncode == 0
+    assert cfg.read_text(encoding="utf-8").count("--bind-fix4") == 1
+
+
+def test_scan_passes_bind_fix4_to_blockcheck_temp_nfqws2():
+    text = STRATEGY.read_text(encoding="utf-8")
+    assert 'PKTWS_EXTRA_PRE="--bind-fix4"' in text
+    assert "TEST=custom" in text and "write_candidate_list" in text
 
 
 def test_hosts_write_block_is_idempotent_and_keeps_user_lines(tmp_path: Path):

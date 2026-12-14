@@ -133,6 +133,22 @@ for key, value in values.items():
     else:
         text = re.sub(pattern + r"\n?", "", text, flags=re.M)
         text = text.rstrip("\n") + f"\n{key}={value}\n"
+# --bind-fix4 обязателен: omavpn держит policy-routing таблицу 2022, и без
+# этого флага nfqws2 отправляет свои фейковые/раздробленные пакеты в TUN
+# omavpn0 (по ip rule `iif lo lookup 2022`), а не в физический WAN. В итоге
+# DPI-обход не работает ни в бою, ни в blockcheck2. Добавляем флаг в
+# NFQWS2_OPT, если блок есть; check без него считает конфиг неготовым.
+opt_re = re.compile(r'^([ \t]*)NFQWS2_OPT="(.*?)"', re.M | re.S)
+opt = opt_re.search(text)
+if opt:
+    body = opt.group(2)
+    has_bind = "--bind-fix4" in body.split()
+    if mode == "check":
+        if not has_bind:
+            sys.exit(1)
+    elif not has_bind:
+        fixed = ("\n--bind-fix4" + body) if body.startswith("\n") else ("\n--bind-fix4\n" + body)
+        text = text[:opt.start()] + f'{opt.group(1)}NFQWS2_OPT="{fixed}"' + text[opt.end():]
 if mode != "check":
     info = path.stat()
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".omavpn-zapret2-")
