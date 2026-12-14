@@ -2037,6 +2037,42 @@ def _write_subscription(text: str) -> None:
     os.chmod(SUBSCRIPTION_FILE, 0o600)
 
 
+def _auto_start_after_subscription(quiet: bool = True) -> tuple[bool, str]:
+    """Поднять VPN после появления/обновления подписки, если он должен быть on.
+
+    Свежая установка запускает агент раньше, чем введён URL подписки: первый
+    автоматический старт падает «нет данных подписки», FSM уходит в долгий
+    backoff, и человек остаётся без VPN, хотя подписка уже сохранена. Поэтому
+    как только данные подписки успешно загружены, поднимаем туннель сами.
+    Ручной ``omavpn off`` (session=off) и desired_mode=off уважаем: их не
+    перебиваем.
+    """
+    if is_on() or is_running_any():
+        return False, ""
+    s = settings()
+    if str(s.get("desired_mode") or "on").strip().lower() != "on":
+        return False, ""
+    if _session_read().get("state") == "off":
+        return False, ""
+    mode = str(s.get("mode") or "tun").strip().lower()
+    if not XRAY_BIN.exists():
+        return False, ""
+    if mode != "proxy" and not SB_BIN.exists():
+        return False, ""
+    try:
+        if not profiles():
+            return False, ""
+    except Exception:  # noqa: BLE001 — нет/битые данные подписки: молча не стартуем
+        return False, ""
+    try:
+        res = cmd_on(None, None, None, quiet=quiet)
+    except Exception as exc:  # noqa: BLE001 — старт не должен ломать update/подписку
+        return False, str(exc)
+    if not isinstance(res, dict) or not res.get("ok"):
+        return False, str((res or {}).get("error") or "не удалось поднять VPN")
+    return True, ""
+
+
 def subscription_set(url: str, restart: bool = True) -> dict:
     """Меняет URL подписки, сразу проверяя его загрузкой.
 
@@ -2059,8 +2095,16 @@ def subscription_set(url: str, restart: bool = True) -> dict:
     previous = old_text.strip()
     if new == previous:
         # Тот же адрес: ни сети, ни перезапуска — идемпотентно, как route set.
-        return {"ok": True, "url": new, "previous": previous, "changed": False,
-                "url_changed": False, "restarted": False}
+        # Но если VPN выключен не по воле человека (свежий бот/установка),
+        # повторное сохранение того же URL всё равно должно его поднять.
+        started, start_error = ((False, "") if not restart else
+                                _auto_start_after_subscription(quiet=True))
+        payload = {"ok": not start_error, "url": new, "previous": previous,
+                   "changed": False, "url_changed": False, "restarted": False,
+                   "started": started}
+        if start_error:
+            payload["error"] = "адрес не изменился, но VPN не поднялся: " + start_error
+        return payload
     _write_subscription(new + "\n")
     try:
         update_sub()
@@ -2075,6 +2119,7 @@ def subscription_set(url: str, restart: bool = True) -> dict:
             warn(f"не удалось вернуть прежний URL подписки: {exc}")
         raise
     restarted = False
+    started = False
     error = ""
     if restart and is_on():
         try:
@@ -2085,8 +2130,12 @@ def subscription_set(url: str, restart: bool = True) -> dict:
             # sub.json перезаписан им — откат стёр бы рабочие данные. Проблема
             # только в перезапуске, поэтому говорим о ней прямо.
             error = "адрес сменён, но VPN не перезапустился: " + str(exc)
+    elif restart:
+        started, start_error = _auto_start_after_subscription(quiet=True)
+        if start_error:
+            error = "адрес сменён, но VPN не поднялся: " + start_error
     payload = {"ok": not error, "url": new, "previous": previous, "changed": True,
-               "url_changed": True, "restarted": restarted}
+               "url_changed": True, "restarted": restarted, "started": started}
     if error:
         payload["error"] = error
     return payload
@@ -2184,6 +2233,7 @@ def subscription_ask(restart: bool = True) -> dict:
         "changed": bool(res.get("changed", False)),
         "url_changed": bool(res.get("url_changed", False)),
         "restarted": bool(res.get("restarted", False)),
+        "started": bool(res.get("started", False)),
         "file": str(SUBSCRIPTION_FILE),
     }
     if res.get("error"):
@@ -6373,23 +6423,33 @@ def main(argv: list) -> int:
             new_stamp = after.get("updated") if isinstance(after, dict) else None
             changed = new_stamp != old_stamp
             restarted = False
+            started = False
             restart_error = ""
+            start_error = ""
             if changed and (is_on() or bool(_runtime_dict().get("running"))):
                 try:
                     cmd_on(None, None, None, quiet=True)
                     restarted = True
                 except Exception as exc:  # noqa: BLE001
                     restart_error = str(exc)
+            elif not (is_on() or bool(_runtime_dict().get("running"))):
+                started, start_error = _auto_start_after_subscription(quiet=True)
             pro = [{"index": i, "name": profile_display_name(i, c),
                     "node_count": len(node_outbounds(c))} for i, c in enumerate(cfg)]
             payload = {"ok": True, "profiles": pro, "changed": changed,
-                       "restarted": restarted}
+                       "restarted": restarted, "started": started}
             if restart_error:
                 payload["ok"] = False
                 payload["error"] = ("подписка обновлена, но VPN не перезапустился: "
                                     + restart_error)
+            elif start_error:
+                payload["ok"] = False
+                payload["error"] = ("подписка обновлена, но VPN не поднялся: "
+                                    + start_error)
+            suffix = (" · перезапущено" if restarted else
+                      (" · VPN поднят" if started else ""))
             emit(payload, "\n".join(f"{x['index']}: {x['name']}" for x in pro)
-                 + (" · перезапущено" if restarted else ""))
+                 + suffix)
         elif args.cmd == "profiles":
             pro = profiles()
             emit({"ok": True, "profiles": pro},
@@ -6505,7 +6565,9 @@ def main(argv: list) -> int:
                     # Адрес уже новый и рабочий — не выдаём это за полный успех.
                     text = res.get("error") or "адрес сменён, VPN не перезапустился"
                 else:
-                    text = "URL подписки сохранён" + (" · VPN перезапущен" if res["restarted"] else "")
+                    text = "URL подписки сохранён" + (
+                        " · VPN перезапущен" if res["restarted"] else
+                        (" · VPN поднят" if res.get("started") else ""))
                 emit(res, text)
                 return 0 if res["ok"] else 1
             elif args.sub_cmd == "ask":
@@ -6513,9 +6575,11 @@ def main(argv: list) -> int:
                 if not res.get("ok", True):
                     text = res.get("error") or "адрес сменён, VPN не перезапустился"
                 elif res["changed"]:
-                    text = "URL подписки сохранён"
+                    text = "URL подписки сохранён" + (
+                        " · VPN поднят" if res.get("started") else "")
                 else:
-                    text = "URL подписки не изменился"
+                    text = "URL подписки не изменился" + (
+                        " · VPN поднят" if res.get("started") else "")
                 emit(res, text)
                 return 0 if res.get("ok", True) else 1
             else:

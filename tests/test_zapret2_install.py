@@ -83,6 +83,10 @@ case "$1" in
     fi
     [ -f "$Z2_SUDO_OK" ] || exit 1
     exec "$@" ;;
+  bash|pacman|true)
+    [ -f "$Z2_SUDO_INTERACTIVE_OK" ] || exit 1
+    if [ "$1" = true ]; then exit 0; fi
+    exec "$@" ;;
 esac
 exit 1
 """
@@ -167,6 +171,7 @@ def _world(
     repo: bool = False,
     helper: str | None = None,
     sudo_ok: bool = False,
+    sudo_interactive: bool = False,
     pkexec: bool = True,
     terminal: bool = True,
     curl_fail: bool = False,
@@ -208,6 +213,9 @@ def _world(
     sudo_flag = root / "sudo-ok"
     if sudo_ok:
         sudo_flag.touch()
+    sudo_interactive_flag = root / "sudo-interactive-ok"
+    if sudo_interactive:
+        sudo_interactive_flag.touch()
     pkexec_flag = root / "pkexec-ok"
     pkexec_flag.touch()
 
@@ -239,6 +247,7 @@ def _world(
         "Z2_LOG": str(log),
         "Z2_REPO_OK": str(repook),
         "Z2_SUDO_OK": str(sudo_flag),
+        "Z2_SUDO_INTERACTIVE_OK": str(sudo_interactive_flag),
         "Z2_PKEXEC_OK": str(pkexec_flag),
         "Z2_CURL_FAIL": str(root / "curl-fail"),
         "ZAPRET2_STATE_DIR": str(state),
@@ -284,6 +293,18 @@ def _run(world: dict, *args: str, timeout: int = 60):
 
 def _calls(world: dict) -> list[str]:
     return world["log"].read_text().splitlines()
+
+
+def _wait_terminal(world: dict, timeout: float = 5.0) -> list[str]:
+    """launch_terminal запускает терминал в фоне — даём заглушке записать лог."""
+    import time
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        lines = [line for line in _calls(world) if line.startswith("terminal ")]
+        if lines:
+            return lines
+        time.sleep(0.02)
+    return []
 
 
 def _mutations(world: dict) -> list[str]:
@@ -570,14 +591,16 @@ def test_no_rights_and_no_helper_opens_terminal_and_defers(tmp_path: Path):
                    pkexec=False, terminal=True)
     done = _run(world)
     assert done.returncode == 3, done.stdout + done.stderr
-    calls = _calls(world)
-    terminal = [line for line in calls if line.startswith("terminal ")]
+    terminal = _wait_terminal(world)
     assert terminal, "должен быть открыт терминал"
-    assert "sudo pacman -S --needed zapret2-bin" in terminal[0]
+    assert "Z2_INTERACTIVE=1" in terminal[0]
+    assert "omavpn-zapret2-install" in terminal[0]
     assert "Готово" in terminal[0]
     assert _state(world)["phase"] == "pending"
     cache = _cache(world)
     assert cache["deferred"] is True and cache["needs_user"] is True
+    assert cache["install_phase"] == "pending" and str(cache["fresh"]) == "1", \
+        "отложенная установка должна быть доказательством для приёма свежего пакета"
     assert "отложено" in done.stdout
 
 
@@ -827,3 +850,78 @@ def test_uninstall_sh_removes_zapret_root_components():
     assert "/etc/omavpn/zapret2.install-state" in tail
     # На чистой системе root не запрашиваем: блок gated наличием артефактов.
     assert "zapret_root_present" in text
+
+
+def test_deferred_install_auto_adopts_package_when_it_appears(tmp_path: Path):
+    """После отложенной установки пакет, появившийся в системе, принимается сам.
+
+    Раньше defer не оставлял install_phase=pending/fresh=1, и следующий запуск
+    считал свежий /opt/zapret2 чужим — приходилось вручную запускать мигратор.
+    """
+    world = _world(tmp_path, legacy=False, repo=True, sudo_ok=False,
+                   pkexec=False, terminal=True)
+    first = _run(world)
+    assert first.returncode == 3, first.stdout + first.stderr
+    cache = _cache(world)
+    assert cache["install_phase"] == "pending" and str(cache["fresh"]) == "1"
+
+    # Пользователь ввёл пароль в открытом терминале: пакет и /opt/zapret2
+    # появились, root-права для миграции теперь доступны.
+    world["db"].write_text("zapret2-bin 1.0-1\n", encoding="utf-8")
+    world["z2"].mkdir(exist_ok=True)
+    (world["z2"] / "config").write_text(ZAPRET2_DEFAULT, encoding="utf-8")
+    _stub(world["root"] / "bin", "pkexec", PKEXEC_STUB)
+    world["log"].write_text("", encoding="utf-8")
+
+    second = _run(world)
+    assert second.returncode == 0, second.stdout + second.stderr
+    calls = _calls(world)
+    assert "migrate --migrate --fresh" in calls
+    assert not [line for line in calls if "pacman -S " in line], \
+        "пакет уже стоит — повторно не ставим"
+    assert _state(world)["phase"] == "migrated"
+    assert _cache(world)["install_phase"] == "done"
+
+
+def test_interactive_mode_installs_and_migrates_without_manual_terminal(tmp_path: Path):
+    """В терминале установщик сам ставит пакет и мигрирует, без ручных команд."""
+    world = _world(tmp_path, legacy=True, repo=False, helper="yay",
+                   sudo_interactive=True)
+    world["env"]["Z2_INTERACTIVE"] = "1"
+    done = _run(world)
+    assert done.returncode == 0, done.stdout + done.stderr
+    calls = _calls(world)
+    assert not [line for line in calls if line.startswith("terminal ")], \
+        "в интерактивном режиме новый терминал не нужен"
+    assert "yay -S --needed --noconfirm zapret2-bin" in calls
+    assert any(line.startswith("sudo bash ") and "--migrate --fresh" in line
+               for line in calls), \
+        "миграция должна идти через интерактивный sudo, а не откладываться"
+    assert _state(world)["phase"] == "migrated"
+
+
+def test_root_unavailable_after_package_opens_resume_terminal(tmp_path: Path):
+    """Пакет уже стоит, но root-миграция недоступна — открываем терминал сами."""
+    world = _world(tmp_path, legacy=True, packages=("zapret2-bin 1.0-1",),
+                   sudo_ok=False, pkexec=False, terminal=True)
+    done = _run(world)
+    assert done.returncode == 3, done.stdout + done.stderr
+    terminal = _wait_terminal(world)
+    assert terminal and "Z2_INTERACTIVE=1" in terminal[0]
+    cache = _cache(world)
+    assert cache["deferred"] is True and cache["needs_user"] is True
+    assert "отложено" in done.stdout
+
+
+def test_fresh_retry_rejects_symlinked_zapret2_dir(tmp_path: Path):
+    """Доказательство установки не даёт принять симлинк вместо /opt/zapret2."""
+    world = _world(tmp_path, legacy=False, packages=("zapret2-bin 1.0-1",),
+                   user_state={"install_phase": "pending", "fresh": 1})
+    real = tmp_path / "real-zapret2"
+    real.mkdir()
+    (real / "config").write_text(ZAPRET2_DEFAULT, encoding="utf-8")
+    world["z2"].symlink_to(real)
+    done = _run(world)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert _state(world).get("phase") == "foreign"
+    assert not any(line.startswith("migrate ") for line in _calls(world))
