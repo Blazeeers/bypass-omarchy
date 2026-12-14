@@ -30,6 +30,7 @@ BASE="${OMAVPN_ROOT:-$HOME_DIR}"
 SYS_BIN="${OMAVPN_SYSTEM_BIN:-/usr/local/libexec/omavpn}"
 SBLOG="$BASE/.local/state/omavpn/singbox.log"
 STATE="$BASE/.local/state/omavpn/state.json"
+ALL_OFF="$BASE/.local/state/omavpn/all-off"
 # Какой физический интерфейс был WAN при последнем успешном ремонте. Нужен,
 # чтобы анти-флап не пропустил первое событие после реальной смены сети:
 # Wi-Fi → Ethernet в пределах 60 с — это не «повторное событие», а другой WAN.
@@ -174,6 +175,12 @@ schedule_watch() {
     log "окно наблюдения: проверка уже поставлена или таймер не создался"
   fi
 }
+
+if [ -f "$ALL_OFF" ]; then
+  rm -f "$WATCH" "$FAIL_STATE"
+  log "режим «Отключить всё» — пересборку не запускаю"
+  exit 0
+fi
 
 if [ ! -x "$OMAVPN" ]; then
   log "CLI не найден: $BASE/.local/bin/omavpn и $SYS_BIN/omavpn — не восстанавливаю"

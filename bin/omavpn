@@ -148,6 +148,10 @@ RUNTIME = STATE / "state.json"
 # под ctrl_lock: on — новая generation, off — state=off. Агент не выводит
 # manual off из running/last_error/pid-файлов и не перезаписывает этот файл.
 SESSION = STATE / "liveness-session.json"
+# Метка режима «Отключить всё» (её пишет панель/panic). Пока файл есть, guard,
+# net-rebuild и zapret-хук ничего не чинят и не перезапускают; снимает его
+# только явный ручной on/start.
+ALL_OFF_FILE = STATE / "all-off"
 
 SOCKS_PORT = 10808
 HTTP_PORT = 10809
@@ -4505,7 +4509,9 @@ def is_running_any() -> bool:
 
 
 def cmd_off(quiet: bool = False) -> dict:
-    with ctrl_lock():
+    # 10 секунд коротких повторов: «выключить всё» не должно сдаваться из-за
+    # чужого restart/guard, который держит ctrl.lock несколько секунд.
+    with ctrl_lock(50):
         return _cmd_off(quiet)
 
 
@@ -4528,6 +4534,12 @@ def _cmd_off(quiet: bool = False, *, preserve_session: bool = False) -> dict:
     save_json(RUNTIME, st)
     if not preserve_session:
         _session_off()
+        # Явный off — это намерение пользователя: агентский FSM не должен
+        # после перезапуска снова увидеть desired=on и поднять VPN.
+        try:
+            set_settings(desired_mode="off")
+        except Exception as exc:  # noqa: BLE001 — off важнее записи настроек
+            warn(f"VPN остановлен, но desired_mode не сохранён: {exc}")
     return {"ok": True, "running": False}
 
 
@@ -4593,6 +4605,17 @@ def cmd_on(profile_index: int | None, node_index: int | None, mode: str | None,
            expect_profile: int | None = None, expect_node: int | None = None,
            expect_mode: str | None = None, restart: bool = False) -> dict:
     with ctrl_lock():
+        if expect_session is None:
+            # Явный ручной on снимает режим «Отключить всё» и возвращает
+            # желание VPN=on, иначе FSM/guard продолжили бы считать его off.
+            try:
+                ALL_OFF_FILE.unlink(missing_ok=True)
+            except OSError:
+                pass
+            try:
+                set_settings(desired_mode="on")
+            except Exception as exc:  # noqa: BLE001
+                warn(f"desired_mode не сохранён: {exc}")
         return _cmd_on(profile_index, node_index, mode, quiet,
                        expect_session=expect_session, expect_profile=expect_profile,
                        expect_node=expect_node, expect_mode=expect_mode,
@@ -4728,6 +4751,8 @@ def _cmd_on_impl(profile_index: int | None, node_index: int | None, mode: str | 
     `update`, когда нод в профиле становилось меньше.
     """
     ensure_dirs()
+    if ALL_OFF_FILE.exists():
+        raise RuntimeError("старт отменён: включён режим «Отключить всё»")
     s = settings()
 
     if mode is None and expect_mode is not None:
@@ -4869,6 +4894,8 @@ def _cmd_on_impl(profile_index: int | None, node_index: int | None, mode: str | 
             raise RuntimeError(
                 f"порт {TELEGRAM_API_PORT} занят посторонним процессом — "
                 f"освободите его: `ss -ltnp | grep :{TELEGRAM_API_PORT}`")
+        if ALL_OFF_FILE.exists():
+            raise RuntimeError("старт отменён: включён режим «Отключить всё»")
         xray_proc = spawn([str(XRAY_BIN), "run", "-c", str(XRAY_CFG)], XRAY_LOG, XRAY_PID,
                           env=_xray_env())
         if not wait_port(SOCKS_PORT, 6, xray_proc):
@@ -4907,6 +4934,8 @@ def _cmd_on_impl(profile_index: int | None, node_index: int | None, mode: str | 
             for attempt in range(1, TUN_ATTEMPTS + 1):
                 # WAN мог исчезнуть между попытками (DHCP/сон). Проверяем
                 # перед КАЖДЫМ spawn, включая stack-fallback.
+                if ALL_OFF_FILE.exists():
+                    raise RuntimeError("старт отменён: включён режим «Отключить всё»")
                 if not has_physical_default_route():
                     raise RuntimeError(
                         "физический WAN исчез перед созданием TUN — туннель не поднимаю")

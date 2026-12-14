@@ -64,12 +64,40 @@ TGWS_UNITS = ("tg-ws-proxy.service", "TgWsProxy.service")
 #: ``zapret2.service`` используем его, иначе откатываемся на zapret1.
 ZAPRET_UNIT = "zapret.service"
 ZAPRET2_UNIT = "zapret2.service"
+#: Вспомогательные юниты zapret2: при «стоп» их тоже гасим/снимаем с
+#: автозапуска, иначе таймер/rebind поднимут обход или перебор после выключения.
+_ZAPRET2_AUX_UNITS = (
+    "zapret2-strategy.timer",
+    "zapret2-strategy.service",
+    "zapret2-rebind.timer",
+    "zapret2-rescan.path",
+    "zapret2-rescan.service",
+)
 _ZAPRET_UNIT_DIRS = (
     "/etc/systemd/system",
     "/usr/lib/systemd/system",
     "/lib/systemd/system",
     "/run/systemd/system",
 )
+
+
+def _clear_all_off() -> None:
+    """Явный запуск обхода/моста/VPN снимает режим «Отключить всё»."""
+    try:
+        paths.all_off_path().unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _zapret2_stop_units(unit: str) -> list[str]:
+    """Служба zapret2 плюс установленные вспомогательные юниты."""
+    units = [unit]
+    if unit != ZAPRET2_UNIT:
+        return units
+    for name in _ZAPRET2_AUX_UNITS:
+        if any(os.path.exists(os.path.join(base, name)) for base in _ZAPRET_UNIT_DIRS):
+            units.append(name)
+    return units
 
 
 def _zapret_unit() -> str:
@@ -358,6 +386,8 @@ def tgws(op: str) -> dict[str, Any]:
     """``tgws.start|stop|restart``: пользовательский юнит, затем старое имя."""
     if op not in ("start", "stop", "restart"):
         return _bad("tgws: допустимо start, stop или restart")
+    if op == "start":
+        _clear_all_off()
     last: dict[str, Any] = _bad("юнит tg-ws-proxy не найден")
     for unit in TGWS_UNITS:
         result = _systemctl(["systemctl", "--user", op, unit])
@@ -493,6 +523,8 @@ def zapret(op: str) -> dict[str, Any]:
     if op not in ("start", "stop", "restart"):
         return _bad("zapret: допустимо start, stop или restart")
     unit = _zapret_unit()
+    if op == "start":
+        _clear_all_off()
     if op == "start" and unit == ZAPRET2_UNIT and _zapret2_needs_setup():
         result = _run_zapret2_setup()
         result["action"] = op
@@ -501,7 +533,7 @@ def zapret(op: str) -> dict[str, Any]:
     if op == "start":
         command = ["systemctl", "enable", "--now", unit]
     elif op == "stop":
-        command = ["systemctl", "disable", "--now", unit]
+        command = ["systemctl", "disable", "--now", *_zapret2_stop_units(unit)]
     else:
         command = ["systemctl", op, unit]
     result = _systemctl(command)

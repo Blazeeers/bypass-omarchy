@@ -30,6 +30,7 @@ __all__ = [
     "ensure_dir",
     "settings_path",
     "state_path",
+    "all_off_path",
     "history_path",
     "route_overrides_path",
     "subscription_path",
@@ -125,6 +126,15 @@ def settings_path(root_dir: str | os.PathLike[str] | None = None) -> Path:
 def state_path(root_dir: str | os.PathLike[str] | None = None) -> Path:
     """``state.json`` — единственный рантайм-источник, его пишет агент."""
     return state_dir(root_dir) / "state.json"
+
+
+def all_off_path(root_dir: str | os.PathLike[str] | None = None) -> Path:
+    """Метка режима «Отключить всё»: guard и сетевые worker'ы ничего не чинят.
+
+    Файл переживает перезапуск агента и события сети; снимается только явным
+    ручным включением (``omavpn on`` / запуск обхода/моста из панели).
+    """
+    return state_dir(root_dir) / "all-off"
 
 
 def history_path(root_dir: str | os.PathLike[str] | None = None) -> Path:

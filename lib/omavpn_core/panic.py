@@ -260,12 +260,35 @@ def _run_guard(name: str, callback: Callable[[], Any] | None) -> dict[str, str]:
     return _step(name, "done", _reason(outcome))
 
 
-def _disable_autoconnect(root: str | os.PathLike[str] | None) -> dict[str, str]:
-    """Снять автозапуск и быстрое восстановление: после аварии VPN не поднимается сам.
+def _write_all_off(root: str | os.PathLike[str] | None) -> str:
+    """Поставить метку «Отключить всё» как можно раньше.
 
-    ``local_recovery`` — новый opt-in-флаг 5-секундного ремонта. Panic обязан
-    его снимать: иначе «Отключить всё» через несколько секунд отменилось бы
-    локальным восстановлением, хотя пользователь попросил тишины.
+    Guard, net-rebuild и zapret-хук читают её и не поднимают ничего обратно
+    (в том числе после смены Wi-Fi/Ethernet и перезапуска агента). Возвращает
+    текст ошибки или пустую строку.
+    """
+    path = paths.all_off_path(root)
+    try:
+        paths.ensure_dir(path.parent)
+        tmp = path.with_name(path.name + ".tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(f"{int(time.time())}\n")
+        os.replace(tmp, path)
+        return ""
+    except OSError as exc:
+        return f"метка «Отключить всё» не записана: {exc}"
+
+
+def _disable_autoconnect(
+    root: str | os.PathLike[str] | None,
+    marker_error: str = "",
+) -> dict[str, str]:
+    """Снять автозапуск/автовосстановление и желание VPN: после аварии тишина.
+
+    ``desired_mode=off`` обязателен: без него FSM агента после перезапуска
+    снова увидит «desired=on» и поднимет VPN вопреки «Отключить всё».
+    ``local_recovery`` — opt-in-флаг 5-секундного ремонта; его тоже снимаем.
     """
     try:
         # Чтение и запись — под одним межпроцессным локом: иначе CLI или
@@ -273,21 +296,24 @@ def _disable_autoconnect(root: str | os.PathLike[str] | None) -> dict[str, str]:
         with config.settings_lock(root):
             settings = config.load_settings(root).data
             changed: list[str] = []
+            if str(settings.get("desired_mode") or "on") != "off":
+                settings["desired_mode"] = "off"
+                changed.append("desired_mode")
             if settings.get("autoconnect"):
                 settings["autoconnect"] = False
                 changed.append("autoconnect")
             if settings.get("local_recovery"):
                 settings["local_recovery"] = False
                 changed.append("local_recovery")
-            if not changed:
-                return _step(
-                    "settings",
-                    "done",
-                    "автоподключение и быстрое восстановление уже выключены",
-                )
-            config.save_settings(settings, root)
+            if changed:
+                config.save_settings(settings, root)
     except (config.SettingsError, OSError) as exc:
         return _step("settings", "failed", f"настройки не записаны: {exc}")
+    if marker_error:
+        return _step("settings", "failed", marker_error)
+    if not changed:
+        return _step("settings", "done",
+                     "VPN уже выключен, автозапуск и восстановление сняты")
     return _step("settings", "done", f"выключено: {', '.join(changed)}")
 
 
@@ -317,12 +343,15 @@ def disable_all(
     прямой интернет не ответил ошибкой (``None`` — проверить не вышло).
     """
     actions = actions if isinstance(actions, dict) else {}
+    # Метку ставим ДО остановки: идущий restart/guard/сетевой worker увидит её
+    # и не поднимет VPN обратно, пока мы его гасим.
+    marker_error = _write_all_off(root)
     steps: list[dict[str, str]] = [
         # VPN гасится первым: его остановка снимает и TUN, пока маршруты целы.
         _run_guard("vpn", actions.get("vpn_stop")),
         _run_guard("tgws", actions.get("tgws_stop")),
         _run_guard("zapret", actions.get("zapret_stop")),
-        _disable_autoconnect(root),
+        _disable_autoconnect(root, marker_error),
     ]
     internet_step, internet = _probe_step(probe)
     steps.append(internet_step)
