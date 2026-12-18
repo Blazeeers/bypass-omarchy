@@ -217,14 +217,14 @@ case "$*" in
 esac
 """)
 
-    def run() -> list[str]:
+    def run(expect_rc: int = 0) -> list[str]:
         result = subprocess.run(
             [BASH, str(REPO / "bin/omavpn-net-rebuild")],
             capture_output=True,
             text=True,
             timeout=30,
         )
-        assert result.returncode == 0, result.stderr
+        assert result.returncode == expect_rc, result.stderr
         actions = tmp_path / "actions"
         return actions.read_text().splitlines() if actions.exists() else []
 
@@ -253,6 +253,52 @@ def test_rebuild_retries_when_tunnel_has_no_traffic_yet(rebuild, monkeypatch):
     assert "suspend" not in text, "fail-open с первой попытки оставлял VPN выключенным"
 
 
+def test_rebuild_restart_retries_are_bounded_by_budget(rebuild, sandbox, monkeypatch):
+    """Суммарное время ретраев не должно вылезать за TimeoutStartSec юнита:
+    иначе systemd убьёт oneshot раньше fail-open."""
+    tmp_path, run = rebuild
+    commands = tmp_path / "commands"
+    clock = tmp_path / "clock"
+    clock.write_text("0\n", encoding="utf-8")
+    _stub(commands, "date", f"""#!/bin/bash
+case "$1" in
+  +%s) printf '%s\\n' $(( 1700000000 + $(cat "{clock}" 2>/dev/null || echo 0) )) ;;
+  *) exec /bin/date "$@" ;;
+esac
+""")
+    _stub(commands, "sleep", f"""#!/bin/bash
+off=$(cat "{clock}" 2>/dev/null || echo 0)
+printf '%s\\n' $(( off + ${{1:-0}} )) > "{clock}"
+""")
+    # Каждый restart — переходный отказ, и на него «тратится» 50 с бюджета.
+    _stub(sandbox / "system-bin", "omavpn", f"""#!/bin/bash
+case "$*" in
+  '--json status') cat "$AUDIT_DIR/status" ;;
+  status) echo 'подключён · tun' ;;
+  restart)
+    n=$(cat "$AUDIT_DIR/restarts" 2>/dev/null || echo 0)
+    echo $(( n + 1 )) > "$AUDIT_DIR/restarts"
+    off=$(cat "{clock}" 2>/dev/null || echo 0)
+    printf '%s\\n' $(( off + 50 )) > "{clock}"
+    echo 'omavpn: другой процесс управляет VPN (перезапуск, аудит маршрутов или heal) — повторите через несколько секунд' >&2
+    exit 1 ;;
+  *) echo "$*" >> "$AUDIT_DIR/actions" ;;
+esac
+""")
+    monkeypatch.setenv("OMAVPN_NET_LOCK_TRIES", "6")
+    monkeypatch.setenv("OMAVPN_NET_LOCK_WAIT", "5")
+    monkeypatch.setenv("OMAVPN_NET_RESTART_TIMEOUT", "150")
+    monkeypatch.setenv("OMAVPN_NET_RESTART_BUDGET", "80")
+
+    actions = run(expect_rc=1)
+
+    restarts = int((tmp_path / "restarts").read_text())
+    assert restarts == 2, (
+        f"бюджет 80 с должен обрезать 6 попыток (50 с + пауза 5 с каждая): {restarts}"
+    )
+    assert "suspend" in " ".join(actions), "без fail-open остаётся мёртвый TUN"
+
+
 # --------------------------------------------------------------------------- #
 # 5. zapret: сервис не остаётся выключенным, DoH не блокирует подбор
 # --------------------------------------------------------------------------- #
@@ -278,6 +324,68 @@ def test_dispatcher_debounces_repeated_up():
     assert "-lt 120" in text, "повторный up того же интерфейса не должен запускать перебор"
     # «down» больше не запускает сканирование без сети.
     assert "down|dhcp4-change|dhcp6-change)" in text
+
+
+def _strategy_nm_hook(tmp_path: Path) -> Path:
+    install = (REPO / "zapret/zapret2-strategy-install.sh").read_text(encoding="utf-8")
+    start = install.index("#!/bin/sh\n# Managed by omavpn zapret2")
+    end = install.index("\nEOF\n", start)
+    text = install[start:end]
+    text = text.replace("/usr/local/bin/zapret2-strategy", str(tmp_path / "physical"))
+    text = text.replace("/run/omavpn-sleep", str(tmp_path / "omavpn-sleep"))
+    text = text.replace("/run/omavpn-zapret2.dispatcher", str(tmp_path / "dispatcher"))
+    hook = tmp_path / "90-zapret2-strategy"
+    hook.write_text(text, encoding="utf-8")
+    hook.chmod(0o755)
+    return hook
+
+
+@pytest.mark.parametrize(
+    "state,should_restart",
+    [
+        ("active", False),
+        ("activating", False),
+        ("reloading", False),
+        ("inactive", True),
+        ("failed", True),
+    ],
+)
+def test_strategy_hook_skips_up_while_oneshot_is_activating(
+    tmp_path, state, should_restart
+):
+    """Type=oneshot в activating: is-active --quiet возвращает не 0, и старый
+    хук убивал идущий blockcheck через restart --no-block."""
+    hook = _strategy_nm_hook(tmp_path)
+    _stub(tmp_path, "physical", "#!/bin/sh\nexit 0\n")
+    stub = tmp_path / "stubbin"
+    stub.mkdir()
+    calls = tmp_path / "calls"
+    state_file = tmp_path / "state"
+    state_file.write_text(state + "\n", encoding="utf-8")
+    _stub(stub, "systemctl", """#!/bin/sh
+printf '%s\\n' "$*" >> "$CALLS"
+case "$1" in
+  show) cat "$STATE_FILE" ;;
+  is-active) [ "$(cat "$STATE_FILE")" = active ] && exit 0 || exit 3 ;;
+esac
+exit 0
+""")
+    env = dict(os.environ)
+    env.update(
+        {
+            "PATH": f"{stub}:{env.get('PATH', '')}",
+            "CALLS": str(calls),
+            "STATE_FILE": str(state_file),
+        }
+    )
+    subprocess.run([str(hook), "wlan0", "up"], env=env, timeout=10, check=True)
+    text = calls.read_text(encoding="utf-8") if calls.exists() else ""
+    if should_restart:
+        assert "restart --no-block zapret2-strategy.service" in text, text
+    else:
+        assert "restart" not in text, (
+            f"{state}: нельзя перезапускать идущий перебор: {text}"
+        )
 
 
 # --------------------------------------------------------------------------- #

@@ -500,12 +500,20 @@ rollback() {
   # активацией при старте сети). Это не ручной off: поднимаем обход обратно,
   # иначе он выключен до следующего события — ровно то, что случилось
   # 14.12.2026 (zapret2.service failed с 00:48 и до ручного запуска).
-  if [ "$rc" -ne 0 ] && [ -z "${PENDING_BACKUP:-}" ] \
+  # На успешном пути (кэш-хит, ранний exit 0, PENDING_ACTIVE=0) PENDING_BACKUP
+  # уже пуст, а rc=0, поэтому RESTORE_AFTER_FAIL проверяем отдельно — иначе
+  # failed-юнит так и оставался бы выключенным после удачного прохода.
+  if { [ "$rc" -ne 0 ] || [ "${RESTORE_AFTER_FAIL:-0}" = 1 ]; } \
+     && [ -z "${PENDING_BACKUP:-}" ] \
      && systemctl is-failed --quiet "$SERVICE" 2>/dev/null \
      && zapret2_wan && zapret2_scope "$CFG" check; then
-    log "сервис $SERVICE в failed после перебора — поднимаю обратно"
-    systemctl reset-failed "$SERVICE" >/dev/null 2>&1 || true
-    systemctl start "$SERVICE" >/dev/null 2>&1 || true
+    log "сервис $SERVICE в failed — поднимаю обратно"
+    if NETWORK="$(network_identity)" && start_service; then
+      :
+    else
+      log "сервис $SERVICE не поднялся — обход остаётся выключенным"
+      [ "$rc" -eq 0 ] && rc=1
+    fi
   fi
   exit "$rc"
 }
@@ -576,8 +584,14 @@ scan_and_apply() { # $1 netkey
   # Сервис был выключен до перебора (человек выключил обход вручную):
   # стратегию сохраняем в кэш, но запуском не отменяем это решение.
   # PENDING_BACKUP сбрасываем, чтобы rollback по EXIT не поднял сервис.
+  # Исключение — failed-юнит (RESTORE_AFTER_FAIL=1): это не ручной off,
+  # его rollback поднимет после возврата с кодом 0.
   if [ "${PENDING_ACTIVE:-0}" != 1 ]; then
-    log "сервис был выключен до перебора — стратегия записана, запуск не делаю"
+    if [ "${RESTORE_AFTER_FAIL:-0}" = 1 ]; then
+      log "сервис был в failed до перебора — стратегия записана, подниму после"
+    else
+      log "сервис был выключен до перебора — стратегия записана, запуск не делаю"
+    fi
     cache_put "$key" "ok" "$best" || true
     PENDING_BACKUP=""
     return 0
@@ -654,13 +668,19 @@ run() { # $1 = force|normal
     # обхода таймер не отменяет (begin_change снял PENDING_ACTIVE до stop).
     if [ "$PENDING_ACTIVE" = 1 ]; then
       start_service || die "не удалось применить WAN"
+    elif [ "${RESTORE_AFTER_FAIL:-0}" = 1 ]; then
+      log "сервис был в failed до настройки WAN — scope обновлён, верну после проверки"
     else
       log "сервис был выключен до настройки WAN — scope обновлён, запуск не делаю"
     fi
     PENDING_BACKUP=""
   elif ! systemctl is-active --quiet "$SERVICE"; then
     # scope уже верный, но сервис выключен вручную: ничего не запускаем.
-    log "сервис zapret выключен — работаю без запуска"
+    if [ "${RESTORE_AFTER_FAIL:-0}" = 1 ]; then
+      log "сервис $SERVICE в failed — верну после проверки"
+    else
+      log "сервис zapret выключен — работаю без запуска"
+    fi
   fi
   # Список доменов могли перезаписать обновлением пакета. Восстанавливаем до
   # любых проб: пустой hostlist означает «обход вроде есть, а трафика нет».

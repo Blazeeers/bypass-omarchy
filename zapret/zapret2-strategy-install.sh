@@ -275,7 +275,14 @@ if [ -e /run/omavpn-sleep.failed ]; then
 fi
 if [ "${2:-}" = up ]; then
   /usr/local/bin/zapret2-strategy physical "${1:-}" || exit 0
-  if systemctl is-active --quiet zapret2-strategy.service; then exit 0; fi
+  # is-active для Type=oneshot не считает активным состояние activating, а
+  # ещё не закончившийся подбор именно так и выглядит. show -p ActiveState
+  # отдаёт его явно; иначе restart --no-block убивал идущий blockcheck, и
+  # каждый повтор «up» начинал перебор заново.
+  strategy_state="$(systemctl show -p ActiveState --value zapret2-strategy.service 2>/dev/null || true)"
+  case "$strategy_state" in
+    active|activating|reloading) exit 0 ;;
+  esac
   last_iface=""; last_at=0
   [ -r "$mark" ] && read -r last_iface last_at <"$mark" 2>/dev/null
   case "$last_at" in ''|*[!0-9]*) last_at=0 ;; esac

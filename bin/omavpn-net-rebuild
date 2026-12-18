@@ -89,15 +89,27 @@ case "$WATCH_WINDOW" in ''|*[!0-9]*) WATCH_WINDOW=300 ;; esac
 WATCH_WINDOW=$((10#$WATCH_WINDOW))
 [ "$WATCH_WINDOW" -lt "$WATCH_STEP" ] && WATCH_WINDOW=$WATCH_STEP
 [ "$WATCH_WINDOW" -gt 1800 ] && WATCH_WINDOW=1800
-# Потолок на `omavpn restart`: 150 с — с запасом внутри TimeoutStartSec юнита
-# (см. расчёт бюджета в system/omavpn-net-rebuild.service). Переопределяется
-# для тестов, чтобы проверить fail-open по таймауту без 150-секундной паузы.
+# Потолок на одну попытку `omavpn restart`: 150 с — с запасом внутри
+# TimeoutStartSec юнита (см. расчёт бюджета в system/omavpn-net-rebuild.service).
+# Переопределяется для тестов, чтобы проверить fail-open по таймауту без
+# 150-секундной паузы.
 RESTART_TIMEOUT="${OMAVPN_NET_RESTART_TIMEOUT:-150}"
 case "$RESTART_TIMEOUT" in ''|*[!0-9]*) RESTART_TIMEOUT=150 ;; esac
 RESTART_TIMEOUT=$((10#$RESTART_TIMEOUT))
 # 0 = «без таймаута» вернул бы исходный баг (oneshot живёт до systemd-таймаута),
 # поэтому ноль и меньше единицы трактуем как дефолт.
 [ "$RESTART_TIMEOUT" -lt 1 ] && RESTART_TIMEOUT=150
+# Суммарный бюджет фазы restart: все попытки и паузы между ними вместе.
+# Без него до 6 попыток по 150 с не влезали в TimeoutStartSec=300, systemd
+# убивал oneshot, trap гасил ребёнка, и fail-open suspend --force не
+# выполнялся — оставался мёртвый TUN. 150 с на попытку + 5 с на добивание
+# timeout'ом + 5 с запаса; вместе с SETTLE 15 + WAN 60 + пробами 16 + sleep 3
+# худший путь = 254 с, остаётся ~46 с на status и fail-open.
+RESTART_KILL_AFTER=5
+RESTART_BUDGET="${OMAVPN_NET_RESTART_BUDGET:-160}"
+case "$RESTART_BUDGET" in ''|*[!0-9]*) RESTART_BUDGET=160 ;; esac
+RESTART_BUDGET=$((10#$RESTART_BUDGET))
+[ "$RESTART_BUDGET" -lt 1 ] && RESTART_BUDGET=160
 
 log() { logger -t omavpn-net -- "$*" 2>/dev/null || true; }
 
@@ -410,8 +422,22 @@ restart_args=(restart)
 [ -n "$session_node" ] && restart_args+=(--expect-node "$session_node")
 [ -n "$session_mode" ] && restart_args+=(--expect-mode "$session_mode")
 out_file="$RUNTIME/omavpn-net.restart.out"
+# Бюджет цикла считается от начала фазы restart: каждая попытка получает
+# min(RESTART_TIMEOUT, остаток - RESTART_KILL_AFTER), чтобы сам timeout с
+# добиванием тоже уложился. Если на попытку или паузу+попытку места не
+# осталось — выходим из цикла с последним rc и уходим в fail-open.
+restart_started=$(date +%s)
 restart_try=0
+rc=1
 while : ; do
+  elapsed=$(( $(date +%s) - restart_started ))
+  remaining=$(( RESTART_BUDGET - elapsed ))
+  attempt_timeout=$(( remaining - RESTART_KILL_AFTER ))
+  [ "$attempt_timeout" -gt "$RESTART_TIMEOUT" ] && attempt_timeout=$RESTART_TIMEOUT
+  if [ "$attempt_timeout" -lt 1 ]; then
+    log "restart: бюджет ${RESTART_BUDGET} с исчерпан — прекращаю попытки"
+    break
+  fi
   restart_try=$((restart_try + 1))
   # `omavpn restart` может идти минуты. Без ограничения oneshot упрётся в
   # TimeoutStartSec юнита: systemd убьёт worker, trap погасит ребёнка, и fail-open
@@ -420,14 +446,14 @@ while : ; do
   # Без `--foreground` timeout сигналит контролируемому процессу (и может
   # зацепить его группу), но демоны туннеля живы, потому что spawn() в bin/omavpn
   # запускает их с start_new_session=True — они в собственной сессии.
-  timeout --kill-after=5 "$RESTART_TIMEOUT" "$OMAVPN" "${restart_args[@]}" >"$out_file" 2>&1 &
+  timeout --kill-after="$RESTART_KILL_AFTER" "$attempt_timeout" "$OMAVPN" "${restart_args[@]}" >"$out_file" 2>&1 &
   CHILD_PID=$!
   wait "$CHILD_PID"
   rc=$?
   CHILD_PID=""
   out=$(cat "$out_file" 2>/dev/null || true)
   if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
-    log "restart не уложился в ${RESTART_TIMEOUT} с — считаю неудачей и снимаю TUN (fail-open)"
+    log "restart не уложился в ${attempt_timeout} с — считаю неудачей и снимаю TUN (fail-open)"
   fi
   # Занятый ctrl.lock — не приговор: аудит/guard держат его десятки секунд.
   # Пустой старт сразу после смены WAN тоже: sing-box ещё не привязался к новой
@@ -445,6 +471,12 @@ while : ; do
   if [ "$rc" -eq 0 ] || [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ] \
      || [ "$retryable" -eq 0 ] \
      || [ "$restart_try" -ge "$RESTART_LOCK_TRIES" ]; then
+    break
+  fi
+  elapsed=$(( $(date +%s) - restart_started ))
+  remaining=$(( RESTART_BUDGET - elapsed ))
+  if [ $(( remaining - RESTART_KILL_AFTER - RESTART_LOCK_WAIT )) -lt 1 ]; then
+    log "restart: бюджет ${RESTART_BUDGET} с не оставляет времени на паузу и попытку — прекращаю"
     break
   fi
   log "restart: переходный отказ ($restart_try/$RESTART_LOCK_TRIES) — жду ${RESTART_LOCK_WAIT} с"
