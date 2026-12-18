@@ -300,8 +300,9 @@ if [ "${2:-}" = up ]; then
 fi
 case "${2:-}" in
   down|dhcp4-change|dhcp6-change)
-    /usr/local/bin/zapret2-strategy physical "${1:-}" || exit 0
-    systemctl start --no-block zapret2-strategy.service ;;
+    # Перебор без сети бессмысленен: blockcheck упадёт, а сервис останется
+    # выключенным. Перевязываем только WAN; подбор сделает следующий «up».
+    /usr/local/bin/zapret2-strategy physical "${1:-}" || exit 0 ;;
   connectivity-change) ;;
   *) exit 0 ;;
 esac
