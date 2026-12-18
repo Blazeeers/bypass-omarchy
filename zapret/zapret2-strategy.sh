@@ -352,9 +352,39 @@ service_ok() {
 
 start_service() {
   network_unchanged && zapret2_scope "$CFG" check || return 1
+  # Юнит мог остаться в failed после SIGTERM от прошлого перебора: без
+  # reset-failed systemd отказывает в start, и обход остаётся выключенным
+  # навсегда (инцидент 14.12.2026: zapret2.service failed с 00:48).
+  systemctl reset-failed "$SERVICE" >/dev/null 2>&1 || true
   systemctl start "$SERVICE" || return 1
   sleep 2
   network_unchanged && service_ok && { log "сервис $SERVICE активен, $NFQWS up, queue 300 на месте"; return 0; }
+  return 1
+}
+
+# Публичный DNS по 53 в РФ часто закрыт. Тогда blockcheck сравнивает ответ
+# системы с пустотой, объявляет «POSSIBLE DNS HIJACK» и требует DoH, а DoH со
+# штатным таймаутом 2 с на флапающем канале не отвечает — подбор умирает до
+# первой пробы («could not find working DoH server. exiting», инцидент
+# 14.12.2026). Проверяем сами: если публичный 53 недоступен, DoH-требование
+# отключаем и даём DoH больше времени.
+public_dns_ok() {
+  local server
+  for server in 1.1.1.1 8.8.8.8; do
+    if timeout 3 python3 - "$server" <<'PY' 2>/dev/null
+import socket, struct, sys
+server = sys.argv[1]
+name = b"\x07example\x03com\x00"
+query = struct.pack("!HHHHHH", 0x1234, 0x0100, 1, 0, 0, 0) + name + struct.pack("!HH", 1, 1)
+sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+sock.settimeout(2)
+sock.sendto(query, (server, 53))
+raise SystemExit(0 if sock.recv(512) else 1)
+PY
+    then
+      return 0
+    fi
+  done
   return 1
 }
 
@@ -447,7 +477,7 @@ rollback() {
   if [ -n "${PENDING_BACKUP:-}" ]; then
     systemctl stop "$SERVICE" || exit 1
     restore_config "$PENDING_BACKUP" || exit 1
-    if [ "$PENDING_ACTIVE" = 1 ] && zapret2_wan; then
+    if { [ "$PENDING_ACTIVE" = 1 ] || [ "${RESTORE_AFTER_FAIL:-0}" = 1 ]; } && zapret2_wan; then
       # Сеть могла смениться, пока шёл перебор (воткнули Ethernet, переключился
       # WAN). Конфиг уже восстановлен, поэтому возвращаем обход на актуальном
       # WAN: оставлять службу выключенной до следующего таймера нельзя — health
@@ -465,6 +495,25 @@ rollback() {
   elif ! (zapret2_wan && zapret2_scope "$CFG" check) &&
        systemctl is-active --quiet "$SERVICE"; then
     systemctl stop "$SERVICE" || rc=1
+  fi
+  # Сервис мог остаться в failed после SIGTERM от нашего же stop (гонка с
+  # активацией при старте сети). Это не ручной off: поднимаем обход обратно,
+  # иначе он выключен до следующего события — ровно то, что случилось
+  # 14.12.2026 (zapret2.service failed с 00:48 и до ручного запуска).
+  # На успешном пути (кэш-хит, ранний exit 0, PENDING_ACTIVE=0) PENDING_BACKUP
+  # уже пуст, а rc=0, поэтому RESTORE_AFTER_FAIL проверяем отдельно — иначе
+  # failed-юнит так и оставался бы выключенным после удачного прохода.
+  if { [ "$rc" -ne 0 ] || [ "${RESTORE_AFTER_FAIL:-0}" = 1 ]; } \
+     && [ -z "${PENDING_BACKUP:-}" ] \
+     && systemctl is-failed --quiet "$SERVICE" 2>/dev/null \
+     && zapret2_wan && zapret2_scope "$CFG" check; then
+    log "сервис $SERVICE в failed — поднимаю обратно"
+    if NETWORK="$(network_identity)" && start_service; then
+      :
+    else
+      log "сервис $SERVICE не поднялся — обход остаётся выключенным"
+      [ "$rc" -eq 0 ] && rc=1
+    fi
   fi
   exit "$rc"
 }
@@ -486,8 +535,16 @@ scan_and_apply() { # $1 netkey
   log "перебор: BATCH=1 TEST=standard DOMAINS=\"$BC_DOMAINS\" SCANLEVEL=$BC_LEVEL WAN=$WAN"
 
   bc_log="$(mktemp "$STATE_DIR/.blockcheck.XXXXXXXX")" || return 1
+  # 1.12.2026: подбор падал на DNS-стадии (публичный 53 недоступен → ложный
+  # «hijack» → DoH → таймаут 2 с). Даём DoH запас и отключаем его требование,
+  # когда публичного DNS нет вовсе; таймаут проб тоже поднят с 2 с.
+  bc_extra=(CURL_MAX_TIME="${BC_CURL_MAX_TIME:-5}")
+  if ! public_dns_ok; then
+    bc_extra+=(SECURE_DNS=0 CURL_MAX_TIME_DOH=8)
+    log "публичный DNS:53 недоступен — DoH-требование отключено (SECURE_DNS=0)"
+  fi
   timeout -k 15 "$BC_TIMEOUT" env -u http_proxy -u https_proxy -u HTTP_PROXY \
-    -u HTTPS_PROXY -u all_proxy -u ALL_PROXY BATCH=1 \
+    -u HTTPS_PROXY -u all_proxy -u ALL_PROXY "${bc_extra[@]}" BATCH=1 \
     TEST=standard \
     DOMAINS="$BC_DOMAINS" \
     IPVS="$WAN_FAMILY" \
@@ -527,8 +584,14 @@ scan_and_apply() { # $1 netkey
   # Сервис был выключен до перебора (человек выключил обход вручную):
   # стратегию сохраняем в кэш, но запуском не отменяем это решение.
   # PENDING_BACKUP сбрасываем, чтобы rollback по EXIT не поднял сервис.
+  # Исключение — failed-юнит (RESTORE_AFTER_FAIL=1): это не ручной off,
+  # его rollback поднимет после возврата с кодом 0.
   if [ "${PENDING_ACTIVE:-0}" != 1 ]; then
-    log "сервис был выключен до перебора — стратегия записана, запуск не делаю"
+    if [ "${RESTORE_AFTER_FAIL:-0}" = 1 ]; then
+      log "сервис был в failed до перебора — стратегия записана, подниму после"
+    else
+      log "сервис был выключен до перебора — стратегия записана, запуск не делаю"
+    fi
     cache_put "$key" "ok" "$best" || true
     PENDING_BACKUP=""
     return 0
@@ -586,6 +649,14 @@ run() { # $1 = force|normal
   PENDING_BACKUP=""
   active_before=0
   systemctl is-active --quiet "$SERVICE" && active_before=1
+  # failed — это не ручной off: юнит мог получить SIGTERM от прошлого перебора
+  # или от собственного ExecStartPre. Такой обход после перебора возвращаем,
+  # иначе он остаётся выключенным до следующего события сети (14.12.2026).
+  RESTORE_AFTER_FAIL=0
+  if [ "$active_before" = 0 ] && systemctl is-failed --quiet "$SERVICE" 2>/dev/null; then
+    RESTORE_AFTER_FAIL=1
+    log "сервис $SERVICE в failed — это не ручной off, верну его после перебора"
+  fi
   trap rollback EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
@@ -597,13 +668,19 @@ run() { # $1 = force|normal
     # обхода таймер не отменяет (begin_change снял PENDING_ACTIVE до stop).
     if [ "$PENDING_ACTIVE" = 1 ]; then
       start_service || die "не удалось применить WAN"
+    elif [ "${RESTORE_AFTER_FAIL:-0}" = 1 ]; then
+      log "сервис был в failed до настройки WAN — scope обновлён, верну после проверки"
     else
       log "сервис был выключен до настройки WAN — scope обновлён, запуск не делаю"
     fi
     PENDING_BACKUP=""
   elif ! systemctl is-active --quiet "$SERVICE"; then
     # scope уже верный, но сервис выключен вручную: ничего не запускаем.
-    log "сервис zapret выключен — работаю без запуска"
+    if [ "${RESTORE_AFTER_FAIL:-0}" = 1 ]; then
+      log "сервис $SERVICE в failed — верну после проверки"
+    else
+      log "сервис zapret выключен — работаю без запуска"
+    fi
   fi
   # Список доменов могли перезаписать обновлением пакета. Восстанавливаем до
   # любых проб: пустой hostlist означает «обход вроде есть, а трафика нет».

@@ -255,13 +255,50 @@ write_file "$NM_DIR/90-zapret2-strategy" 755 <<'EOF'
 # Автозапуск снят (ручное выключение или «Отключить всё») — событие сети не
 # должно запускать перебор и трогать nftables.
 systemctl is-enabled --quiet zapret2.service 2>/dev/null || exit 0
+#
+# Одно и то же «up» приходит от NetworkManager пачками (переподключение Wi-Fi,
+# DHCP, смена адреса). Полный перебор на каждое событие держал обход
+# выключенным по 10–20 минут и нередко оставлял его выключенным — на этом сгорел
+# день 14.12.2026. Поэтому: «up» того же интерфейса в пределах двух минут, а
+# также «up» во время уже идущего перебора перебор не запускают; «down» и смена
+# адреса только перевязывают WAN, без сканирования.
+mark=/run/omavpn-zapret2.dispatcher
+now="$(date +%s)"
+# Провалившаяся попытка сна (apple-dcp -16 при подключённом доке) не должна
+# запускать перебор: NetworkManager в это время снимает и поднимает сеть, но
+# это не пробуждение. 14.12.2026 такие события за 4.5 часа дали 401 «сон» и
+# 772 перезапуска стратегии, каждый — с SIGTERM идущему перебору.
+if [ -e /run/omavpn-sleep.pre ]; then exit 0; fi
+if [ -e /run/omavpn-sleep.failed ]; then
+  failed_at="$(stat -c %Y /run/omavpn-sleep.failed 2>/dev/null || echo 0)"
+  case "$failed_at" in ''|*[!0-9]*) failed_at=0 ;; esac
+  if [ "$failed_at" -gt 0 ] && [ $((now - failed_at)) -lt 15 ]; then
+    exit 0
+  fi
+fi
+if [ "${2:-}" = up ]; then
+  /usr/local/bin/zapret2-strategy physical "${1:-}" || exit 0
+  # is-active для Type=oneshot не считает активным состояние activating, а
+  # ещё не закончившийся подбор именно так и выглядит. show -p ActiveState
+  # отдаёт его явно; иначе restart --no-block убивал идущий blockcheck, и
+  # каждый повтор «up» начинал перебор заново.
+  strategy_state="$(systemctl show -p ActiveState --value zapret2-strategy.service 2>/dev/null || true)"
+  case "$strategy_state" in
+    active|activating|reloading) exit 0 ;;
+  esac
+  last_iface=""; last_at=0
+  [ -r "$mark" ] && read -r last_iface last_at <"$mark" 2>/dev/null
+  case "$last_at" in ''|*[!0-9]*) last_at=0 ;; esac
+  if [ "$last_iface" = "${1:-}" ] && [ $((now - last_at)) -lt 120 ]; then
+    exit 0
+  fi
+  printf '%s %s\n' "${1:-}" "$now" >"$mark" 2>/dev/null || true
+  # restart, а не start: start для активного юнита — no-op, и новый WAN остался
+  # бы без подбора до таймера.
+  systemctl restart --no-block zapret2-strategy.service
+  exit 0
+fi
 case "${2:-}" in
-  up)
-    /usr/local/bin/zapret2-strategy physical "${1:-}" || exit 0
-    # Новая физическая сеть: прежний перебор уже неактуален. restart, а не
-    # start: start для активного юнита — no-op, и новый WAN остался бы без
-    # подбора до таймера.
-    systemctl restart --no-block zapret2-strategy.service ;;
   down|dhcp4-change|dhcp6-change)
     /usr/local/bin/zapret2-strategy physical "${1:-}" || exit 0
     systemctl start --no-block zapret2-strategy.service ;;

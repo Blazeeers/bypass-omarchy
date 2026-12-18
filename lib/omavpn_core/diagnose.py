@@ -220,14 +220,23 @@ def _decide(
 
     # 2. Намерение «включён», а туннеля нет: это не сбой, а выключенный VPN.
     if desired == "on" and vpn_state != "on":
+        # Причина отказа старта обязана быть видна: «нет данных подписки» или
+        # «TUN поднят, но трафик не идёт» — это разные действия. Раньше карточка
+        # писала только «туннель не поднят», и после переустановки без подписки
+        # человек видел «VPN выключен» без объяснения (14.12.2026).
+        detail = "Намерение — включённый VPN, но туннель не поднят."
+        last_error = _text(vpn.get("last_error"))
+        if last_error:
+            detail = f"Намерение — включённый VPN, но туннель не поднят: {last_error}"
         items.append(
             _item(
                 "vpn_off",
                 "error",
                 "VPN выключен",
-                "Намерение — включённый VPN, но туннель не поднят.",
+                detail,
                 "vpn.on",
-                [f"desired: {desired}", f"vpn: {vpn_state}"],
+                [f"desired: {desired}", f"vpn: {vpn_state}"]
+                + ([f"error: {last_error}"] if last_error else []),
             )
         )
 
