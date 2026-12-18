@@ -16,6 +16,24 @@ UID_N=@UID@
 first="${1:-}"
 second="${2:-}"
 
+# Попытка сна, которая не состоялась (apple-dcp -16 при подключённом доке):
+# NetworkManager за время попытки успевает снять и поднять сеть, но это не
+# пробуждение. Пока идёт попытка или прошло меньше 15 с с её провала,
+# пересборку TUN не запускаем — иначе каждый 30-секундный цикл перезапускает
+# автоподбор zapret и рвёт туннель (14.12.2026: 401 попытка, 772 перезапуска).
+RUN_DIR="${OMAVPN_SLEEP_DIR:-/run}"
+if [ -e "$RUN_DIR/omavpn-sleep.pre" ]; then
+    exit 0
+fi
+if [ -e "$RUN_DIR/omavpn-sleep.failed" ]; then
+    failed_at="$(stat -c %Y "$RUN_DIR/omavpn-sleep.failed" 2>/dev/null || echo 0)"
+    case "$failed_at" in ''|*[!0-9]*) failed_at=0 ;; esac
+    now="$(date +%s)"
+    if [ "$failed_at" -gt 0 ] && [ $((now - failed_at)) -lt 15 ]; then
+        exit 0
+    fi
+fi
+
 if [ "$first" = "post" ]; then
     :                       # system-sleep, фаза post — работаем
 elif [ "$second" = "up" ] || [ "$second" = "dhcp4-change" ] \

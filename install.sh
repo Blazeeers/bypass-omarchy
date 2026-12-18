@@ -875,15 +875,18 @@ if [ -f "$HERE/bin/omavpn-agent" ] && [ -d "$HERE/lib/omavpn_core" ] \
   if [ "$UNIT_ACTION" = "install" ]; then
     commit_step "$STAGE_UNIT/omavpn-agent.service" "$AGENT_UNIT" \
       || tx_fail "Установка omavpn-agent.service не удалась."
-    warn "Агент поставлен в безопасном режиме (без --enable-actions)."
-    warn "Реальные действия включаются вручную правкой ExecStart юнита."
+    # Действия включены по умолчанию: панель — это кнопки, и на свежей
+    # установке они обязаны работать. Раньше юнит ставился в dry-run, и виджет
+    # мог только показывать статус: «Включить VPN» и «Обход» молчали до ручной
+    # правки ExecStart — именно на этом сгорела переустановка 14.12.2026.
+    say "Агент поставлен с включёнными действиями (--enable-actions)."
   elif [ "$UNIT_ACTION" = "preserve" ]; then
     # Не перезаписываем: у работающей установки там может быть
     # --enable-actions, и тихая замена на dry-run выключила бы лечение.
     say "omavpn-agent.service уже есть — оставляю как настроен"
-    if grep -q -- '--enable-actions' "$AGENT_UNIT" 2>/dev/null; then
-      warn "В существующем юните есть --enable-actions — это ваша настройка,"
-      warn "установщик её не меняет и реальные действия по умолчанию не включает."
+    if ! grep -q -- '--enable-actions' "$AGENT_UNIT" 2>/dev/null; then
+      warn "В существующем юните нет --enable-actions: панель не сможет"
+      warn "управлять VPN. Включить: omavpn-agent --enable-actions в ExecStart."
     fi
   else
     warn "Юнит не установлен: цель занята не обычным файлом."
@@ -1764,6 +1767,21 @@ fi
 # MTProto-прокси моста. Шаг некритичен: без Telegram всё остальное работает,
 # поэтому сбой даёт строку в итоге, а не провал установки.
 TELEGRAM_NOTE=""
+# Установщик моста кладём рядом с runtime: панель обновляет tg-ws-proxy своим
+# установщиком (под aarch64 он собирает venv из исходников — это не распаковка
+# архива). Без этой копии «Обновить» в виджете упиралась в manual-отказ.
+# Отдельная функция, а не шаг install_telegram: копия нужна и с --no-telegram.
+install_tgws_updater() {
+  [ -f "$HERE/tgwsproxy/install.sh" ] || return 0
+  local dst="$HOME_DIR/.local/share/omavpn/tgwsproxy"
+  mkdir -p "$dst" 2>/dev/null || return 0
+  install -m 0644 "$HERE/tgwsproxy/install.sh" "$dst/install.sh" 2>/dev/null || true
+  if [ -f "$HERE/tgwsproxy/README.md" ]; then
+    install -m 0644 "$HERE/tgwsproxy/README.md" "$dst/README.md" 2>/dev/null || true
+  fi
+  return 0
+}
+
 install_telegram() {
   if [ "$INSTALL_TELEGRAM" != 1 ]; then
     TELEGRAM_NOTE="telegram: пропущен — --no-telegram"
@@ -1802,6 +1820,7 @@ install_telegram() {
   return 0
 }
 install_telegram
+install_tgws_updater
 
 # --- zapret2: пакет и миграция с zapret1 ------------------------------------
 # Вызов стоит в самом конце: runtime и CLI уже разложены, root-часть отработала.

@@ -762,7 +762,8 @@ _STALE_WAN_CFG = (
 _KEY = "net-eth0-11_22_33_44_55_66"
 
 
-def _strategy_world(tmp_path: Path, *, active: bool, scope_ok: bool):
+def _strategy_world(tmp_path: Path, *, active: bool, scope_ok: bool,
+                    failed: bool = False, healthy: bool = False):
     """Песочница для run(): фейковые ip/systemctl/blockcheck, без живых служб."""
     env = _fake_tools(tmp_path, "eth0", "", "11:22:33:44:55:66")
     bindir = tmp_path / "bin"
@@ -773,6 +774,9 @@ def _strategy_world(tmp_path: Path, *, active: bool, scope_ok: bool):
     active_file = tmp_path / "active"
     if active:
         active_file.touch()
+    failed_file = tmp_path / "failed"
+    if failed:
+        failed_file.touch()
     calls = tmp_path / "calls"
     calls.touch()
     _stub(bindir, "id", "echo 0")
@@ -782,15 +786,29 @@ def _strategy_world(tmp_path: Path, *, active: bool, scope_ok: bool):
     _stub(bindir, "systemctl", """
 case "$1" in
   is-active) test -f "$ACTIVE" ;;
+  is-failed) test -f "$FAILED" ;;
+  reset-failed) echo reset-failed >> "$CALLS"; rm -f -- "$FAILED" ;;
   stop) echo stop >> "$CALLS"; rm -f -- "$ACTIVE" ;;
-  start) echo start >> "$CALLS"; touch "$ACTIVE" ;;
+  start) echo start >> "$CALLS"
+         if [ -f "$FAILED" ]; then exit 1; fi
+         touch "$ACTIVE" ;;
   *) exit 99 ;;
 esac
 """)
     # Прямые проверки не проходят: результат перебора в кэш идёт как no-strategy,
     # но сам факт запуска службы виден по $CALLS.
-    _stub(bindir, "curl", "echo 503")
-    _stub(bindir, "yt-dlp", "exit 1")
+    if healthy:
+        _stub(bindir, "curl", """
+case "$*" in
+  *youtube.com*) echo 200 ;;
+  *generate_204*) echo 204 ;;
+  *) echo 300000 ;;
+esac
+""")
+        _stub(bindir, "yt-dlp", "echo https://video.example/x")
+    else:
+        _stub(bindir, "curl", "echo 503")
+        _stub(bindir, "yt-dlp", "exit 1")
     _stub(tmp_path, "blockcheck2.sh", """
 echo '* COVERAGE'
 echo '2/2 : --filter-tcp=443 --filter-l7=tls --payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:tcp_md5'
@@ -801,7 +819,7 @@ echo '2/2 : --filter-tcp=443 --filter-l7=tls --payload=tls_client_hello --lua-de
                ZAPRET2_STATE_DIR=str(tmp_path / "etc"),
                ZAPRET2_HOSTS_FILE=str(hosts), STATE_DIR=str(state),
                LOG=str(tmp_path / "log"), LOCK=str(tmp_path / "lock"),
-               ACTIVE=str(active_file), CALLS=str(calls))
+               ACTIVE=str(active_file), FAILED=str(failed_file), CALLS=str(calls))
     return env, cfg, calls, state
 
 
@@ -848,6 +866,55 @@ def test_run_with_correct_scope_leaves_disabled_service_off(tmp_path: Path):
     assert "сервис zapret выключен — работаю без запуска" in done.stdout
     assert "сервис был выключен до перебора" in done.stdout
     assert _starts(calls) == []
+    assert "status=ok" in (state / f"{_KEY}.conf").read_text()
+
+
+def _seed_ok_cache(tmp_path: Path, key: str) -> None:
+    state = tmp_path / "state"
+    state.mkdir(exist_ok=True)
+    (state / f"{key}.conf").write_text(
+        "status=ok\nupdated=9999999999\nwan=eth0\nstrategy=\n", encoding="utf-8")
+    (state / f"{key}.opt").write_text(
+        DEFAULT_OPT.split('"')[1].strip(), encoding="utf-8")
+
+
+@pytest.mark.parametrize("scope_ok", [True, False])
+def test_run_restores_failed_service_on_cache_hit(tmp_path: Path, scope_ok: bool):
+    """failed-юнит — не ручной off: даже успешный кэш-хит обязан его поднять."""
+    env, _cfg, calls, _state = _strategy_world(
+        tmp_path, active=False, scope_ok=scope_ok, failed=True, healthy=True)
+    _seed_ok_cache(tmp_path, _KEY)
+
+    done = _run("run", env=env)
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "кэш работает" in done.stdout
+    assert "работаю без запуска" not in done.stdout
+    lines = calls.read_text().splitlines()
+    assert lines.count("start") == 1, f"failed-юнит не поднят: {lines}"
+    assert "reset-failed" in lines
+    assert lines.index("reset-failed") < lines.index("start")
+    assert (tmp_path / "active").exists()
+    assert not (tmp_path / "failed").exists()
+
+
+def test_run_restores_failed_service_after_successful_scan(tmp_path: Path):
+    """Успешный перебор при PENDING_ACTIVE=0 (юнит был failed) не должен
+    оставлять службу в failed."""
+    env, _cfg, calls, state = _strategy_world(
+        tmp_path, active=False, scope_ok=True, failed=True, healthy=True)
+
+    done = _run("rescan", env=env)
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "найдена стратегия" in done.stdout
+    assert "работаю без запуска" not in done.stdout
+    lines = calls.read_text().splitlines()
+    assert lines.count("start") == 1, f"failed-юнит не поднят: {lines}"
+    assert "reset-failed" in lines
+    assert lines.index("reset-failed") < lines.index("start")
+    assert (tmp_path / "active").exists()
+    assert not (tmp_path / "failed").exists()
     assert "status=ok" in (state / f"{_KEY}.conf").read_text()
 
 
