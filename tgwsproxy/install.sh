@@ -116,6 +116,26 @@ install_source() { # $1 — версия (тег без v)
     warn "cryptography не поставилась — прокси пойдёт через системный libcrypto;"
     warn "  если и его нет, поставь openssl: пакет libssl (Debian-подобные)"
   fi
+  # Начиная с 1.12 консольный путь подключает cf_h2 → httpx, а --no-deps его не
+  # ставит: прокси падал на первом импорте (ModuleNotFoundError: No module named
+  # 'httpx', инцидент 14.12.2026). Требование берём из метаданных собранного
+  # пакета — у 1.10 httpx нет, у 1.12+ он идёт с пином версии и extra [http2].
+  local httpx_req=""
+  httpx_req="$("$VENV_DIR/bin/python" - <<'PY' 2>/dev/null || true
+from importlib.metadata import requires
+for req in requires("tg-ws-proxy") or []:
+    if req.split(";", 1)[0].strip().lower().startswith("httpx"):
+        print(req.split(";", 1)[0].strip())
+        break
+PY
+)"
+  if [ -n "$httpx_req" ]; then
+    say "Зависимость консольного пути: $httpx_req"
+    if ! "$VENV_DIR/bin/pip" install --quiet "$httpx_req"; then
+      echo "ОШИБКА: не удалось поставить $httpx_req — без него tg-ws-proxy ≥1.12 не запустится." >&2
+      exit 1
+    fi
+  fi
   # Консольная сборка не создаёт конфиг сама: виджет берёт из него secret/port.
   mkdir -p "$(dirname "$CONF")"
   if [ ! -f "$CONF" ]; then
@@ -257,8 +277,17 @@ HOST="$(read_conf host 127.0.0.1)"
 
 say "Запуск"
 if pgrep -x tg-ws-proxy >/dev/null 2>&1; then
-  say "уже запущен"
-else
+  if [ "$FRESH_INSTALL" = 1 ]; then
+    # FORCE-переустановка: старый процесс держит уже удалённый venv и новую
+    # версию не подхватит. Без перезапуска «обновили», а работает старый код
+    # (14.12.2026: версия 1.12.0 в файле, в памяти — 1.10.4).
+    pkill -x tg-ws-proxy 2>/dev/null || true
+    sleep 1
+  else
+    say "уже запущен"
+  fi
+fi
+if ! pgrep -x tg-ws-proxy >/dev/null 2>&1; then
   setsid -f "$BIN" >/dev/null 2>&1 || {
     echo "ОШИБКА: не удалось запустить $BIN" >&2
     exit 1
