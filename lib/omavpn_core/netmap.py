@@ -149,6 +149,10 @@ def _dict(value: Any) -> dict:
     return value if isinstance(value, dict) else {}
 
 
+def _list_value(value: Any) -> list:
+    return value if isinstance(value, list) else []
+
+
 def _bool(value: Any, default: bool = False) -> bool:
     return value if isinstance(value, bool) else default
 
@@ -508,6 +512,11 @@ def build_map(
     telegram_via, telegram_reason = _telegram_client(snapshot, tgws_reason)
     tun_iface = _text(vpn.get("tun_iface")) or "omavpn0"
     routing_all = _text(source.get("routing_mode")).lower() == "all"
+    outside_raw = _dict(routes.get("outside_tun"))
+    outside_domains = [_text(x) for x in _list_value(outside_raw.get("domains")) if _text(x)]
+    outside_cidrs = [_text(x) for x in _list_value(outside_raw.get("cidrs")) if _text(x)]
+    # В «Максимуме» direct-исключений нет — ветка вне TUN неактивна.
+    outside_enabled = _bool(outside_raw.get("enabled"), False) and not routing_all
 
     nodes = [
         {
@@ -516,6 +525,13 @@ def build_map(
             "label": "Интернет",
             "detail": "",
             "active": True,
+        },
+        {
+            "id": "outside",
+            "kind": "outside",
+            "label": "Вне TUN",
+            "detail": "напрямую, не зависит от VPN",
+            "active": outside_enabled,
         },
         {
             "id": "tun",
@@ -550,6 +566,7 @@ def build_map(
     ]
     edges = [
         {"from": "wan", "to": "tun"},
+        {"from": "wan", "to": "outside"},
         {"from": "tun", "to": "direct"},
         {"from": "tun", "to": "dpi"},
         {"from": "tun", "to": "vpn"},
@@ -674,13 +691,66 @@ def build_map(
 
     profiles_out: list[dict] = []
     covered: set[str] = set()
+    # Критичные сервисы вне TUN (route_exclude_address): показываем отдельной
+    # веткой «Вне TUN», а не внутри обычного «Напрямую» — они идут мимо
+    # omavpn0 и переживают рестарты VPN. В «Максимуме» список выключен.
+    outside_keys: set[str] = set()
+    outside_targets: dict[str, dict] = {}
+    if outside_enabled:
+        for raw_dom in outside_domains:
+            address = _address(raw_dom)
+            if address is None:
+                continue
+            key, display, port = address
+            if key in outside_keys:
+                continue
+            outside_keys.add(key)
+            cat_id, cat_label, known = _classify_service(key)
+            item = outside_targets.get(cat_id)
+            if item is None:
+                item = {
+                    "id": cat_id,
+                    "label": cat_label,
+                    "path": "outside",
+                    "intended": "outside",
+                    "reason": "вне TUN: идёт напрямую, не зависит от VPN",
+                    "domains": [],
+                    "domain_intents": [],
+                    "count": 0,
+                }
+                outside_targets[cat_id] = item
+                targets.append(item)
+            if display not in item["domains"]:
+                item["domains"].append(display)
+                item["domain_intents"].append("outside")
+                item["count"] = len(item["domains"])
+                if not known and item["count"] > 1:
+                    item["label"] = registrable_domain(key)
+            paths[_address_key(key, port)] = {"path": "outside",
+                                               "reason": item["reason"]}
+        for cidr in outside_cidrs:
+            item = {
+                "id": "cidr:" + cidr,
+                "label": cidr,
+                "path": "outside",
+                "intended": "outside",
+                "reason": "вне TUN: сеть идёт напрямую, не зависит от VPN",
+                "domains": [],
+                "domain_intents": [],
+                "count": 0,
+            }
+            targets.append(item)
+            paths[cidr] = {"path": "outside", "reason": item["reason"]}
+    covered.update(outside_keys)
     for item in source.get("profiles") or []:
         if not isinstance(item, dict):
             continue
         pid = _text(item.get("id"))
         if not pid or not _bool(item.get("enabled")):
             continue
-        routes_for_pid = profile_domains.get(pid) or {}
+        routes_for_pid = {key: value
+                          for key, value in (profile_domains.get(pid) or {}).items()
+                          if key not in covered}
         if not routes_for_pid:
             continue
         doms = list(routes_for_pid.values())
@@ -810,4 +880,11 @@ def build_map(
         "vpn_mode": _text(vpn.get("mode")) or "tun",
         "vpn_server": _text(vpn.get("node_name")) or "",
         "tun_iface": tun_iface,
+        # Список критичных доменов/CIDR вне TUN и его активность (в
+        # «Максимуме» выключен). QML показывает отдельную ветку над «Прямо».
+        "outside_tun": {
+            "enabled": outside_enabled,
+            "domains": list(outside_domains),
+            "cidrs": list(outside_cidrs),
+        },
     }
