@@ -49,6 +49,7 @@ Item {
 
   readonly property bool hasAgent: root.snapshot !== null
     && root.snapshot !== undefined && Number(root.snapshot.rev || 0) > 0
+  readonly property bool stale: Backend.snapshotStale === true
   readonly property string level: String(root.iconState.level || "unknown")
   readonly property bool busy: root.iconState.busy === true
 
@@ -64,6 +65,7 @@ Item {
 
   readonly property string healthText: {
     if (!root.hasAgent) return "нет связи с агентом"
+    if (root.stale) return "данные устарели"
     var checked = Number(root.healthState.checked || 0)
     if (checked <= 0) return "проверок ещё не было"
     if (root.healthState.stale === true) return "проверка устарела"
@@ -95,6 +97,7 @@ Item {
 
   readonly property string subtitle: {
     if (!root.hasAgent) return "нет связи с агентом"
+    if (root.stale) return "данные устарели — агент не присылает свежий снимок"
     var base = root.vpnText + " · " + root.healthText
     return root.livenessText !== "" ? base + " · " + root.livenessText : base
   }

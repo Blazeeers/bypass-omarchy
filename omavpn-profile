@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Запуск профиля диагностики прямо из checkout репозитория, без установки и сети.
+# Пример: ./omavpn-profile --label ethernet-on-before-wifi
+set -euo pipefail
+HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+exec "$HERE/bin/omavpn-profile" "$@"

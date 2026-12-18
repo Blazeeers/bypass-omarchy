@@ -42,6 +42,8 @@ Item {
     ? root.snapshot : ({})
   readonly property bool hasAgent: root.snapshot !== null && root.snapshot !== undefined
     && Number(root.snap.rev || 0) > 0
+  readonly property bool staleData: !root.preview && root.hasAgent
+    && Backend.snapshotStale === true
 
   readonly property var vpn: (root.snap.vpn && typeof root.snap.vpn === "object")
     ? root.snap.vpn : ({})
@@ -73,13 +75,15 @@ Item {
       || String(h.verdict || "") === "tuning"
   }
   readonly property bool showDiagnose: root.hasAgent
+    && !root.staleData
     && !root.activityBusy
     && root.diagnoseItems.length > 0
     && root.diagnoseLevel !== "ok"
 
   readonly property var outdated: (root.updates.outdated
     && root.updates.outdated.length) ? root.updates.outdated : []
-  readonly property bool showUpdates: root.hasAgent && root.outdated.length > 0
+  readonly property bool showUpdates: root.hasAgent && !root.staleData
+    && root.outdated.length > 0
 
   readonly property string fontFamily: Style.font.family
   readonly property color fg: Commons.Color.foreground
@@ -172,6 +176,27 @@ Item {
       }
     }
 
+    // Данные давно не обновлялись — не выдаём старую картину за живую.
+    Card {
+      width: parent.width
+      visible: root.staleData
+      title: "Данные устарели"
+      icon: "◆"
+      foreground: root.fg
+      accent: root.accent
+      urgent: root.urgent
+
+      Text {
+        width: parent.width
+        text: "Агент omavpn давно не присылал свежий снимок. Старые данные скрыты, пока связь не восстановится."
+        textFormat: Text.PlainText
+        color: root.dim
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.bodySmall
+        wrapMode: Text.WordWrap
+      }
+    }
+
     // --- 2. Диагностика (только когда есть проблемы) ---------------------
     DiagnoseCard {
       width: parent.width
@@ -188,7 +213,7 @@ Item {
     // --- 3. Сценарии: чипы над графом ------------------------------------
     PresetChips {
       width: parent.width
-      visible: root.hasAgent || root.preview
+      visible: (root.hasAgent && !root.staleData) || root.preview
       previewModel: root.presetsPreview
       foreground: root.fg
       accent: root.accent
@@ -199,7 +224,7 @@ Item {
     // --- 4. Путь трафика: главный экран управления -----------------------
     NetworkMap {
       width: parent.width
-      visible: root.hasAgent || root.preview
+      visible: (root.hasAgent && !root.staleData) || root.preview
       netmap: root.netmap
       traffic: root.traffic
       profilesOverride: root.profilesOverride
@@ -216,7 +241,7 @@ Item {
     // --- 5. Аварийно: одна красная кнопка --------------------------------
     PanicButton {
       width: parent.width
-      visible: root.hasAgent || root.preview
+      visible: (root.hasAgent && !root.staleData) || root.preview
       previewModel: root.panicPreview
       foreground: root.fg
       warning: Commons.Color.warning

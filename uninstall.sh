@@ -129,7 +129,8 @@ rm -f "$HOME_DIR/.config/systemd/user/omavpn-agent.service" \
       "$HOME_DIR/.config/systemd/user/omavpn-autoupdate.service" \
       "$HOME_DIR/.config/systemd/user/omavpn-autoupdate.timer"
 systemctl --user daemon-reload >/dev/null 2>&1 || true
-rm -f "$HOME_DIR/.local/bin/omavpn-agent" "$HOME_DIR/.local/bin/omavpnctl"
+rm -f "$HOME_DIR/.local/bin/omavpn-agent" "$HOME_DIR/.local/bin/omavpnctl" \
+      "$HOME_DIR/.local/bin/omavpn-profile"
 rm -rf "$HOME_DIR/.local/lib/omavpn_core"
 
 # Проверка обновлений и CLI виджета: без этого «полное удаление» оставляло
@@ -280,7 +281,8 @@ if [ "$PURGE" = "--purge" ]; then
   done
   # Бэкапы runtime, которые транзакция install.sh кладёт рядом с целями.
   rm -f "$HOME_DIR/.local/bin/omavpn-agent.bak-"* \
-        "$HOME_DIR/.local/bin/omavpnctl.bak-"* 2>/dev/null || true
+        "$HOME_DIR/.local/bin/omavpnctl.bak-"* \
+        "$HOME_DIR/.local/bin/omavpn-profile.bak-"* 2>/dev/null || true
   rm -rf "$HOME_DIR/.local/lib/omavpn_core.bak-"* 2>/dev/null || true
   systemctl --user daemon-reload >/dev/null 2>&1 || true
   echo "Удалено полностью (бинари, агент, конфиги, состояние)."

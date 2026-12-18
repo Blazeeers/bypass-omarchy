@@ -70,6 +70,21 @@ QtObject {
   // Источник данных: true — omavpnctl watch (сокет недоступен).
   property bool fallbackActive: false
 
+  // --- свежесть снимка --------------------------------------------------
+  // Виджет не должен вечно показывать старый снапшот как живой: если после
+  // принятого state долго нет нового (агент завис/событие потерялось),
+  // snapshotStale становится true, а transport сам добирает status.snapshot.
+  property double _snapshotAt: 0
+  property int _clockTick: 0
+  readonly property int resyncAfterMs: 15000
+  readonly property int staleAfterMs: 30000
+  readonly property bool snapshotStale: {
+    if (root.rev <= 0 || root._snapshotAt <= 0) return false
+    // _clockTick — зависимость, чтобы свойство пересчитывалось по таймеру.
+    if (root._clockTick < 0) return false
+    return (Date.now() - root._snapshotAt) > root.staleAfterMs
+  }
+
   // --- настройки --------------------------------------------------------
   readonly property int queueLimit: 60
   // Базовый дедлайн для быстрых чтений. Долгие методы получают свой по
@@ -166,6 +181,23 @@ QtObject {
     onTriggered: root._expirePending()
   }
 
+  // Пересчёт возраста снимка для индикатора «данные устарели».
+  property Timer freshnessTimer: Timer {
+    interval: 5000
+    repeat: true
+    running: root.rev > 0
+    onTriggered: root._clockTick += 1
+  }
+
+  // Страховка от потерянного события state: если снимок давно не обновлялся,
+  // сами запрашиваем status.snapshot по живому RPC (только чтение).
+  property Timer resyncTimer: Timer {
+    interval: root.resyncAfterMs
+    repeat: true
+    running: root._rpcUp
+    onTriggered: root._resyncIfStale()
+  }
+
   // Фолбэк без сокета: stdout omavpnctl watch — тот же NDJSON.
   property Process fallbackWatch: Process {
     command: [root.ctlPath, "--socket", root.socketPath, "watch"]
@@ -223,6 +255,12 @@ QtObject {
     })
   }
 
+  function _resyncIfStale() {
+    if (!root._rpcUp) return
+    if (root.rev <= 0 || (Date.now() - root._snapshotAt) >= root.resyncAfterMs)
+      root.requestStatus()
+  }
+
   // --- разбор строк -----------------------------------------------------
   function _onRpcLine(line) {
     var message = root._parse(line)
@@ -275,6 +313,9 @@ QtObject {
       if (entry.callback) entry.callback(null, text)
       return
     }
+    // Успешный ответ по живому соединению снимает прошлую транспортную
+    // ошибку, чтобы «агент недоступен» не висел после восстановления.
+    if (root._rpcUp) root.lastError = ""
     if (entry.callback) entry.callback(message.result, null)
   }
 
@@ -297,9 +338,24 @@ QtObject {
 
   function _applyState(value, rev) {
     var nextRev = (rev !== undefined && rev !== null) ? Number(rev) : Number(value.rev || 0)
-    if (nextRev < root.rev) return
+    if (nextRev <= root.rev) {
+      // Перезапуск/пересоздание state.json может сбросить rev. Свежий снимок
+      // узнаём по updated: старый state из старого watcher-события его не
+      // перебьёт, а новый снимок с меньшим rev не потеряется навсегда.
+      // При том же rev тоже сверяем updated: запоздавшее старое событие с
+      // равным rev не должно перетирать более свежий снимок, а штатный
+      // requestStatus с теми же rev/updated (равенство) принимается.
+      var prevUpdated = Number((root.snapshot && root.snapshot.updated) || 0)
+      var nextUpdated = Number((value && value.updated) || 0)
+      if (nextRev < root.rev) {
+        if (!(nextUpdated > prevUpdated)) return
+      } else if (!(nextUpdated >= prevUpdated)) {
+        return
+      }
+    }
     root.snapshot = value
     root.rev = nextRev
+    root._snapshotAt = Date.now()
     root.lastError = ""
   }
 
@@ -308,6 +364,7 @@ QtObject {
     root._rpcUp = root.rpcSocket.connected
     if (root._rpcUp) {
       root._stopFallback()
+      root.lastError = ""
       root.requestStatus()
       root._updateReconnect()
       return
@@ -337,6 +394,7 @@ QtObject {
     if (root._rpcUp || root.watchSocket.connected || root.fallbackActive) return
     root.snapshot = ({})
     root.rev = 0
+    root._snapshotAt = 0
     root.job = null
   }
 

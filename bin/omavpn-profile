@@ -1,0 +1,27 @@
+#!/usr/bin/env python3
+"""Снимок-профиль для разбора инцидента: агент, сеть, маршруты, журналы.
+
+    omavpn-profile --label ethernet-before-wifi
+    omavpn-profile --output /tmp/omavpn-profile
+    omavpnctl profile
+
+Профиль собирается локально, без сети и без root, пишется одним каталогом
+(и .tar.gz рядом) в ~/.local/state/omavpn/profiles/. Секреты не читаются и
+маскируются. Подробности — в lib/omavpn_core/profile_snapshot.py.
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+LIB = REPO_ROOT / "lib"
+if str(LIB) not in sys.path:
+    sys.path.insert(0, str(LIB))
+
+from omavpn_core import profile_snapshot  # noqa: E402
+
+
+if __name__ == "__main__":
+    sys.exit(profile_snapshot.main())

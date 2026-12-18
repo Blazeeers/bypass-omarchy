@@ -20,7 +20,9 @@ Panel {
     ? Backend.snapshot : ({})
   readonly property var iconState: (root.snap.icon && typeof root.snap.icon === "object")
     ? root.snap.icon : ({})
-  readonly property string level: String(root.iconState.level || "unknown")
+  readonly property bool stale: Backend.snapshotStale === true
+  readonly property string level: root.stale ? "unknown"
+    : String(root.iconState.level || "unknown")
   readonly property bool busy: root.iconState.busy === true
   // Тихая иконка из настроек виджета: приглушаем, когда всё в порядке.
   readonly property bool quietBar: root.setting("quietBar", true) === true
@@ -60,7 +62,7 @@ Panel {
     active: true
     activeColor: root.level === "down" ? root.tintUrgent
       : (root.level === "degraded" ? root.warningColor : root.accentColor)
-    tooltipText: "Обходы: " + root.levelText()
+    tooltipText: root.stale ? "Обходы: данные устарели" : "Обходы: " + root.levelText()
     iconComponent: Component {
       StatusIcon {
         level: root.level

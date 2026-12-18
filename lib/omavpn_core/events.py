@@ -105,6 +105,14 @@ class EventBus:
         self._queue_maxsize = max(1, int(queue_maxsize))
         self._last_state_signature: Any = object()
         self._last_state_emit = float("-inf")
+        # Отложенный хвостовой state: при бурсте изменений нельзя терять
+        # последний снапшот. Держим один pending и выдаём его после окна
+        # дросселя (таймером на реальных часах или при следующем emit).
+        self._state_pending: dict[str, Any] | None = None
+        self._state_pending_due = 0.0
+        self._state_timer: threading.Timer | None = None
+        self._state_timer_gen = 0
+        self._state_auto_flush = clock is None
         self._dropped = 0
         self._closed = False
 
@@ -165,14 +173,29 @@ class EventBus:
         # last_error, имя узла или ссылку. Маскируем до дросселя и доставки.
         event = secrets.redact_obj(event)
 
+        deliver: list[dict[str, Any]] = []
         with self._lock:
             if self._closed:
                 return 0
-            if event_type == "state" and not self._passes_state_throttle(event):
-                return 0
+            now = self._clock()
+            # Сначала отдаём созревший хвостовой state: он не должен зависеть
+            # от того, что после него пришло новое событие.
+            due = self._take_due_state_locked(now)
+            if due is not None:
+                deliver.append(due["event"])
+            if event_type == "state":
+                self._gate_state_locked(event, now, deliver)
+            else:
+                deliver.append(event)
             subscribers = list(self._subscribers)
-            dropped = 0
 
+        delivered = 0
+        for item in deliver:
+            delivered += self._deliver(item, subscribers)
+        return delivered
+
+    def _deliver(self, event: dict[str, Any], subscribers: list[Subscriber]) -> int:
+        dropped = 0
         delivered = 0
         for subscriber in subscribers:
             if not subscriber.wants(event):
@@ -198,10 +221,13 @@ class EventBus:
         """Закрыть шину: новые события отбрасываются, подписки снимаются."""
         with self._lock:
             self._closed = True
+            self._cancel_state_timer_locked()
+            self._state_pending = None
+            self._state_pending_due = 0.0
             self._subscribers.clear()
 
-    def _passes_state_throttle(self, event: dict[str, Any]) -> bool:
-        """Дроссель ``state``. Вызывать под ``self._lock``."""
+    @staticmethod
+    def _state_signature(event: dict[str, Any]) -> Any:
         signature = (event.get("rev"), event.get("signature"))
         if signature == (None, None):
             # Событие без rev: сравниваем по содержимому, чтобы не спамить.
@@ -212,11 +238,82 @@ class EventBus:
                 )
             except (TypeError, ValueError):
                 signature = repr(sorted(body.items()))
-        now = self._clock()
+        return signature
+
+    def _take_due_state_locked(self, now: float) -> dict[str, Any] | None:
+        """Забрать отложенный state, если окно дросселя уже прошло."""
+        pending = self._state_pending
+        if pending is None or now < self._state_pending_due:
+            return None
+        self._state_pending = None
+        self._state_pending_due = 0.0
+        self._cancel_state_timer_locked()
+        self._last_state_signature = pending["signature"]
+        self._last_state_emit = now
+        return pending
+
+    def _gate_state_locked(
+        self,
+        event: dict[str, Any],
+        now: float,
+        deliver: list[dict[str, Any]],
+    ) -> None:
+        """Пропустить state сейчас или отложить самый свежий до конца окна."""
+        signature = self._state_signature(event)
+        if self._state_pending is not None:
+            # Заменяем отложенный промежуточный снапшот более новым; окно
+            # дросселя считается от последней фактической доставки.
+            if signature != self._state_pending["signature"]:
+                self._state_pending = {"event": event, "signature": signature}
+                self._schedule_state_timer_locked(self._state_pending_due - now)
+            return
         if signature == self._last_state_signature:
-            return False
+            return
         if now - self._last_state_emit < self._state_throttle:
-            return False
+            due = self._last_state_emit + self._state_throttle
+            self._state_pending = {"event": event, "signature": signature}
+            self._state_pending_due = due
+            self._schedule_state_timer_locked(due - now)
+            return
         self._last_state_signature = signature
         self._last_state_emit = now
-        return True
+        deliver.append(event)
+
+    def _cancel_state_timer_locked(self) -> None:
+        self._state_timer_gen += 1
+        timer = self._state_timer
+        self._state_timer = None
+        if timer is not None:
+            try:
+                timer.cancel()
+            except Exception:
+                pass
+
+    def _schedule_state_timer_locked(self, delay: float) -> None:
+        if not self._state_auto_flush:
+            return
+        self._cancel_state_timer_locked()
+        generation = self._state_timer_gen
+        wait = max(0.001, float(delay))
+
+        def fire() -> None:
+            with self._lock:
+                if self._closed or generation != self._state_timer_gen:
+                    return
+                pending = self._state_pending
+                self._state_pending = None
+                self._state_pending_due = 0.0
+                self._state_timer = None
+                self._state_timer_gen += 1
+                if pending is None:
+                    return
+                now = self._clock()
+                self._last_state_signature = pending["signature"]
+                self._last_state_emit = now
+                subscribers = list(self._subscribers)
+            self._deliver(pending["event"], subscribers)
+
+        timer = threading.Timer(wait, fire)
+        timer.daemon = True
+        self._state_timer = timer
+        timer.start()
