@@ -4,7 +4,7 @@
 Формат — [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 версии — [SemVer](https://semver.org/lang/ru/).
 
-## [Unreleased]
+## [4.2.0] — 2026-12-18
 
 ### Добавлено
 - **Офлайн-профиль диагностики.** `./omavpn-profile` в корне репозитория
@@ -77,10 +77,6 @@
   устарел, очищает прежние транспортные ошибки после восстановления и
   скрывает старую диагностику/показывает «данные устарели» в шапке и
   виджете, если агент не отвечает дольше 30 с.
-
-## [4.1.4] — 2026-12-11
-
-### Исправлено
 - **Неудачная попытка сна больше не считается пробуждением.** `system-sleep`
   хук сравнивает boottime до и после: прирост меньше 10 с = система не спала
   (`apple-dcp … -16`/EBUSY при подключённом доке), и пересборка TUN не
@@ -130,6 +126,30 @@
 - **Health пересчитывается сразу после действий.** `vpn.on/off/restart` и
   `zapret.start/stop/restart` сбрасывают интервал health, поэтому панель не
   показывает «VPN выключен» ещё десять минут после включения.
+- **DPI-обход YouTube работает под policy-routing omavpn.** `zapret2_scope` и
+  временный nfqws2 в blockcheck2 получают `--bind-fix4`, иначе сгенерированные
+  fake/раздробленные пакеты возвращались в TUN `omavpn0` (правило
+  `iif lo lookup 2022`) и ни одна стратегия не проходила. Подбор сначала
+  пробует быстрый список кандидатов fake+split (с `fake SNI=google.com` для
+  googlevideo), затем полный standard; `merge_opt` восстанавливает
+  `--filter-*` по payload и получает отдельные argv; `verify_direct` берёт
+  ссылку yt-dlp напрямую через WAN (временное `ip rule` в подоболочке с trap,
+  застарелое правило снимается до add), проверка идёт по `youtube.com` и
+  `redirector.googlevideo.com`. PR
+  [#25](https://github.com/Blazeeers/bypass-omarchy/pull/25).
+
+Спасибо [@ferlhd](https://github.com/ferlhd) за PR
+[#21](https://github.com/Blazeeers/bypass-omarchy/pull/21),
+[#22](https://github.com/Blazeeers/bypass-omarchy/pull/22),
+[#23](https://github.com/Blazeeers/bypass-omarchy/pull/23),
+[#24](https://github.com/Blazeeers/bypass-omarchy/pull/24) и
+[#25](https://github.com/Blazeeers/bypass-omarchy/pull/25): разбор инцидента
+14.12.2026, возврат обхода и VPN после сбоев, свежесть панели с офлайн-профилем
+диагностики, критичные сервисы вне TUN и обход YouTube.
+
+## [4.1.4] — 2026-12-11
+
+### Исправлено
 - **TUN больше не остаётся без физического WAN после сна.** Появление
   `default route` через собственный `omavpn0` больше не считается признаком
   живой сети: `omavpn on/restart` ждёт маршрут через реальный интерфейс и без
