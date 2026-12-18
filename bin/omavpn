@@ -452,6 +452,10 @@ DIRECT_OUTSIDE_TUN_FILE = CONF / "direct_outside_tun.txt"
 # принимает только IP/CIDR, а DNS может отвечать медленно или быть недоступен.
 OUTSIDE_TUN_CACHE = CACHE / "outside_tun_ips.json"
 OUTSIDE_TUN_TTL = 600
+# Мёртвый DNS не должен держать ctrl.lock десятками секунд: резолв одного
+# домена ограничен, а на весь вызов outside_tun_cidrs есть общий бюджет.
+OUTSIDE_TUN_RESOLVE_TIMEOUT = 2.0
+OUTSIDE_TUN_RESOLVE_BUDGET = 5.0
 # Процессы, которым нужен прямой выход (Steam Remote Play: клиент соединяется
 # с ПК по IP пира, а внешний адрес Steam проверяет через steamwebhelper —
 # через туннель Steam видит «чужой» IP и отказывается стримить «вне дома»).
@@ -3447,10 +3451,39 @@ def outside_tun_entries() -> tuple[list[str], list[str]]:
     return domains, cidrs
 
 
-def _outside_tun_cache() -> dict:
-    data = load_json(OUTSIDE_TUN_CACHE, {})
-    domains = data.get("domains") if isinstance(data, dict) else None
-    return domains if isinstance(domains, dict) else {}
+def _outside_tun_file_mtime() -> float:
+    try:
+        return DIRECT_OUTSIDE_TUN_FILE.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def _resolve_outside_tun_domain_limited(domain: str, timeout: float) -> list[str]:
+    """_resolve_outside_tun_domain с таймаутом.
+
+    socket.getaddrinfo не прерывается таймаутом Python и на мёртвом DNS висит
+    десятками секунд, удерживая ctrl.lock. Резолвим в daemon-потоке: по
+    истечении timeout возвращаем пустой список (как при ошибке DNS — прежний
+    кэш сохранится), а зависший поток не помешает выходу процесса.
+    """
+    if timeout <= 0:
+        return []
+    box: list[list[str]] = []
+    done = threading.Event()
+
+    def worker() -> None:
+        try:
+            box.append(_resolve_outside_tun_domain(domain))
+        except Exception:  # noqa: BLE001 — ошибка резолва = пустой результат
+            box.append([])
+        finally:
+            done.set()
+
+    threading.Thread(target=worker, daemon=True,
+                     name=f"outside-tun-resolve-{domain}").start()
+    if not done.wait(timeout):
+        return []
+    return box[0] if box else []
 
 
 def outside_tun_cidrs(*, allow_resolve: bool = True,
@@ -3460,10 +3493,22 @@ def outside_tun_cidrs(*, allow_resolve: bool = True,
     Домены резолвятся системным DNS и кэшируются на ttl секунд. Если резолв не
     удался, остаётся прежний кэш. allow_resolve=False только читает кэш и файл:
     так build_singbox не ходит в сеть на каждом вызове и в тестах.
+    В «Максимуме» (route_final=proxy) исключения из TUN не используются — DNS
+    не трогаем; правка direct_outside_tun.txt (mtime) сбрасывает свежесть
+    кэша, чтобы новый список применился, не дожидаясь TTL.
     """
     domains, cidrs = outside_tun_entries()
-    old = _outside_tun_cache()
+    cache_data = load_json(OUTSIDE_TUN_CACHE, {})
+    if not isinstance(cache_data, dict):
+        cache_data = {}
+    old = cache_data.get("domains")
+    if not isinstance(old, dict):
+        old = {}
+    file_mtime = _outside_tun_file_mtime()
+    file_changed = cache_data.get("file_mtime") != file_mtime
+    resolve = allow_resolve and route_final() != "proxy"
     now = time.time()
+    deadline = now + OUTSIDE_TUN_RESOLVE_BUDGET
     resolved: dict[str, dict] = {}
     for dom in domains:
         prev = old.get(dom) if isinstance(old.get(dom), dict) else {}
@@ -3473,16 +3518,22 @@ def outside_tun_cidrs(*, allow_resolve: bool = True,
             ts = float(prev.get("ts") or 0)
         except (TypeError, ValueError):
             ts = 0.0
-        fresh = bool(ips) and ts > 0 and (now - ts) < ttl
-        if not fresh and allow_resolve:
-            found = _resolve_outside_tun_domain(dom)
-            if found:
-                ips, ts = found, now
+        fresh = (bool(ips) and ts > 0 and (now - ts) < ttl
+                 and not file_changed)
+        if not fresh and resolve:
+            budget = min(OUTSIDE_TUN_RESOLVE_TIMEOUT, deadline - time.time())
+            if budget > 0:
+                found = _resolve_outside_tun_domain_limited(dom, budget)
+                if found:
+                    ips, ts = found, now
         if ips:
             resolved[dom] = {"ts": ts, "ips": ips}
-    if allow_resolve and resolved != old:
+    changed = resolved != old or (
+        resolve and cache_data.get("file_mtime") != file_mtime)
+    if resolve and changed:
         try:
-            save_json(OUTSIDE_TUN_CACHE, {"version": 1, "domains": resolved})
+            save_json(OUTSIDE_TUN_CACHE, {
+                "version": 1, "domains": resolved, "file_mtime": file_mtime})
         except OSError as exc:
             warn(f"не удалось сохранить кэш {OUTSIDE_TUN_CACHE.name}: {exc}")
     result = list(cidrs)
@@ -4906,7 +4957,9 @@ def _cmd_on_impl(profile_index: int | None, node_index: int | None, mode: str | 
         server_ips, _ = endpoints
         # Обновляем IP-исключения direct_outside_tun.txt до сборки: DNS-резолв
         # с TTL делается здесь, а build_singbox только читает готовый кэш.
-        outside_tun_cidrs(ttl=0)
+        # В «Максимуме» (final=proxy) исключения не используются — не резолвим.
+        if route_final() != "proxy":
+            outside_tun_cidrs()
         strict_route = _truthy(s.get("strict_route", False))
         sb_cfg = build_singbox(profile_index, strict_route, endpoints=endpoints)
         # Проверка на временной копии ДО записи: рабочий singbox.json не
@@ -5137,8 +5190,9 @@ def _validate_choice(profile_index: int, node_index: int, mode: str, strict: boo
             raise RuntimeError(f"конфиг Xray отклонён: {err}")
     if mode == "tun" and SB_BIN.exists():
         # Резолвим direct_outside_tun.txt так же, как в on: проверочный конфиг
-        # должен совпадать с рабочим.
-        outside_tun_cidrs(ttl=0)
+        # должен совпадать с рабочим. В «Максимуме» (final=proxy) — не резолвим.
+        if route_final() != "proxy":
+            outside_tun_cidrs()
         path = STATE / "check-singbox.json"
         err = ""
         try:
