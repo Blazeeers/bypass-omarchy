@@ -6,7 +6,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=%h/.local/bin/omavpn-agent
+ExecStart=%h/.local/bin/omavpn-agent --enable-actions
 Restart=on-failure
 RestartSec=2
 # xray и sing-box запускаются через setsid, но остаются в cgroup агента.

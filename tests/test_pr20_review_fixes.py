@@ -56,10 +56,22 @@ def test_unit_timeout_covers_worst_case_run():
     )
     assert restart, "у restart нет дефолтного таймаута RESTART_TIMEOUT"
     # Таймаут должен реально применяться к вызову restart, а не лежать рядом.
-    assert re.search(r'timeout --kill-after=\d+ "\$RESTART_TIMEOUT" "\$OMAVPN"',
-                     worker), "restart не ограничен внешним timeout — юнит может убить worker"
+    assert re.search(
+        r'timeout --kill-after="\$RESTART_KILL_AFTER" "\$attempt_timeout" "\$OMAVPN"',
+        worker,
+    ), "restart не ограничен внешним timeout — юнит может убить worker"
+    # Суммарный бюджет цикла ретраев: все попытки и паузы между ними вместе.
+    budget = re.search(
+        r'RESTART_BUDGET="\$\{OMAVPN_NET_RESTART_BUDGET:-(\d+)\}"', worker
+    )
+    assert budget, "у цикла ретраев нет суммарного бюджета RESTART_BUDGET"
+    kill_after = int(re.search(r"^RESTART_KILL_AFTER=(\d+)$", worker, re.M).group(1))
+    # Одна попытка с добиванием timeout'ом обязана влезать в бюджет.
+    assert int(restart.group(1)) + kill_after <= int(budget.group(1)), (
+        "RESTART_TIMEOUT + добивание больше RESTART_BUDGET"
+    )
     # sleep 3 после restart и две паузы с запасом на запуск/лог.
-    worst = settle_cap + wan_cap + sum(probe_times) + int(restart.group(1)) + 3
+    worst = settle_cap + wan_cap + sum(probe_times) + int(budget.group(1)) + 3
 
     assert timeout >= 300, f"TimeoutStartSec={timeout} с: меньше согласованных 300"
     assert timeout > worst, (

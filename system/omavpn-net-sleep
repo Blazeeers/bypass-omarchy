@@ -6,8 +6,48 @@
 # BSSID), события "up" не будет, а туннель после сна всё равно мог собраться без
 # default route (17.11.2026). Вся работа — в фоне: systemd не должен ждать,
 # иначе тормозится и сам сон, и пробуждение.
-[ "${1:-}" = "post" ] || exit 0
+#
+# Отдельно различаем «проснулись» и «сон не состоялся». На Asahi apple-dcp
+# отказывает в power transition (-16, EBUSY) при подключённом доке/внешнем
+# экране, и systemd с интервалом ~30 с повторяет попытку: «Failed to put system
+# to sleep… Device or resource busy». Фаза post приходит и в этом случае, но это
+# не пробуждение: сеть в такой момент только что была снята и поднята заново.
+# 14.12.2026 из-за этого за 4.5 часа было 401 «сон» и 772 перезапуска
+# автоподбора zapret: каждый цикл убивал стратегию SIGTERM и дёргал TUN.
+# Поэтому сравниваем boottime до и после: прирост меньше 10 с = сна не было.
 
-setsid /etc/NetworkManager/dispatcher.d/95-omavpn-net post "${2:-}" \
-    >>/dev/null 2>&1 </dev/null &
+RUN_DIR="${OMAVPN_SLEEP_DIR:-/run}"
+UPTIME_FILE="${OMAVPN_UPTIME_FILE:-/proc/uptime}"
+HOOK="${OMAVPN_NET_HOOK:-/etc/NetworkManager/dispatcher.d/95-omavpn-net}"
+PRE="$RUN_DIR/omavpn-sleep.pre"
+FAILED="$RUN_DIR/omavpn-sleep.failed"
+
+boottime() {
+    awk '{print int($1)}' "$UPTIME_FILE" 2>/dev/null || echo 0
+}
+
+case "${1:-}" in
+    pre)
+        # Новый цикл сна: признак прошлой неудачной попытки больше не нужен.
+        rm -f "$FAILED"
+        boottime >"$PRE" 2>/dev/null || true
+        exit 0
+        ;;
+    post) : ;;
+    *) exit 0 ;;
+esac
+
+prev="$(cat "$PRE" 2>/dev/null || echo 0)"
+now="$(boottime)"
+rm -f "$PRE" 2>/dev/null || true
+case "$prev" in ''|*[!0-9]*) prev=0 ;; esac
+case "$now" in ''|*[!0-9]*) now=0 ;; esac
+if [ "$prev" -gt 0 ] && [ "$now" -gt 0 ] && [ $((now - prev)) -lt 10 ]; then
+    date +%s >"$FAILED" 2>/dev/null || true
+    logger -t omavpn-net "сон не состоялся (${now}−${prev} с) — сеть не трогаю" \
+        >/dev/null 2>&1 || true
+    exit 0
+fi
+
+setsid "$HOOK" post "${2:-}" >>/dev/null 2>&1 </dev/null &
 exit 0

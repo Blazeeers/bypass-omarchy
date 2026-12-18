@@ -122,6 +122,8 @@ _DOWNLOAD_TIMEOUT = 60
 _DOWNLOAD_MAX_BYTES = 200 * 1024 * 1024
 _DOWNLOAD_CHUNK = 64 * 1024
 _INSTALL_TIMEOUT = 900
+#: tg-ws-proxy собирается из исходников (venv + pip) — минуты, не секунды.
+_TGWS_INSTALL_TIMEOUT = 1800
 _VERIFY_TIMEOUT = 30
 
 
@@ -226,6 +228,18 @@ def installed_versions(
         _versions_file(paths.state_dir(root) / "versions.json"),
         _versions_file(share / "versions.json"),
     ]
+    # tg-ws-proxy ставит собственный установщик и пишет версию в
+    # ``<home>/.local/share/tgwsproxy/version``. ``versions.json`` пишет только
+    # наш установщик, а ручное обновление моста его не трогает — бейдж «есть
+    # обновление» висел уже после апдейта, а агент показывал старую версию
+    # (инцидент 14.12.2026). Файл компонента — источник номер один.
+    tgws_version_file = paths.root(root) / ".local" / "share" / "tgwsproxy" / "version"
+    try:
+        tgws_installed = tgws_version_file.read_text(encoding="utf-8").splitlines()[0].strip()
+    except (OSError, IndexError):
+        tgws_installed = ""
+    if tgws_installed:
+        sources.insert(0, {"tgws": tgws_installed})
     snapshot = store.load_json(paths.state_path(root), default=None)
     if isinstance(snapshot.data, dict):
         known = snapshot.data.get("installed")
@@ -1411,10 +1425,9 @@ def _default_verify(
             return False
         return all((share / "bin" / asset).is_file() for asset in _XRAY_ASSETS)
     if name == "tgws":
-        # Проверять share/bin бессмысленно: рабочий путь другой. Агент этот
-        # компонент не обновляет (TGWS_MANUAL_REASON), поэтому «успех» здесь
-        # запрещён даже для прямого вызова verify.
-        return False
+        # Проверять share/bin бессмысленно: рабочий путь другой. Контракт —
+        # версия из файла компонента, который пишет tgwsproxy/install.sh.
+        return bool(tgws_installed_version(root))
     if name == "zapret":
         target = share / "zapret"
         if not target.is_dir():
@@ -1903,6 +1916,87 @@ def update_component(
         return run_locked()
 
 
+def _tgws_component_installer(root: str | os.PathLike[str] | None) -> Path | None:
+    """Установщик tg-ws-proxy из установленной раскладки.
+
+    Fallback на репозиторий намеренно отсутствует: агент не должен запускать
+    произвольный ``tgwsproxy/install.sh`` из текущего каталога. Установщик
+    кладёт туда ``install.sh`` (рядом с runtime), и только этот путь считается
+    доверенным.
+    """
+    path = paths.root(root) / ".local/share/omavpn/tgwsproxy/install.sh"
+    return path if path.is_file() else None
+
+
+def tgws_installed_version(root: str | os.PathLike[str] | None) -> str:
+    """Версия моста по файлу компонента — источник правды для UI.
+
+    ``versions.json`` пишет только наш установщик; ручное обновление моста его
+    не трогает. Поэтому версию читаем там, куда её пишет ``tgwsproxy/install.sh``.
+    """
+    try:
+        return (
+            paths.root(root)
+            .joinpath(".local/share/tgwsproxy/version")
+            .read_text(encoding="utf-8")
+            .splitlines()[0]
+            .strip()
+        )
+    except (OSError, IndexError):
+        return ""
+
+
+def _update_tgws(root: str | os.PathLike[str] | None) -> dict[str, Any]:
+    """Обновить мост его же установщиком; отказ — только если его нет."""
+    installer = _tgws_component_installer(root)
+    if installer is None:
+        return _failure("tgws", TGWS_MANUAL_REASON, manual=True)
+    snapshot = cached(root)
+    source = snapshot.get("components", {}).get("tgws")
+    source = source if isinstance(source, dict) else {}
+    latest = str(source.get("latest") or "").strip().lstrip("v")
+    if not latest:
+        return _failure(
+            "tgws", "нет данных о последней версии: повторите проверку обновлений"
+        )
+    env = dict(os.environ)
+    env.update(
+        {
+            # FORCE: иначе установщик видит существующий бинарь и выходит.
+            "FORCE": "1",
+            # Версия — из проверки обновлений, а не дефолт скрипта: иначе
+            # «обновление» ставит ту же старую версию (так и вышло 14.12.2026).
+            "TGWSPROXY_VERSION": latest,
+            "TGWSPROXY_SHOW_LINK": "0",
+        }
+    )
+    try:
+        done = subprocess.run(
+            ["bash", str(installer)],
+            cwd=str(installer.parent),
+            capture_output=True,
+            text=True,
+            timeout=_TGWS_INSTALL_TIMEOUT,
+            env=env,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return _failure("tgws", f"установщик моста не запустился: {exc}")
+    installed = tgws_installed_version(root)
+    if done.returncode != 0 or installed != latest:
+        tail = (done.stderr or done.stdout or "").strip().splitlines()
+        reason = tail[-1] if tail else f"код {done.returncode}"
+        if installed and installed != latest:
+            reason = f"установилась {installed}, ожидалась {latest}: {reason}"
+        return _failure("tgws", f"обновление моста не удалось: {reason}")
+    return {
+        "ok": True,
+        "updated": ["tgws"],
+        "failed": [],
+        "rolled_back": [],
+        "errors": {},
+    }
+
+
 def _update_component_locked(
     name: str,
     *,
@@ -1921,8 +2015,11 @@ def _update_component_locked(
         return _failure(name or "?", f"неизвестный компонент: {name!r}")
 
     if name == "tgws":
-        # До url/кэша/скачивания/бэкапа/записи: ложный успех недопустим.
-        return _failure(name, TGWS_MANUAL_REASON, manual=True)
+        # Мост обновляется собственным установщиком (он собран из исходников
+        # под aarch64 и сам правит venv/обёртку). Установщик кладётся в
+        # ~/.local/share/omavpn/tgwsproxy/install.sh; если его нет — честный
+        # manual-отказ, без второй реализации и ложного «успеха».
+        return _update_tgws(root)
 
     if name == "program" and installer is None:
         script = _project_root() / "install.sh"

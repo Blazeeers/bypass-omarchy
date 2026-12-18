@@ -280,7 +280,9 @@ class Api:
                 raise RpcError(ERROR_CODES["invalid_params"], "нужен строковый url")
             return vpn.subscription_set(url, root=self.root)
         if method in ("vpn.on", "vpn.off", "vpn.restart"):
-            return getattr(vpn, method.split(".", 1)[1])()
+            result = getattr(vpn, method.split(".", 1)[1])()
+            self._invalidate_health()
+            return result
         if method == "vpn.select":
             profile_index = self._optional_index(params, "profile_index")
             node_index = self._optional_index(params, "node_index")
@@ -914,6 +916,20 @@ class Api:
         except ValueError as exc:
             raise RpcError(ERROR_CODES["invalid_params"], str(exc)) from None
 
+    def _invalidate_health(self) -> None:
+        """Пометить отчёт health устаревшим после действия пользователя.
+
+        Агент может работать без supervisor (тесты, режим ``once``) — тогда
+        молча ничего не делаем: пометка не должна ломать само действие.
+        """
+        supervisor = getattr(self, "supervisor", None)
+        invalidate = getattr(supervisor, "invalidate_health", None)
+        if callable(invalidate):
+            try:
+                invalidate()
+            except Exception:  # noqa: BLE001 — пометка не важнее действия
+                log.debug("health: не удалось пометить отчёт устаревшим", exc_info=True)
+
     @staticmethod
     def _text_param(params: dict[str, Any], *keys: str, limit: int = 200) -> str:
         """Необязательная строка: не строка — ``invalid_params``."""
@@ -974,7 +990,10 @@ class Api:
                 return actions.zapret_set(strategy, root=self.root)
             if op == "rescan":
                 return actions.zapret_rescan()
-            return actions.zapret(op)
+            result = actions.zapret(op)
+            if op in ("start", "stop", "restart"):
+                self._invalidate_health()
+            return result
         if method == "wizard.test":
             return actions.wizard_test(root=self.root, prober=self.prober)
         raise RpcError(ERROR_CODES["method_not_found"], f"метод не найден: {method}")
