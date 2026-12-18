@@ -386,12 +386,12 @@ def tgws(op: str) -> dict[str, Any]:
     """``tgws.start|stop|restart``: пользовательский юнит, затем старое имя."""
     if op not in ("start", "stop", "restart"):
         return _bad("tgws: допустимо start, stop или restart")
-    if op == "start":
-        _clear_all_off()
     last: dict[str, Any] = _bad("юнит tg-ws-proxy не найден")
     for unit in TGWS_UNITS:
         result = _systemctl(["systemctl", "--user", op, unit])
         if result.get("ok"):
+            if op == "start":
+                _clear_all_off()
             return {"ok": True, "action": op, "unit": unit}
         last = result
         if result.get("error") == "needs_privileges":
@@ -523,10 +523,10 @@ def zapret(op: str) -> dict[str, Any]:
     if op not in ("start", "stop", "restart"):
         return _bad("zapret: допустимо start, stop или restart")
     unit = _zapret_unit()
-    if op == "start":
-        _clear_all_off()
     if op == "start" and unit == ZAPRET2_UNIT and _zapret2_needs_setup():
         result = _run_zapret2_setup()
+        if result.get("ok"):
+            _clear_all_off()
         result["action"] = op
         result.setdefault("unit", unit)
         return result
@@ -537,6 +537,8 @@ def zapret(op: str) -> dict[str, Any]:
     else:
         command = ["systemctl", op, unit]
     result = _systemctl(command)
+    if op == "start" and result.get("ok"):
+        _clear_all_off()
     result["action"] = op
     result["unit"] = unit
     return result

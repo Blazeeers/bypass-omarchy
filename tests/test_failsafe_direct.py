@@ -158,6 +158,39 @@ def test_explicit_off_sets_desired_off_and_on_clears_marker(sandbox, monkeypatch
     assert cli.settings()["desired_mode"] == "on"
 
 
+def test_auto_start_after_subscription_respects_all_off_marker(sandbox, monkeypatch,
+                                                               tmp_path):
+    cli = _load_cli()
+    cli.SETTINGS.parent.mkdir(parents=True, exist_ok=True)
+    cli.set_settings(desired_mode="on")
+    # Условия, при которых без проверки метки автостарт дошёл бы до cmd_on.
+    xray = tmp_path / "xray"
+    sbox = tmp_path / "sing-box"
+    for binary in (xray, sbox):
+        binary.write_text("#!/bin/sh\n", encoding="utf-8")
+        binary.chmod(0o755)
+    monkeypatch.setattr(cli, "XRAY_BIN", xray)
+    monkeypatch.setattr(cli, "SB_BIN", sbox)
+    monkeypatch.setattr(cli, "profiles", lambda: [{"index": 0}])
+    monkeypatch.setattr(
+        cli, "cmd_on",
+        lambda *a, **k: pytest.fail("автостарт не должен поднимать VPN при all-off"))
+    cli.ALL_OFF_FILE.parent.mkdir(parents=True, exist_ok=True)
+    cli.ALL_OFF_FILE.write_text("1\n", encoding="utf-8")
+
+    started, error = cli._auto_start_after_subscription(quiet=True)
+
+    assert started is False and error == ""
+    assert cli.ALL_OFF_FILE.exists()
+
+    # Повторное сохранение той же подписки идёт через тот же автостарт.
+    monkeypatch.delenv("OMAVPN_SUB_URL", raising=False)
+    cli.SUBSCRIPTION_FILE.write_text("https://sub.example.com/x\n", encoding="utf-8")
+    payload = cli.subscription_set("https://sub.example.com/x")
+    assert payload["ok"] is True and payload["started"] is False
+    assert cli.ALL_OFF_FILE.exists()
+
+
 def test_inflight_start_aborts_when_all_off_marker_appears(sandbox, monkeypatch):
     cli = _load_cli()
     cli.ALL_OFF_FILE.parent.mkdir(parents=True, exist_ok=True)

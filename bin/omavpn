@@ -2053,6 +2053,10 @@ def _auto_start_after_subscription(quiet: bool = True) -> tuple[bool, str]:
     """
     if is_on() or is_running_any():
         return False, ""
+    # «Отключить всё» — явное намерение человека: автостарт после update/подписки
+    # не должен ни поднимать VPN, ни снимать persistent-метку.
+    if ALL_OFF_FILE.exists():
+        return False, ""
     s = settings()
     if str(s.get("desired_mode") or "on").strip().lower() != "on":
         return False, ""

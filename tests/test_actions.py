@@ -538,6 +538,77 @@ def test_zapret_start_setup_failure_is_reported(sandbox, tmp_path, monkeypatch):
     assert "/tmp/bak" in result["reason"]
 
 
+def test_zapret_start_setup_failure_keeps_all_off_marker(sandbox, tmp_path, monkeypatch):
+    _pending_zapret2(sandbox, tmp_path, monkeypatch,
+                     {"install_phase": "pending", "fresh": 1})
+    fake = FakeCommand((5, "zapret2: провал миграции\n", ""))
+    monkeypatch.setattr(actions, "_run_command", fake)
+    marker = paths.all_off_path()
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text("1\n", encoding="utf-8")
+
+    result = actions.zapret("start")
+
+    assert result["ok"] is False
+    assert marker.exists(), "провал установки не повод снимать «Отключить всё»"
+
+
+def test_zapret_start_setup_success_clears_all_off_marker(sandbox, tmp_path, monkeypatch):
+    _pending_zapret2(sandbox, tmp_path, monkeypatch,
+                     {"install_phase": "pending", "fresh": 1})
+    fake = FakeCommand((0, "zapret2: установлен и мигрирован\n", ""))
+    monkeypatch.setattr(actions, "_run_command", fake)
+    marker = paths.all_off_path()
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text("1\n", encoding="utf-8")
+
+    result = actions.zapret("start")
+
+    assert result["ok"] is True
+    assert not marker.exists()
+
+
+def test_zapret_start_failure_keeps_all_off_marker(sandbox, monkeypatch):
+    monkeypatch.setenv("OMAVPN_ZAPRET_UNIT", "zapret.service")
+    fake = FakeCommand(
+        (1, "", "Failed to start zapret.service: Access denied"))
+    monkeypatch.setattr(actions, "_run_command", fake)
+    marker = paths.all_off_path()
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text("1\n", encoding="utf-8")
+
+    result = actions.zapret("start")
+
+    assert result["ok"] is False
+    assert marker.exists()
+
+
+def test_tgws_start_failure_keeps_all_off_marker(sandbox, monkeypatch):
+    fake = FakeCommand((1, "", "Failed to start tg-ws-proxy.service: Access denied"))
+    monkeypatch.setattr(actions, "_run_command", fake)
+    marker = paths.all_off_path()
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text("1\n", encoding="utf-8")
+
+    result = actions.tgws("start")
+
+    assert result["ok"] is False
+    assert marker.exists()
+
+
+def test_tgws_start_success_clears_all_off_marker(sandbox, monkeypatch):
+    fake = FakeCommand((0, "", ""))
+    monkeypatch.setattr(actions, "_run_command", fake)
+    marker = paths.all_off_path()
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text("1\n", encoding="utf-8")
+
+    result = actions.tgws("start")
+
+    assert result["ok"] is True
+    assert not marker.exists()
+
+
 def test_zapret_start_does_not_touch_foreign_or_adopted(sandbox, tmp_path, monkeypatch):
     monkeypatch.setenv("OMAVPN_ZAPRET_UNIT", actions.ZAPRET2_UNIT)
     z2dir = zapret2.dir(sandbox)

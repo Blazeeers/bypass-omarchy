@@ -584,6 +584,26 @@ def test_helper_under_root_runs_via_sudo_u(tmp_path: Path):
     assert "sudo -u tester paru -S --needed --noconfirm zapret2-bin" in _calls(world)
 
 
+@pytest.mark.parametrize("sudo_user", [None, "root"])
+def test_helper_under_root_without_user_is_deferred_not_sudo_u_empty(
+        tmp_path: Path, sudo_user: str | None):
+    world = _world(tmp_path, legacy=True, repo=False, helper="paru",
+                   sudo_ok=True, euid="0", terminal=True)
+    if sudo_user is None:
+        world["env"].pop("SUDO_USER", None)
+    else:
+        world["env"]["SUDO_USER"] = sudo_user
+    world["env"]["Z2_INTERACTIVE"] = "1"
+    done = _run(world)
+    assert done.returncode == 3, done.stdout + done.stderr
+    calls = _calls(world)
+    assert not [line for line in calls if line.startswith("sudo -u")], \
+        "под root без валидного SUDO_USER нельзя звать sudo -u \"\""
+    assert not [line for line in calls if line.startswith("paru ")], \
+        "AUR-хелпер от root напрямую не запускается"
+    assert _wait_terminal(world), "установка должна быть отложена в терминал"
+
+
 # --- отложенная установка и отказ -------------------------------------------
 
 def test_no_rights_and_no_helper_opens_terminal_and_defers(tmp_path: Path):

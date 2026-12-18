@@ -148,6 +148,15 @@ run_pkexec() {
   fi
 }
 
+# Владелец сессии для запуска AUR-хелпера под root. Пусто (SUDO_USER не задан
+# или root) — запускать хелпера от root напрямую нельзя (makepkg откажет), а
+# `sudo -u ""` упадёт непонятной ошибкой.
+helper_user() {
+  local user="${SUDO_USER:-}"
+  [ -n "$user" ] && [ "$user" != root ] || return 1
+  printf '%s\n' "$user"
+}
+
 # Под root хелпер нельзя запускать напрямую (makepkg отказывается), только от
 # имени владельца сессии; у него sudo тоже должен проходить без пароля.
 aur_sudo_ok() {
@@ -156,15 +165,28 @@ aur_sudo_ok() {
     sudo_can
     return
   fi
-  user="${SUDO_USER:-}"
-  [ -n "$user" ] && [ "$user" != root ] || return 1
+  user="$(helper_user)" || return 1
   "$Z2_SUDO" -u "$user" -n true >/dev/null 2>&1
+}
+
+# Можно ли вообще запускать AUR-хелпер: под root обязателен валидный SUDO_USER,
+# иначе интерактивный режим всё равно не должен вести в `sudo -u ""`.
+helper_can_run() {
+  if [ "$Z2_EUID" -ne 0 ]; then
+    aur_sudo_ok || interactive_ok
+    return
+  fi
+  helper_user >/dev/null 2>&1 || return 1
+  aur_sudo_ok || interactive_ok
 }
 
 run_helper() { # $1 — путь/имя хелпера
   local helper="$1" user
   if [ "$Z2_EUID" -eq 0 ]; then
-    user="${SUDO_USER:-}"
+    user="$(helper_user)" || {
+      warn "нельзя запустить $helper от root: не определён SUDO_USER"
+      return 1
+    }
     "$Z2_SUDO" -u "$user" "$helper" -S --needed --noconfirm "$Z2_PKG"
   else
     "$helper" -S --needed --noconfirm "$Z2_PKG"
@@ -433,7 +455,7 @@ cmd_run() {
     if [ -z "$pkg" ]; then
       helper="$(find_helper 2>/dev/null || true)"
       if [ -n "$helper" ]; then
-        if aur_sudo_ok || interactive_ok; then
+        if helper_can_run; then
           say "ставлю $Z2_PKG из AUR через $helper"
           run_helper "$helper" || warn "$helper завершился с ошибкой"
           pkg="$(pkg_installed_name 2>/dev/null || true)"
