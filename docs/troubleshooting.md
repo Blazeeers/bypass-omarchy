@@ -47,7 +47,9 @@ omavpnctl profile --label ethernet-before-wifi
 * `agent.json`, `network.json`, `report.json`, `files.json`, `system.json` —
   структурированные данные, включая `/proc/net/unix` и соединения на сокет;
 * `commands/` — вывод `ip`, `nmcli`, `iw`, `resolvectl`, `systemctl show`,
-  `journalctl`, `ps`, `ss` (у каждой команды таймаут 2–3 с);
+  `journalctl`, `ps`, `ss` (у каждой команды таймаут 2–3 с); в `ps_all` для
+  всех процессов только имя `comm`, полные командные строки — лишь для
+  процессов omavpn-контура в `ps_omavpn` (с маскировкой секретов);
 * `files/` и `logs/` — маскированные копии state/settings/кэшей и хвосты
   `agent.log`, `singbox.log`, `xray.log`.
 

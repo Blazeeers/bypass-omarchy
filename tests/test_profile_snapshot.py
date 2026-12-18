@@ -225,6 +225,62 @@ def test_capture_scrubs_secrets_and_never_copies_sensitive_files(sandbox: Path, 
     assert all(row["content_read"] is False for row in excluded.values())
 
 
+def test_ps_all_has_no_args_and_ps_omavpn_scrubs_secrets(
+    sandbox: Path, tmp_path: Path,
+) -> None:
+    jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.c2lnbmF0dXJl"
+    password = "hunter2"
+    header = (
+        "    PID    PPID ELAPSED STAT %CPU %MEM WCHAN                    COMMAND\n"
+    )
+    outputs = {
+        "ps -eo pid,ppid,etimes,stat,pcpu,pmem,wchan:24,comm --sort=pid": (
+            header
+            + "   1234       1     100 Sl   0.1  0.2 -                        omavpn-agent\n"
+            + "   2222       1     100 S    0.0  0.1 -                        curl\n"
+        ),
+        "ps -eo pid,ppid,etimes,stat,pcpu,pmem,wchan:24,args --sort=pid": (
+            header
+            + "   1234       1     100 Sl   0.1  0.2 -                        "
+              "python3 /home/user/.local/bin/omavpn-agent --verbose\n"
+            + "   3333       1     100 S    0.0  0.1 -                        "
+              "sing-box run -c /tmp/singbox.json\n"
+            + "   4444       1     100 S    0.0  0.1 -                        "
+              "bash /usr/local/bin/zapret2-strategy run\n"
+            + "   2222       1     100 S    0.0  0.1 -                        "
+              f"curl -H 'Authorization: Bearer {jwt}' --password {password} "
+              "https://example.test/path\n"
+            + "   5555       1     100 S    0.0  0.1 -                        "
+              f"bash -lc 'curl --password {password} https://example.test'\n"
+        ),
+    }
+    result = profile_snapshot.capture(
+        sandbox,
+        output=tmp_path / "ps-profile",
+        runner=_fake_runner(outputs),
+        include_system=True,
+        link_latest=False,
+    )
+    directory = Path(result["directory"])
+    ps_all = (directory / "commands" / "ps_all.txt").read_text(encoding="utf-8")
+    ps_omavpn = (directory / "commands" / "ps_omavpn.txt").read_text(encoding="utf-8")
+    assert "omavpn-agent" in ps_all and "curl" in ps_all
+    assert "hunter2" not in ps_all and "eyJ" not in ps_all
+    for visible in ("omavpn-agent --verbose", "sing-box run", "zapret2-strategy run"):
+        assert visible in ps_omavpn, ps_omavpn
+    assert "curl" not in ps_omavpn
+    text = _all_bundle_text(directory)
+    assert password not in text
+    assert jwt not in text
+    assert "eyJ" not in text
+    # Локальная маскировка профиля ловит то, что не ловит support._scrub_text.
+    masked = profile_snapshot._scrub_text(
+        f"Authorization: Bearer {jwt} --password {password} -p{password}"
+    )
+    assert jwt not in masked and password not in masked
+    assert "Bearer [скрыто]" in masked
+
+
 def test_capture_with_fake_system_commands_collects_network_and_services(sandbox: Path) -> None:
     now = 1_700_000_000.0
     _write(paths.state_path(sandbox), json.dumps({

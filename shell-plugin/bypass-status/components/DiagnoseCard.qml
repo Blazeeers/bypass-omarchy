@@ -43,16 +43,28 @@ Rectangle {
     target: Backend
 
     function onRevChanged() {
-      if (root.busyAction === "") {
-        root.failText = ""
-        root.notice = ""
-      }
+      if (root.busyAction === "") root.clearTransportErrors()
     }
 
     function onConnectedChanged() {
       if (Backend.connected === true && root.busyAction === "")
-        root.failText = ""
+        root.clearTransportErrors()
     }
+  }
+
+  // Транспортные ошибки живут до восстановления связи; ошибка самого
+  // действия не должна исчезать через пару секунд вместе с новым rev.
+  function isTransportError(text) {
+    var value = String(text || "")
+    return value.indexOf("агент недоступен") === 0
+      || value.indexOf("сокет агента недоступен") === 0
+      || value.indexOf("агент не ответил") === 0
+      || value.indexOf("соединение с агентом потеряно") === 0
+  }
+
+  function clearTransportErrors() {
+    if (root.isTransportError(root.failText)) root.failText = ""
+    if (root.isTransportError(root.notice)) root.notice = ""
   }
 
   readonly property string fontFamily: Style.font.family

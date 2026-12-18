@@ -335,13 +335,20 @@ QtObject {
 
   function _applyState(value, rev) {
     var nextRev = (rev !== undefined && rev !== null) ? Number(rev) : Number(value.rev || 0)
-    if (nextRev < root.rev) {
+    if (nextRev <= root.rev) {
       // Перезапуск/пересоздание state.json может сбросить rev. Свежий снимок
       // узнаём по updated: старый state из старого watcher-события его не
       // перебьёт, а новый снимок с меньшим rev не потеряется навсегда.
+      // При том же rev тоже сверяем updated: запоздавшее старое событие с
+      // равным rev не должно перетирать более свежий снимок, а штатный
+      // requestStatus с теми же rev/updated (равенство) принимается.
       var prevUpdated = Number((root.snapshot && root.snapshot.updated) || 0)
       var nextUpdated = Number((value && value.updated) || 0)
-      if (!(nextUpdated > prevUpdated)) return
+      if (nextRev < root.rev) {
+        if (!(nextUpdated > prevUpdated)) return
+      } else if (!(nextUpdated >= prevUpdated)) {
+        return
+      }
     }
     root.snapshot = value
     root.rev = nextRev

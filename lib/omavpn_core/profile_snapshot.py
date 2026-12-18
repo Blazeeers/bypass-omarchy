@@ -14,7 +14,9 @@
   ``live=True`` (флаг ``--live``) добавляет сетевые проверки отчёта поддержки;
 * секреты не читаются и не попадают в профиль: файл подписки, кэш серверов
   ``sub.json``, конфиги sing-box/xray и NetworkManager не копируются; весь
-  текст и JSON проходят :func:`omavpn_core.support._scrub`;
+  текст и JSON проходят :func:`omavpn_core.support._scrub` плюс локальную
+  маскировку Bearer/JWT/паролей командной строки; в ``ps_all`` только ``comm``
+  всех процессов, полные ``args`` — только у omavpn-контура в ``ps_omavpn``;
 * каждый файл профиля создаётся с правами 0600, каталог — 0700; запись идёт
   во временный каталог и публикуется rename'ом, чтобы обрыв не оставил
   полупустой «профиль».
@@ -68,6 +70,22 @@ _RPC_TIMEOUT = 1.5
 _RPC_MAX_LINE = 2 * 1024 * 1024
 
 _UNSAFE_LABEL_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+#: Дополнительная маскировка профиля поверх support._scrub_text: заголовок
+#: Authorization, JWT и пароль в командной строке (ps args).
+_BEARER_RE = re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]+", re.IGNORECASE)
+_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
+_CLI_PASSWORD_RE = re.compile(
+    r"(?<![\w-])(?P<long>--password|--passwd)(?P<sep>\s*=\s*|\s+)"
+    r"(?P<val>\"[^\"]*\"|'[^']*'|\S+)"
+    r"|(?<![\w-])(?P<short>-p)(?P<direct>[A-Za-z0-9_./+=-]+)"
+)
+#: Процессы omavpn-контура: только для них сохраняем полную командную строку.
+_PS_OMAVPN_NAMES = frozenset({
+    "omavpn", "omavpn-agent", "omavpn-guard", "omavpn-net-rebuild",
+    "sing-box", "xray", "tg-ws-proxy", "nfqws", "nfqws2",
+})
+_PS_INTERPRETERS = frozenset({"python", "python3", "bash", "sh", "dash", "env"})
 
 _USER_UNITS = (
     "omavpn-agent.service",
@@ -164,7 +182,18 @@ class ProfileError(RuntimeError):
 # --------------------------------------------------------------------------- #
 def _scrub_text(value: Any) -> str:
     text = "" if value is None else str(value)
-    return support._scrub_text(text)
+    masked = support._scrub_text(text)
+    masked = _BEARER_RE.sub("Bearer [скрыто]", masked)
+    masked = _JWT_RE.sub("[скрыто]", masked)
+    masked = _CLI_PASSWORD_RE.sub(
+        lambda m: (
+            f"{m.group('long')}{m.group('sep')}[скрыто]"
+            if m.group("long")
+            else f"{m.group('short')}[скрыто]"
+        ),
+        masked,
+    )
+    return masked
 
 
 def _scrub_obj(value: Any) -> Any:
@@ -306,6 +335,7 @@ class _CommandLog:
         argv: list[str],
         timeout: float = _COMMAND_TIMEOUT,
         output_limit: int = _COMMAND_OUTPUT_LIMIT,
+        line_filter: Callable[[str], bool] | None = None,
     ) -> dict[str, Any]:
         if not re.fullmatch(r"[A-Za-z0-9._-]+", label):
             raise ProfileError(f"недопустимая метка команды: {label!r}")
@@ -352,6 +382,11 @@ class _CommandLog:
             except Exception as exc:  # noqa: BLE001 — сбор профиля не должен падать
                 error = f"{type(exc).__name__}: {exc}"
         duration_ms = round((time.monotonic() - started) * 1000.0, 1)
+        if line_filter is not None:
+            stdout = "".join(
+                line for line in stdout.splitlines(keepends=True)
+                if line_filter(line)
+            )
         stdout_scrubbed = _scrub_text(stdout)
         stderr_scrubbed = _scrub_text(stderr)
         shown_out, truncated_out = _limit_text(stdout_scrubbed, output_limit)
@@ -949,6 +984,37 @@ def _collect_network(
     return payload
 
 
+def _ps_omavpn_line(line: str) -> bool:
+    """Оставить строку ps только для процесса omavpn-контура (и заголовок).
+
+    Полную командную строку прочих процессов в профиль не кладём: там
+    встречаются токены, пароли и URL с ключами. ``comm`` для всех процессов
+    остаётся в ``ps_all``.
+    """
+    parts = line.split(None, 7)
+    if not parts:
+        return False
+    if parts[0] == "PID":
+        return True
+    if len(parts) < 8:
+        return False
+    tokens = parts[7].split()
+    if not tokens:
+        return False
+    index = 0
+    while index < len(tokens):
+        base = os.path.basename(tokens[index].strip("\"'"))
+        if base in _PS_INTERPRETERS:
+            index += 1
+            while index < len(tokens) and tokens[index].startswith("-"):
+                index += 1
+            continue
+        if base in _PS_OMAVPN_NAMES or base.startswith(("omavpn-", "zapret2-")):
+            return True
+        return False
+    return False
+
+
 def _collect_services(
     out_dir: Path,
     cmdlog: _CommandLog,
@@ -1008,8 +1074,11 @@ def _collect_services(
     ], timeout=3.0, output_limit=256 * 1024)
 
     cmdlog.run("ps_all", [
-        "ps", "-eo", "pid,ppid,etimes,stat,pcpu,pmem,wchan:24,args", "--sort=pid",
+        "ps", "-eo", "pid,ppid,etimes,stat,pcpu,pmem,wchan:24,comm", "--sort=pid",
     ], timeout=2.0, output_limit=512 * 1024)
+    cmdlog.run("ps_omavpn", [
+        "ps", "-eo", "pid,ppid,etimes,stat,pcpu,pmem,wchan:24,args", "--sort=pid",
+    ], timeout=2.0, output_limit=512 * 1024, line_filter=_ps_omavpn_line)
     cmdlog.run("ss_listening", ["ss", "-lntup"], timeout=2.0)
     cmdlog.run("ss_summary", ["ss", "-s"], timeout=2.0)
     cmdlog.run("timedatectl", ["timedatectl", "status"], timeout=2.0)

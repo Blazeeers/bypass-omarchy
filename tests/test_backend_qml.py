@@ -176,3 +176,29 @@ def test_state_accepts_fresh_snapshot_after_rev_reset_and_marks_stale(qml, tmp_p
     """)
     assert result.returncode == 0, result.stdout
     assert "STATE 5 reset false true" in result.stdout, result.stdout
+
+
+def test_state_same_rev_rejects_older_updated_and_accepts_equal(qml, tmp_path):
+    result = qml("""
+        Timer {
+            interval: 40; running: true
+            onTriggered: {
+                backend._applyState({ rev: 10, updated: 200, mark: "fresh" }, 10)
+                backend._applyState({ rev: 10, updated: 150, mark: "stale" }, 10)
+                console.log("AFTER_OLD", backend.rev, backend.snapshot.mark,
+                            backend.snapshot.updated)
+                backend._applyState({ rev: 10, updated: 200, mark: "same" }, 10)
+                console.log("AFTER_EQUAL", backend.rev, backend.snapshot.mark,
+                            backend.snapshot.updated)
+                backend._applyState({ rev: 10, updated: 250, mark: "newer" }, 10)
+                console.log("AFTER_NEW", backend.rev, backend.snapshot.mark,
+                            backend.snapshot.updated)
+                Qt.quit()
+            }
+        }
+        Timer { interval: 5000; running: true; onTriggered: Qt.quit() }
+    """)
+    assert result.returncode == 0, result.stdout
+    assert "AFTER_OLD 10 fresh 200" in result.stdout, result.stdout
+    assert "AFTER_EQUAL 10 same 200" in result.stdout, result.stdout
+    assert "AFTER_NEW 10 newer 250" in result.stdout, result.stdout
