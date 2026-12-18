@@ -176,6 +176,33 @@ tail -40 ~/.local/state/omavpn/singbox.log
 
 ---
 
+## OpenCode / агенты: `ECONNRESET` при работе VPN
+
+Ошибка вида `Connection lost while reading the response: ECONNRESET` у
+OpenCode/агента с DeepSeek возникает, когда TUN перехватывает запрос к API и
+его обрывает перезапуск/`heal` sing-box или Xray. Критичные домены нужно
+выводить из TUN целиком — через `route_exclude_address`, а не просто правилом
+`direct` внутри sing-box.
+
+DeepSeek API (`api.deepseek.com`, `deepseek.com`, `deepseek.ai`) выведен так по
+умолчанию. Добавить свой домен/сеть:
+
+```bash
+printf '%s\n' 'example.org' >> ~/.config/omavpn/direct_outside_tun.txt
+omavpn restart   # применит изменения; уже выведенные из TUN соединения не рвутся
+```
+
+Проверить, что адрес идёт мимо TUN (в выводе не должно быть `dev omavpn0`):
+
+```bash
+ip=$(getent ahostsv4 api.deepseek.com | awk 'NR==1{print $1}')
+ip route get "$ip"
+```
+
+Если для домена стоит ручной `omavpn route set <домен> proxy`, он сильнее
+списка вне TUN и вернёт домен в туннель. В сценарии «Максимум» исключения вне
+TUN также отключаются.
+
 ## Steam Remote Play лагает / пропал звук
 
 Симптом: стрим идёт через далёкий релей (например `country AE`, RTT 170+ мс),

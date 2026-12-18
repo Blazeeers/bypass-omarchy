@@ -126,9 +126,12 @@ QtObject {
         || name === "vpn.on" || name === "vpn.off" || name === "vpn.restart"
         || name === "vpn.select")
       return 130000
-    if (name === "zapret.start" || name === "zapret.stop"
-        || name === "zapret.restart" || name === "tgws.start"
-        || name === "tgws.restart")
+    // zapret.start может запустить отложенную установку/миграцию zapret2
+    // (например, pkexec/терминал + пакет + настройка), это дольше 40 с.
+    if (name === "zapret.start")
+      return 960000
+    if (name === "zapret.stop" || name === "zapret.restart"
+        || name === "tgws.start" || name === "tgws.restart")
       return 40000
     if (name === "transfer.import" || name === "history.get")
       return 30000

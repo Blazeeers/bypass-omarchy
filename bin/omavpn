@@ -148,6 +148,10 @@ RUNTIME = STATE / "state.json"
 # под ctrl_lock: on — новая generation, off — state=off. Агент не выводит
 # manual off из running/last_error/pid-файлов и не перезаписывает этот файл.
 SESSION = STATE / "liveness-session.json"
+# Метка режима «Отключить всё» (её пишет панель/panic). Пока файл есть, guard,
+# net-rebuild и zapret-хук ничего не чинят и не перезапускают; снимает его
+# только явный ручной on/start.
+ALL_OFF_FILE = STATE / "all-off"
 
 SOCKS_PORT = 10808
 HTTP_PORT = 10809
@@ -436,6 +440,26 @@ DIRECT_DOMAINS_FILE = CONF / "direct_domains.txt"
 # сборке конфига: 20.11.2026 оказалось, что файл существовал, но генератор его
 # не читал, и правки в нём ничего не делали.
 DIRECT_CIDRS_FILE = CONF / "direct_cidrs.txt"
+# Домены и сети, которые выводятся из TUN целиком: не через outbound direct
+# внутри sing-box, а мимо интерфейса omavpn0. Они попадают в
+# route_exclude_address, поэтому идут через физический интерфейс и переживают
+# перезапуски/heal Xray и sing-box (обычный direct внутри TUN рвётся вместе с
+# ними). DeepSeek API критичен для ИИ-агентов (OpenCode) и стабильно работает
+# из РФ напрямую; остальное дополняется файлом direct_outside_tun.txt.
+BUILTIN_OUTSIDE_TUN_DOMAINS = [
+    "api.deepseek.com",
+    "deepseek.com",
+    "deepseek.ai",
+]
+DIRECT_OUTSIDE_TUN_FILE = CONF / "direct_outside_tun.txt"
+# Кэш резолва доменов из direct_outside_tun.txt: route_exclude_address
+# принимает только IP/CIDR, а DNS может отвечать медленно или быть недоступен.
+OUTSIDE_TUN_CACHE = CACHE / "outside_tun_ips.json"
+OUTSIDE_TUN_TTL = 600
+# Мёртвый DNS не должен держать ctrl.lock десятками секунд: резолв одного
+# домена ограничен, а на весь вызов outside_tun_cidrs есть общий бюджет.
+OUTSIDE_TUN_RESOLVE_TIMEOUT = 2.0
+OUTSIDE_TUN_RESOLVE_BUDGET = 5.0
 # Процессы, которым нужен прямой выход (Steam Remote Play: клиент соединяется
 # с ПК по IP пира, а внешний адрес Steam проверяет через steamwebhelper —
 # через туннель Steam видит «чужой» IP и отказывается стримить «вне дома»).
@@ -2037,6 +2061,46 @@ def _write_subscription(text: str) -> None:
     os.chmod(SUBSCRIPTION_FILE, 0o600)
 
 
+def _auto_start_after_subscription(quiet: bool = True) -> tuple[bool, str]:
+    """Поднять VPN после появления/обновления подписки, если он должен быть on.
+
+    Свежая установка запускает агент раньше, чем введён URL подписки: первый
+    автоматический старт падает «нет данных подписки», FSM уходит в долгий
+    backoff, и человек остаётся без VPN, хотя подписка уже сохранена. Поэтому
+    как только данные подписки успешно загружены, поднимаем туннель сами.
+    Ручной ``omavpn off`` (session=off) и desired_mode=off уважаем: их не
+    перебиваем.
+    """
+    if is_on() or is_running_any():
+        return False, ""
+    # «Отключить всё» — явное намерение человека: автостарт после update/подписки
+    # не должен ни поднимать VPN, ни снимать persistent-метку.
+    if ALL_OFF_FILE.exists():
+        return False, ""
+    s = settings()
+    if str(s.get("desired_mode") or "on").strip().lower() != "on":
+        return False, ""
+    if _session_read().get("state") == "off":
+        return False, ""
+    mode = str(s.get("mode") or "tun").strip().lower()
+    if not XRAY_BIN.exists():
+        return False, ""
+    if mode != "proxy" and not SB_BIN.exists():
+        return False, ""
+    try:
+        if not profiles():
+            return False, ""
+    except Exception:  # noqa: BLE001 — нет/битые данные подписки: молча не стартуем
+        return False, ""
+    try:
+        res = cmd_on(None, None, None, quiet=quiet)
+    except Exception as exc:  # noqa: BLE001 — старт не должен ломать update/подписку
+        return False, str(exc)
+    if not isinstance(res, dict) or not res.get("ok"):
+        return False, str((res or {}).get("error") or "не удалось поднять VPN")
+    return True, ""
+
+
 def subscription_set(url: str, restart: bool = True) -> dict:
     """Меняет URL подписки, сразу проверяя его загрузкой.
 
@@ -2059,8 +2123,16 @@ def subscription_set(url: str, restart: bool = True) -> dict:
     previous = old_text.strip()
     if new == previous:
         # Тот же адрес: ни сети, ни перезапуска — идемпотентно, как route set.
-        return {"ok": True, "url": new, "previous": previous, "changed": False,
-                "url_changed": False, "restarted": False}
+        # Но если VPN выключен не по воле человека (свежий бот/установка),
+        # повторное сохранение того же URL всё равно должно его поднять.
+        started, start_error = ((False, "") if not restart else
+                                _auto_start_after_subscription(quiet=True))
+        payload = {"ok": not start_error, "url": new, "previous": previous,
+                   "changed": False, "url_changed": False, "restarted": False,
+                   "started": started}
+        if start_error:
+            payload["error"] = "адрес не изменился, но VPN не поднялся: " + start_error
+        return payload
     _write_subscription(new + "\n")
     try:
         update_sub()
@@ -2075,6 +2147,7 @@ def subscription_set(url: str, restart: bool = True) -> dict:
             warn(f"не удалось вернуть прежний URL подписки: {exc}")
         raise
     restarted = False
+    started = False
     error = ""
     if restart and is_on():
         try:
@@ -2085,8 +2158,12 @@ def subscription_set(url: str, restart: bool = True) -> dict:
             # sub.json перезаписан им — откат стёр бы рабочие данные. Проблема
             # только в перезапуске, поэтому говорим о ней прямо.
             error = "адрес сменён, но VPN не перезапустился: " + str(exc)
+    elif restart:
+        started, start_error = _auto_start_after_subscription(quiet=True)
+        if start_error:
+            error = "адрес сменён, но VPN не поднялся: " + start_error
     payload = {"ok": not error, "url": new, "previous": previous, "changed": True,
-               "url_changed": True, "restarted": restarted}
+               "url_changed": True, "restarted": restarted, "started": started}
     if error:
         payload["error"] = error
     return payload
@@ -2184,6 +2261,7 @@ def subscription_ask(restart: bool = True) -> dict:
         "changed": bool(res.get("changed", False)),
         "url_changed": bool(res.get("url_changed", False)),
         "restarted": bool(res.get("restarted", False)),
+        "started": bool(res.get("started", False)),
         "file": str(SUBSCRIPTION_FILE),
     }
     if res.get("error"):
@@ -3369,6 +3447,161 @@ def direct_cidrs() -> list:
     return result
 
 
+def _resolve_outside_tun_domain(domain: str) -> list[str]:
+    """IPv4-адреса домена как /32 для route_exclude_address ("" — не вышло)."""
+    try:
+        infos = socket.getaddrinfo(domain, 443, family=socket.AF_INET,
+                                   type=socket.SOCK_STREAM)
+    except (OSError, UnicodeError, ValueError):
+        return []
+    result: set[str] = set()
+    for info in infos:
+        try:
+            ip = ipaddress.ip_address(info[4][0])
+        except (ValueError, IndexError, TypeError):
+            continue
+        if ip.version == 4:
+            result.add(f"{ip}/32")
+    return sorted(result)
+
+
+def outside_tun_entries() -> tuple[list[str], list[str]]:
+    """(домены, CIDR) из BUILTIN_OUTSIDE_TUN_DOMAINS и direct_outside_tun.txt.
+
+    Файл дополняет встроенный список (DeepSeek), а не заменяет его. В строке
+    можно указать домен (в т.ч. ссылку), IP или CIDR; `#` — комментарий.
+    Кривые строки пропускаем с предупреждением: опечатка не должна ронять
+    сборку конфига. Ручной `route set <домен> proxy` сильнее — такой домен из
+    TUN не выводим, иначе proxy-правило sing-box никогда не увидит его пакеты.
+    """
+    domains: list[str] = []
+    for raw in BUILTIN_OUTSIDE_TUN_DOMAINS:
+        dom = norm_domain(str(raw))
+        if dom and dom not in domains:
+            domains.append(dom)
+    cidrs: list[str] = []
+    try:
+        text = DIRECT_OUTSIDE_TUN_FILE.read_text(encoding="utf-8")
+    except (FileNotFoundError, OSError, UnicodeDecodeError):
+        text = ""
+    for line in text.splitlines():
+        line = line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        try:
+            net = ipaddress.ip_network(line, strict=False)
+        except ValueError:
+            raw_dom = _route_domain_input(line)
+            if not valid_domain(raw_dom):
+                warn(f"direct_outside_tun.txt: пропускаю «{line}» — не домен и не адрес")
+                continue
+            dom = norm_domain(raw_dom)
+            if dom not in domains:
+                domains.append(dom)
+        else:
+            text_net = str(net)
+            if text_net not in cidrs:
+                cidrs.append(text_net)
+    forced = proxy_domains()
+    domains = [dom for dom in domains
+               if not any(dom == root or dom.endswith("." + root)
+                          for root in forced)]
+    return domains, cidrs
+
+
+def _outside_tun_file_mtime() -> float:
+    try:
+        return DIRECT_OUTSIDE_TUN_FILE.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def _resolve_outside_tun_domain_limited(domain: str, timeout: float) -> list[str]:
+    """_resolve_outside_tun_domain с таймаутом.
+
+    socket.getaddrinfo не прерывается таймаутом Python и на мёртвом DNS висит
+    десятками секунд, удерживая ctrl.lock. Резолвим в daemon-потоке: по
+    истечении timeout возвращаем пустой список (как при ошибке DNS — прежний
+    кэш сохранится), а зависший поток не помешает выходу процесса.
+    """
+    if timeout <= 0:
+        return []
+    box: list[list[str]] = []
+    done = threading.Event()
+
+    def worker() -> None:
+        try:
+            box.append(_resolve_outside_tun_domain(domain))
+        except Exception:  # noqa: BLE001 — ошибка резолва = пустой результат
+            box.append([])
+        finally:
+            done.set()
+
+    threading.Thread(target=worker, daemon=True,
+                     name=f"outside-tun-resolve-{domain}").start()
+    if not done.wait(timeout):
+        return []
+    return box[0] if box else []
+
+
+def outside_tun_cidrs(*, allow_resolve: bool = True,
+                      ttl: int = OUTSIDE_TUN_TTL) -> list[str]:
+    """CIDR для route_exclude_address: IP/CIDR из файла + разрешённые домены.
+
+    Домены резолвятся системным DNS и кэшируются на ttl секунд. Если резолв не
+    удался, остаётся прежний кэш. allow_resolve=False только читает кэш и файл:
+    так build_singbox не ходит в сеть на каждом вызове и в тестах.
+    В «Максимуме» (route_final=proxy) исключения из TUN не используются — DNS
+    не трогаем; правка direct_outside_tun.txt (mtime) сбрасывает свежесть
+    кэша, чтобы новый список применился, не дожидаясь TTL.
+    """
+    domains, cidrs = outside_tun_entries()
+    cache_data = load_json(OUTSIDE_TUN_CACHE, {})
+    if not isinstance(cache_data, dict):
+        cache_data = {}
+    old = cache_data.get("domains")
+    if not isinstance(old, dict):
+        old = {}
+    file_mtime = _outside_tun_file_mtime()
+    file_changed = cache_data.get("file_mtime") != file_mtime
+    resolve = allow_resolve and route_final() != "proxy"
+    now = time.time()
+    deadline = now + OUTSIDE_TUN_RESOLVE_BUDGET
+    resolved: dict[str, dict] = {}
+    for dom in domains:
+        prev = old.get(dom) if isinstance(old.get(dom), dict) else {}
+        prev_ips = prev.get("ips") if isinstance(prev.get("ips"), list) else []
+        ips = [str(item) for item in prev_ips if isinstance(item, str)]
+        try:
+            ts = float(prev.get("ts") or 0)
+        except (TypeError, ValueError):
+            ts = 0.0
+        fresh = (bool(ips) and ts > 0 and (now - ts) < ttl
+                 and not file_changed)
+        if not fresh and resolve:
+            budget = min(OUTSIDE_TUN_RESOLVE_TIMEOUT, deadline - time.time())
+            if budget > 0:
+                found = _resolve_outside_tun_domain_limited(dom, budget)
+                if found:
+                    ips, ts = found, now
+        if ips:
+            resolved[dom] = {"ts": ts, "ips": ips}
+    changed = resolved != old or (
+        resolve and cache_data.get("file_mtime") != file_mtime)
+    if resolve and changed:
+        try:
+            save_json(OUTSIDE_TUN_CACHE, {
+                "version": 1, "domains": resolved, "file_mtime": file_mtime})
+        except OSError as exc:
+            warn(f"не удалось сохранить кэш {OUTSIDE_TUN_CACHE.name}: {exc}")
+    result = list(cidrs)
+    for item in resolved.values():
+        for cidr in item["ips"]:
+            if cidr not in result:
+                result.append(cidr)
+    return result
+
+
 def direct_processes() -> list:
     """Имена процессов из ~/.config/omavpn/direct_processes.txt — мимо туннеля.
 
@@ -3777,8 +4010,15 @@ def build_singbox(profile_index: int, strict: bool, stack: str | None = None,
     # функция включена и файлы уже скачаны (иначе правила просто нет). В
     # «Максимуме» весь трафик и так в туннеле — набор и правила лишние.
     rf_sets, rf_rules = ([], []) if all_mode else refilter_rules()
-    # Адреса серверов подписки и весь tailnet Tailscale не заводим в туннель.
-    exclude = [*ips, *TAILSCALE_CIDRS, *PRIVATE_CIDRS]
+    # Адреса серверов подписки, tailnet Tailscale и критичные сервисы из
+    # direct_outside_tun.txt не заводим в туннель вовсе: route_exclude_address
+    # убирает их из таблицы маршрутов TUN, поэтому рестарты/heal VPN их не рвут.
+    # В «Максимуме» весь трафик обещан в туннель — исключения снимаются.
+    outside_tun = [] if all_mode else outside_tun_cidrs(allow_resolve=False)
+    exclude: list[str] = []
+    for cidr in (*ips, *TAILSCALE_CIDRS, *PRIVATE_CIDRS, *outside_tun):
+        if cidr not in exclude:
+            exclude.append(cidr)
     bypass = [{"ip_cidr": TAILSCALE_CIDRS, "outbound": "direct"}]
     if ips:
         bypass.append({"ip_cidr": ips, "outbound": "direct"})
@@ -4455,7 +4695,9 @@ def is_running_any() -> bool:
 
 
 def cmd_off(quiet: bool = False) -> dict:
-    with ctrl_lock():
+    # 10 секунд коротких повторов: «выключить всё» не должно сдаваться из-за
+    # чужого restart/guard, который держит ctrl.lock несколько секунд.
+    with ctrl_lock(50):
         return _cmd_off(quiet)
 
 
@@ -4478,6 +4720,12 @@ def _cmd_off(quiet: bool = False, *, preserve_session: bool = False) -> dict:
     save_json(RUNTIME, st)
     if not preserve_session:
         _session_off()
+        # Явный off — это намерение пользователя: агентский FSM не должен
+        # после перезапуска снова увидеть desired=on и поднять VPN.
+        try:
+            set_settings(desired_mode="off")
+        except Exception as exc:  # noqa: BLE001 — off важнее записи настроек
+            warn(f"VPN остановлен, но desired_mode не сохранён: {exc}")
     return {"ok": True, "running": False}
 
 
@@ -4543,6 +4791,17 @@ def cmd_on(profile_index: int | None, node_index: int | None, mode: str | None,
            expect_profile: int | None = None, expect_node: int | None = None,
            expect_mode: str | None = None, restart: bool = False) -> dict:
     with ctrl_lock():
+        if expect_session is None:
+            # Явный ручной on снимает режим «Отключить всё» и возвращает
+            # желание VPN=on, иначе FSM/guard продолжили бы считать его off.
+            try:
+                ALL_OFF_FILE.unlink(missing_ok=True)
+            except OSError:
+                pass
+            try:
+                set_settings(desired_mode="on")
+            except Exception as exc:  # noqa: BLE001
+                warn(f"desired_mode не сохранён: {exc}")
         return _cmd_on(profile_index, node_index, mode, quiet,
                        expect_session=expect_session, expect_profile=expect_profile,
                        expect_node=expect_node, expect_mode=expect_mode,
@@ -4678,6 +4937,8 @@ def _cmd_on_impl(profile_index: int | None, node_index: int | None, mode: str | 
     `update`, когда нод в профиле становилось меньше.
     """
     ensure_dirs()
+    if ALL_OFF_FILE.exists():
+        raise RuntimeError("старт отменён: включён режим «Отключить всё»")
     s = settings()
 
     if mode is None and expect_mode is not None:
@@ -4773,6 +5034,11 @@ def _cmd_on_impl(profile_index: int | None, node_index: int | None, mode: str | 
         # и для пост-проверки: маршрут к серверу не должен уходить в TUN.
         endpoints = server_endpoints(profile_index)
         server_ips, _ = endpoints
+        # Обновляем IP-исключения direct_outside_tun.txt до сборки: DNS-резолв
+        # с TTL делается здесь, а build_singbox только читает готовый кэш.
+        # В «Максимуме» (final=proxy) исключения не используются — не резолвим.
+        if route_final() != "proxy":
+            outside_tun_cidrs()
         strict_route = _truthy(s.get("strict_route", False))
         sb_cfg = build_singbox(profile_index, strict_route, endpoints=endpoints)
         # Проверка на временной копии ДО записи: рабочий singbox.json не
@@ -4819,6 +5085,8 @@ def _cmd_on_impl(profile_index: int | None, node_index: int | None, mode: str | 
             raise RuntimeError(
                 f"порт {TELEGRAM_API_PORT} занят посторонним процессом — "
                 f"освободите его: `ss -ltnp | grep :{TELEGRAM_API_PORT}`")
+        if ALL_OFF_FILE.exists():
+            raise RuntimeError("старт отменён: включён режим «Отключить всё»")
         xray_proc = spawn([str(XRAY_BIN), "run", "-c", str(XRAY_CFG)], XRAY_LOG, XRAY_PID,
                           env=_xray_env())
         if not wait_port(SOCKS_PORT, 6, xray_proc):
@@ -4857,6 +5125,8 @@ def _cmd_on_impl(profile_index: int | None, node_index: int | None, mode: str | 
             for attempt in range(1, TUN_ATTEMPTS + 1):
                 # WAN мог исчезнуть между попытками (DHCP/сон). Проверяем
                 # перед КАЖДЫМ spawn, включая stack-fallback.
+                if ALL_OFF_FILE.exists():
+                    raise RuntimeError("старт отменён: включён режим «Отключить всё»")
                 if not has_physical_default_route():
                     raise RuntimeError(
                         "физический WAN исчез перед созданием TUN — туннель не поднимаю")
@@ -5002,6 +5272,10 @@ def _validate_choice(profile_index: int, node_index: int, mode: str, strict: boo
         if err:
             raise RuntimeError(f"конфиг Xray отклонён: {err}")
     if mode == "tun" and SB_BIN.exists():
+        # Резолвим direct_outside_tun.txt так же, как в on: проверочный конфиг
+        # должен совпадать с рабочим. В «Максимуме» (final=proxy) — не резолвим.
+        if route_final() != "proxy":
+            outside_tun_cidrs()
         path = STATE / "check-singbox.json"
         err = ""
         try:
@@ -6373,23 +6647,33 @@ def main(argv: list) -> int:
             new_stamp = after.get("updated") if isinstance(after, dict) else None
             changed = new_stamp != old_stamp
             restarted = False
+            started = False
             restart_error = ""
+            start_error = ""
             if changed and (is_on() or bool(_runtime_dict().get("running"))):
                 try:
                     cmd_on(None, None, None, quiet=True)
                     restarted = True
                 except Exception as exc:  # noqa: BLE001
                     restart_error = str(exc)
+            elif not (is_on() or bool(_runtime_dict().get("running"))):
+                started, start_error = _auto_start_after_subscription(quiet=True)
             pro = [{"index": i, "name": profile_display_name(i, c),
                     "node_count": len(node_outbounds(c))} for i, c in enumerate(cfg)]
             payload = {"ok": True, "profiles": pro, "changed": changed,
-                       "restarted": restarted}
+                       "restarted": restarted, "started": started}
             if restart_error:
                 payload["ok"] = False
                 payload["error"] = ("подписка обновлена, но VPN не перезапустился: "
                                     + restart_error)
+            elif start_error:
+                payload["ok"] = False
+                payload["error"] = ("подписка обновлена, но VPN не поднялся: "
+                                    + start_error)
+            suffix = (" · перезапущено" if restarted else
+                      (" · VPN поднят" if started else ""))
             emit(payload, "\n".join(f"{x['index']}: {x['name']}" for x in pro)
-                 + (" · перезапущено" if restarted else ""))
+                 + suffix)
         elif args.cmd == "profiles":
             pro = profiles()
             emit({"ok": True, "profiles": pro},
@@ -6505,7 +6789,9 @@ def main(argv: list) -> int:
                     # Адрес уже новый и рабочий — не выдаём это за полный успех.
                     text = res.get("error") or "адрес сменён, VPN не перезапустился"
                 else:
-                    text = "URL подписки сохранён" + (" · VPN перезапущен" if res["restarted"] else "")
+                    text = "URL подписки сохранён" + (
+                        " · VPN перезапущен" if res["restarted"] else
+                        (" · VPN поднят" if res.get("started") else ""))
                 emit(res, text)
                 return 0 if res["ok"] else 1
             elif args.sub_cmd == "ask":
@@ -6513,9 +6799,11 @@ def main(argv: list) -> int:
                 if not res.get("ok", True):
                     text = res.get("error") or "адрес сменён, VPN не перезапустился"
                 elif res["changed"]:
-                    text = "URL подписки сохранён"
+                    text = "URL подписки сохранён" + (
+                        " · VPN поднят" if res.get("started") else "")
                 else:
-                    text = "URL подписки не изменился"
+                    text = "URL подписки не изменился" + (
+                        " · VPN поднят" if res.get("started") else "")
                 emit(res, text)
                 return 0 if res.get("ok", True) else 1
             else:
@@ -6539,10 +6827,18 @@ def main(argv: list) -> int:
                 rules = _domain_rules(over, confirmed)
                 rows = route_entries(rules=rules)
                 active_rules = effective_domain_rules(rules)
+                outside_domains, outside_cidrs = outside_tun_entries()
                 suppressed = ([row[0] for path, group in rules
                                if path == "direct" for row in group]
                               if route_final() == "proxy" else [])
                 emit({"ok": True, "file": str(ROUTE_OVERRIDES_FILE),
+                      # Критичный трафик вне TUN (route_exclude_address):
+                      # enabled=False в «Максимуме», где direct-исключений нет.
+                      "outside_tun": {
+                          "enabled": route_final() != "proxy",
+                          "domains": outside_domains,
+                          "cidrs": outside_cidrs,
+                      },
                       "overrides": [{"domain": dom, **ent} for dom, ent in over.items()],
                       "youtube_confirmed": confirmed,
                       # Только действующие правила: direct-группы подавлены

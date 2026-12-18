@@ -32,6 +32,7 @@
 set -euo pipefail
 
 _HERE="$(cd "$(dirname "$0")" && pwd)"
+Z2_SELF="$_HERE/$(basename "$0")"
 # Бандл (bin/../zapret) или установленная раскладка: install.sh кладёт скрипты
 # в ~/.local/share/omavpn/zapret, а CLI — в ~/.local/bin, поэтому ../zapret
 # рядом с установленной копией нет. Явный OMAVPN_ZAPRET_SRC — всегда первый.
@@ -75,6 +76,7 @@ Z2_STRATEGY_BIN="${Z2_STRATEGY_BIN:-/usr/local/bin/zapret2-strategy}"
 Z2_UPSTREAM_TIMEOUT="${Z2_UPSTREAM_TIMEOUT:-12}"
 Z2_UPSTREAM_API="${Z2_UPSTREAM_API:-https://api.github.com/repos/bol-van/zapret2/releases/latest}"
 Z2_EUID="${Z2_EUID:-$(id -u 2>/dev/null || echo 1)}"
+Z2_PKEXEC_TIMEOUT="${Z2_PKEXEC_TIMEOUT:-120}"
 Z2_QUIET=0
 
 say() { [ "$Z2_QUIET" = 1 ] || printf '\033[1;36m==>\033[0m %s\n' "$*"; }
@@ -128,6 +130,33 @@ sudo_can() {
   "$Z2_SUDO" -n true >/dev/null 2>&1
 }
 
+# Интерактивный запуск: установщик открыт в настоящем терминале (или его
+# перезапустил терминал из defer_install). Тогда пароль можно спросить прямо
+# у sudo/yay, а не откладывать установку «поставь пакет сам».
+interactive_ok() {
+  [ "${Z2_INTERACTIVE:-0}" = 1 ] && return 0
+  [ -t 0 ] && [ -t 1 ]
+}
+
+# pkexec без графического агента может ждать вечно; ограничиваем ожидание и
+# отличаем отказ аутентификации (124/126/127) от ошибки самого мигратора.
+run_pkexec() {
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "$Z2_PKEXEC_TIMEOUT" "$Z2_PKEXEC" "$@"
+  else
+    "$Z2_PKEXEC" "$@"
+  fi
+}
+
+# Владелец сессии для запуска AUR-хелпера под root. Пусто (SUDO_USER не задан
+# или root) — запускать хелпера от root напрямую нельзя (makepkg откажет), а
+# `sudo -u ""` упадёт непонятной ошибкой.
+helper_user() {
+  local user="${SUDO_USER:-}"
+  [ -n "$user" ] && [ "$user" != root ] || return 1
+  printf '%s\n' "$user"
+}
+
 # Под root хелпер нельзя запускать напрямую (makepkg отказывается), только от
 # имени владельца сессии; у него sudo тоже должен проходить без пароля.
 aur_sudo_ok() {
@@ -136,15 +165,28 @@ aur_sudo_ok() {
     sudo_can
     return
   fi
-  user="${SUDO_USER:-}"
-  [ -n "$user" ] && [ "$user" != root ] || return 1
+  user="$(helper_user)" || return 1
   "$Z2_SUDO" -u "$user" -n true >/dev/null 2>&1
+}
+
+# Можно ли вообще запускать AUR-хелпер: под root обязателен валидный SUDO_USER,
+# иначе интерактивный режим всё равно не должен вести в `sudo -u ""`.
+helper_can_run() {
+  if [ "$Z2_EUID" -ne 0 ]; then
+    aur_sudo_ok || interactive_ok
+    return
+  fi
+  helper_user >/dev/null 2>&1 || return 1
+  aur_sudo_ok || interactive_ok
 }
 
 run_helper() { # $1 — путь/имя хелпера
   local helper="$1" user
   if [ "$Z2_EUID" -eq 0 ]; then
-    user="${SUDO_USER:-}"
+    user="$(helper_user)" || {
+      warn "нельзя запустить $helper от root: не определён SUDO_USER"
+      return 1
+    }
     "$Z2_SUDO" -u "$user" "$helper" -S --needed --noconfirm "$Z2_PKG"
   else
     "$helper" -S --needed --noconfirm "$Z2_PKG"
@@ -152,6 +194,7 @@ run_helper() { # $1 — путь/имя хелпера
 }
 
 install_repo_pkg() {
+  local rc=0
   if [ "$Z2_EUID" -eq 0 ]; then
     "$Z2_PACMAN" -S --needed --noconfirm "$Z2_PKG"
     return
@@ -159,9 +202,15 @@ install_repo_pkg() {
   if "$Z2_SUDO" -n "$Z2_PACMAN" -S --needed --noconfirm "$Z2_PKG"; then
     return 0
   fi
-  if command -v "$Z2_PKEXEC" >/dev/null 2>&1 &&
-     "$Z2_PKEXEC" "$Z2_PACMAN" -S --needed --noconfirm "$Z2_PKG"; then
-    return 0
+  if interactive_ok && command -v "$Z2_SUDO" >/dev/null 2>&1; then
+    say "ставлю $Z2_PKG из репозитория (sudo спросит пароль)"
+    if "$Z2_SUDO" "$Z2_PACMAN" -S --needed --noconfirm "$Z2_PKG"; then
+      return 0
+    fi
+  fi
+  if command -v "$Z2_PKEXEC" >/dev/null 2>&1; then
+    run_pkexec "$Z2_PACMAN" -S --needed --noconfirm "$Z2_PKG" && return 0 || rc=$?
+    case "$rc" in 124|126|127) return 1 ;; *) return "$rc" ;; esac
   fi
   return 1
 }
@@ -194,18 +243,34 @@ launch_terminal() { # $1 — shell-команда
   return 0
 }
 
+# Команда для терминала: перезапускает этот же установщик в интерактивном
+# режиме. Пользователь только вводит пароль — пакет ставится, конфигурация
+# принимается и подбор стратегии запускается автоматически, без ручных команд.
+resume_command() {
+  local qself
+  printf -v qself '%q' "$Z2_SELF"
+  printf 'Z2_INTERACTIVE=1 bash %s; rc=$?; printf "\\nГотово (код %%s). Нажми Enter… " "$rc"; read -r _; exit "$rc"' "$qself"
+}
+
 # Отложить установку: терминал открыт — код 3, не открылся — код 4.
-defer_install() { # $1 — причинa, $2 — команда для терминала
-  local reason="$1" cmdline="$2"
+# fresh=1/install_phase=pending — доказательство, что пакет ставим мы: следующий
+# автоматический запуск (или терминал) примет свежий /opt/zapret2, а не сочтёт
+# его чужим. Раньше defer не писал эту отметку, и ручная установка пакета
+# навсегда оставалась «чужой».
+defer_install() { # $1 — причина
+  local reason="$1" cmdline
+  cmdline="$(resume_command)"
   if launch_terminal "$cmdline"; then
     z2_state_write pending "deferred-$reason" "" "" "" "" || true
-    z2_user_state_update "deferred=true" "needs_user=true" || true
-    note "отложено: открой терминал и поставь $Z2_PKG"
+    z2_user_state_update "deferred=true" "needs_user=true" \
+      "install_phase=pending" "fresh=1" || true
+    note "отложено: открыт терминал — введи пароль, установка продолжится сама"
     exit 3
   fi
   z2_state_write pending "no-terminal-$reason" "" "" "" "" || true
-  z2_user_state_update "deferred=true" "needs_user=true" || true
-  note "нужен пользователь: поставь $Z2_PKG вручную ($reason)"
+  z2_user_state_update "deferred=true" "needs_user=true" \
+    "install_phase=pending" "fresh=1" || true
+  note "нужен пользователь: введи пароль в терминале для установки $Z2_PKG ($reason)"
   exit 4
 }
 
@@ -262,7 +327,7 @@ record_upstream() { # $1 — версия пакета
 # Мигратор требует root. Если sudo/pkexec нет, пакет ставим, а миграцию
 # откладываем до ручного запуска.
 run_migrator() { # $@ — дополнительные флаги мигратору (например, --fresh)
-  local extra=("$@")
+  local extra=("$@") rc=0
   if [ "$Z2_EUID" -eq 0 ]; then
     bash "$Z2_MIGRATE" --migrate "${extra[@]}"
     return
@@ -271,9 +336,13 @@ run_migrator() { # $@ — дополнительные флаги миграто
     "$Z2_SUDO" -n bash "$Z2_MIGRATE" --migrate "${extra[@]}"
     return
   fi
-  if command -v "$Z2_PKEXEC" >/dev/null 2>&1; then
-    "$Z2_PKEXEC" bash "$Z2_MIGRATE" --migrate "${extra[@]}"
+  if interactive_ok && command -v "$Z2_SUDO" >/dev/null 2>&1; then
+    "$Z2_SUDO" bash "$Z2_MIGRATE" --migrate "${extra[@]}"
     return
+  fi
+  if command -v "$Z2_PKEXEC" >/dev/null 2>&1; then
+    run_pkexec bash "$Z2_MIGRATE" --migrate "${extra[@]}" && return 0 || rc=$?
+    case "$rc" in 124|126|127) return 99 ;; *) return "$rc" ;; esac
   fi
   return 99
 }
@@ -282,6 +351,7 @@ run_migrator() { # $@ — дополнительные флаги миграто
 # файлы, без запуска подбора и без изменения состояния таймера. Права — те же,
 # что у мигратора; 99 — root недоступен.
 run_strategy_update() {
+  local rc=0
   if [ "$Z2_EUID" -eq 0 ]; then
     bash "$Z2_STRATEGY_INSTALL" --update
     return
@@ -290,9 +360,13 @@ run_strategy_update() {
     "$Z2_SUDO" -n bash "$Z2_STRATEGY_INSTALL" --update
     return
   fi
-  if command -v "$Z2_PKEXEC" >/dev/null 2>&1; then
-    "$Z2_PKEXEC" bash "$Z2_STRATEGY_INSTALL" --update
+  if interactive_ok && command -v "$Z2_SUDO" >/dev/null 2>&1; then
+    "$Z2_SUDO" bash "$Z2_STRATEGY_INSTALL" --update
     return
+  fi
+  if command -v "$Z2_PKEXEC" >/dev/null 2>&1; then
+    run_pkexec bash "$Z2_STRATEGY_INSTALL" --update && return 0 || rc=$?
+    case "$rc" in 124|126|127) return 99 ;; *) return "$rc" ;; esac
   fi
   return 99
 }
@@ -307,6 +381,10 @@ z2_fresh_retry() {
   [ "$(z2_user_state_get fresh 2>/dev/null)" = 1 ] || return 1
   z2_has_marker && return 1
   z2_zapret2_dir || return 1
+  # Свежий пакет не должен подсовывать симлинк вместо каталога/конфига:
+  # root-мигратор пишет туда конфиг и исключения.
+  [ -d "$ZAPRET2_DIR" ] && [ ! -L "$ZAPRET2_DIR" ] || return 1
+  [ ! -L "$ZAPRET2_DIR/config" ] || return 1
   z2_pkg_installed "$Z2_PKG" || return 1
   return 0
 }
@@ -377,20 +455,18 @@ cmd_run() {
     if [ -z "$pkg" ]; then
       helper="$(find_helper 2>/dev/null || true)"
       if [ -n "$helper" ]; then
-        if aur_sudo_ok; then
+        if helper_can_run; then
           say "ставлю $Z2_PKG из AUR через $helper"
           run_helper "$helper" || warn "$helper завершился с ошибкой"
           pkg="$(pkg_installed_name 2>/dev/null || true)"
         else
-          defer_install "aur-password" \
-            "$helper -S --needed $Z2_PKG; read -rp 'Готово, нажми Enter…'"
+          defer_install "aur-password"
         fi
       fi
     fi
     if [ -z "$pkg" ]; then
       if [ "$repo" = 1 ]; then
-        defer_install "repo-password" \
-          "$Z2_SUDO $Z2_PACMAN -S --needed $Z2_PKG; read -rp 'Готово, нажми Enter…'"
+        defer_install "repo-password"
       fi
       z2_state_write pending "no_helper" "" "" "" "" || true
       z2_user_state_update "needs_user=true" || true
@@ -473,7 +549,14 @@ cmd_run() {
   fi
   if [ "$rc" -eq 99 ]; then
     z2_state_write pending "needs-root-migration" "$pkg" "$ver" "" "" || true
-    z2_user_state_update "needs_user=true" || true
+    z2_user_state_update "deferred=true" "needs_user=true" || true
+    if [ "$fresh" = 1 ] || [ "$retry" = 1 ]; then
+      z2_user_state_update "install_phase=pending" "fresh=1" || true
+    fi
+    if launch_terminal "$(resume_command)"; then
+      note "отложено: открыт терминал — введи пароль, миграция продолжится сама"
+      exit 3
+    fi
     note "установлен; миграции нужен root — запусти install.sh из терминала"
     exit 4
   fi

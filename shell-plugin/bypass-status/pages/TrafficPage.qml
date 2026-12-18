@@ -98,18 +98,21 @@ Item {
     var text = String(value || "").toLowerCase()
     if (text === "proxy" || text === "vpn" || text === "tunnel" || text === "tun") return "vpn"
     if (text === "zapret" || text === "dpi" || text === "bypass") return "dpi"
+    if (text === "outside") return "outside"
     return "direct"
   }
 
   function pathColor(path) {
     if (path === "dpi") return root.warning
     if (path === "vpn") return root.accent
+    if (path === "outside") return Qt.rgba(0.35, 0.86, 0.87, 1)
     return root.fg
   }
 
   function pathLabel(path) {
     if (path === "dpi") return "через обход DPI"
     if (path === "vpn") return "через VPN"
+    if (path === "outside") return "напрямую вне TUN"
     return "напрямую"
   }
 

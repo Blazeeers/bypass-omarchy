@@ -126,6 +126,11 @@ ROUTES = {
         {"domain": "max.ru", "path": "direct", "source": "always", "ts": 0},
         {"domain": "deepseek.com", "path": "direct", "source": "always", "ts": 0},
     ],
+    "outside_tun": {
+        "enabled": True,
+        "domains": ["api.deepseek.com", "deepseek.com"],
+        "cidrs": ["203.0.113.0/24"],
+    },
 }
 
 REFILTER = {
@@ -229,6 +234,11 @@ def test_collect_maps_all_sections(monkeypatch):
     assert len(result["routes"]["overrides"]) == 1
     assert result["routes"]["direct_count"] == 2
     assert result["routes"]["youtube_path"]["path"] == "proxy"
+    assert result["routes"]["outside_tun"] == {
+        "enabled": True,
+        "domains": ["api.deepseek.com", "deepseek.com"],
+        "cidrs": ["203.0.113.0/24"],
+    }
 
     assert result["refilter"] == {
         "enabled": True,

@@ -82,6 +82,7 @@ BC_LOG = """\
 
 DEFAULT_OPT = """\
 NFQWS2_OPT="
+--bind-fix4
 --filter-tcp=80 --filter-l7=http <HOSTLIST> --payload=http_req --lua-desync=fake:blob=fake_default_http:tcp_md5 --lua-desync=multisplit:pos=method+2 --new
 --filter-tcp=443 --filter-l7=tls <HOSTLIST> --payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:tcp_md5:tcp_seq=-10000 --lua-desync=multidisorder:pos=1,midsld --new
 --filter-udp=443 --filter-l7=quic <HOSTLIST_NOAUTO> --payload=quic_initial --lua-desync=fake:blob=fake_default_quic:repeats=6
@@ -174,6 +175,34 @@ def test_merge_keeps_tls_default_for_http_strategy(tmp_path: Path):
     assert done.returncode == 0, done.stderr
     assert "--lua-desync=NEWHTTP" in done.stdout
     assert "tcp_seq=-10000" in done.stdout
+    assert done.stdout.count("--bind-fix4") == 1
+    assert done.stdout.startswith("--bind-fix4\n")
+
+
+def test_merge_keeps_bind_fix4_global_and_single(tmp_path: Path):
+    cfg = _write(tmp_path, "config", DEFAULT_OPT.replace("--bind-fix4\n", ""))
+    done = _run("merge", str(cfg), "--bind-fix4", "--filter-tcp=443",
+                "--filter-l7=tls", "--payload=tls_client_hello",
+                "--lua-desync=NEW",
+                env={"ZAPRET_FORCE_VERSION": "2"})
+    assert done.returncode == 0, done.stderr
+    body = done.stdout
+    assert body.splitlines()[0] == "--bind-fix4"
+    assert body.count("--bind-fix4") == 1, "глобальный флаг не должен размножаться"
+    assert "--lua-desync=NEW" in body
+    assert "--lua-desync=multisplit:pos=method+2" in body
+
+
+def test_merge_restores_filter_when_blockcheck_omits_it(tmp_path: Path):
+    cfg = _write(tmp_path, "config", DEFAULT_OPT.replace("--bind-fix4\n", ""))
+    done = _run("merge", str(cfg), "--payload=tls_client_hello",
+                "--lua-desync=NEW",
+                env={"ZAPRET_FORCE_VERSION": "2"})
+    assert done.returncode == 0, done.stderr
+    body = done.stdout
+    assert "--filter-tcp=443 --filter-l7=tls" in body
+    assert body.count("--filter-tcp=443") == 1, "tls-профиль должен замениться, а не добавиться"
+    assert "--bind-fix4" in body.splitlines()[0]
 
 
 # --- zapret2-strategy: ключ сети -------------------------------------------
@@ -599,6 +628,31 @@ def test_scope_setup_uses_hostlist_and_check_requires_it(tmp_path: Path):
     assert _scope("check", cfg, tmp_path).returncode == 0
 
 
+def test_scope_setup_adds_bind_fix4_and_check_requires_it(tmp_path: Path):
+    """Без --bind-fix4 nfqws2 под omavpn шлёт desync-пакеты в TUN, а не в WAN."""
+    cfg = _write(
+        tmp_path, "config",
+        'IFACE_WAN="eth0"\nIFACE_WAN6="eth0"\nMODE_FILTER=hostlist\n'
+        'DISABLE_IPV4=0\nDISABLE_IPV6=1\nINIT_APPLY_FW=1\nNFQWS2_ENABLE=1\n'
+        'NFQWS2_OPT="\n--filter-tcp=443 --filter-l7=tls --payload=tls_client_hello"\n',
+    )
+    assert _scope("check", cfg, tmp_path).returncode != 0
+    setup = _scope("setup", cfg, tmp_path)
+    assert setup.returncode == 0, setup.stderr
+    text = cfg.read_text(encoding="utf-8")
+    assert "--bind-fix4" in text.split()
+    assert _scope("check", cfg, tmp_path).returncode == 0
+    # Повторный setup не плодит флаг.
+    assert _scope("setup", cfg, tmp_path).returncode == 0
+    assert cfg.read_text(encoding="utf-8").count("--bind-fix4") == 1
+
+
+def test_scan_passes_bind_fix4_to_blockcheck_temp_nfqws2():
+    text = STRATEGY.read_text(encoding="utf-8")
+    assert 'PKTWS_EXTRA_PRE="--bind-fix4"' in text
+    assert "TEST=custom" in text and "write_candidate_list" in text
+
+
 def test_hosts_write_block_is_idempotent_and_keeps_user_lines(tmp_path: Path):
     hosts = tmp_path / "ipset" / "zapret-hosts-user.txt"
     hosts.parent.mkdir()
@@ -708,7 +762,8 @@ _STALE_WAN_CFG = (
 _KEY = "net-eth0-11_22_33_44_55_66"
 
 
-def _strategy_world(tmp_path: Path, *, active: bool, scope_ok: bool):
+def _strategy_world(tmp_path: Path, *, active: bool, scope_ok: bool,
+                    failed: bool = False, healthy: bool = False):
     """Песочница для run(): фейковые ip/systemctl/blockcheck, без живых служб."""
     env = _fake_tools(tmp_path, "eth0", "", "11:22:33:44:55:66")
     bindir = tmp_path / "bin"
@@ -719,6 +774,9 @@ def _strategy_world(tmp_path: Path, *, active: bool, scope_ok: bool):
     active_file = tmp_path / "active"
     if active:
         active_file.touch()
+    failed_file = tmp_path / "failed"
+    if failed:
+        failed_file.touch()
     calls = tmp_path / "calls"
     calls.touch()
     _stub(bindir, "id", "echo 0")
@@ -728,15 +786,29 @@ def _strategy_world(tmp_path: Path, *, active: bool, scope_ok: bool):
     _stub(bindir, "systemctl", """
 case "$1" in
   is-active) test -f "$ACTIVE" ;;
+  is-failed) test -f "$FAILED" ;;
+  reset-failed) echo reset-failed >> "$CALLS"; rm -f -- "$FAILED" ;;
   stop) echo stop >> "$CALLS"; rm -f -- "$ACTIVE" ;;
-  start) echo start >> "$CALLS"; touch "$ACTIVE" ;;
+  start) echo start >> "$CALLS"
+         if [ -f "$FAILED" ]; then exit 1; fi
+         touch "$ACTIVE" ;;
   *) exit 99 ;;
 esac
 """)
     # Прямые проверки не проходят: результат перебора в кэш идёт как no-strategy,
     # но сам факт запуска службы виден по $CALLS.
-    _stub(bindir, "curl", "echo 503")
-    _stub(bindir, "yt-dlp", "exit 1")
+    if healthy:
+        _stub(bindir, "curl", """
+case "$*" in
+  *youtube.com*) echo 200 ;;
+  *generate_204*) echo 204 ;;
+  *) echo 300000 ;;
+esac
+""")
+        _stub(bindir, "yt-dlp", "echo https://video.example/x")
+    else:
+        _stub(bindir, "curl", "echo 503")
+        _stub(bindir, "yt-dlp", "exit 1")
     _stub(tmp_path, "blockcheck2.sh", """
 echo '* COVERAGE'
 echo '2/2 : --filter-tcp=443 --filter-l7=tls --payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:tcp_md5'
@@ -747,7 +819,7 @@ echo '2/2 : --filter-tcp=443 --filter-l7=tls --payload=tls_client_hello --lua-de
                ZAPRET2_STATE_DIR=str(tmp_path / "etc"),
                ZAPRET2_HOSTS_FILE=str(hosts), STATE_DIR=str(state),
                LOG=str(tmp_path / "log"), LOCK=str(tmp_path / "lock"),
-               ACTIVE=str(active_file), CALLS=str(calls))
+               ACTIVE=str(active_file), FAILED=str(failed_file), CALLS=str(calls))
     return env, cfg, calls, state
 
 
@@ -794,6 +866,55 @@ def test_run_with_correct_scope_leaves_disabled_service_off(tmp_path: Path):
     assert "сервис zapret выключен — работаю без запуска" in done.stdout
     assert "сервис был выключен до перебора" in done.stdout
     assert _starts(calls) == []
+    assert "status=ok" in (state / f"{_KEY}.conf").read_text()
+
+
+def _seed_ok_cache(tmp_path: Path, key: str) -> None:
+    state = tmp_path / "state"
+    state.mkdir(exist_ok=True)
+    (state / f"{key}.conf").write_text(
+        "status=ok\nupdated=9999999999\nwan=eth0\nstrategy=\n", encoding="utf-8")
+    (state / f"{key}.opt").write_text(
+        DEFAULT_OPT.split('"')[1].strip(), encoding="utf-8")
+
+
+@pytest.mark.parametrize("scope_ok", [True, False])
+def test_run_restores_failed_service_on_cache_hit(tmp_path: Path, scope_ok: bool):
+    """failed-юнит — не ручной off: даже успешный кэш-хит обязан его поднять."""
+    env, _cfg, calls, _state = _strategy_world(
+        tmp_path, active=False, scope_ok=scope_ok, failed=True, healthy=True)
+    _seed_ok_cache(tmp_path, _KEY)
+
+    done = _run("run", env=env)
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "кэш работает" in done.stdout
+    assert "работаю без запуска" not in done.stdout
+    lines = calls.read_text().splitlines()
+    assert lines.count("start") == 1, f"failed-юнит не поднят: {lines}"
+    assert "reset-failed" in lines
+    assert lines.index("reset-failed") < lines.index("start")
+    assert (tmp_path / "active").exists()
+    assert not (tmp_path / "failed").exists()
+
+
+def test_run_restores_failed_service_after_successful_scan(tmp_path: Path):
+    """Успешный перебор при PENDING_ACTIVE=0 (юнит был failed) не должен
+    оставлять службу в failed."""
+    env, _cfg, calls, state = _strategy_world(
+        tmp_path, active=False, scope_ok=True, failed=True, healthy=True)
+
+    done = _run("rescan", env=env)
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "найдена стратегия" in done.stdout
+    assert "работаю без запуска" not in done.stdout
+    lines = calls.read_text().splitlines()
+    assert lines.count("start") == 1, f"failed-юнит не поднят: {lines}"
+    assert "reset-failed" in lines
+    assert lines.index("reset-failed") < lines.index("start")
+    assert (tmp_path / "active").exists()
+    assert not (tmp_path / "failed").exists()
     assert "status=ok" in (state / f"{_KEY}.conf").read_text()
 
 
@@ -952,7 +1073,11 @@ def test_nm_hook_restarts_stale_scan_on_new_network(tmp_path: Path):
     assert done.returncode == 0, done.stdout + done.stderr
     hook = (world["nm"] / "90-zapret2-strategy").read_text(encoding="utf-8")
     assert "restart --no-block zapret2-strategy.service" in hook
-    assert "start --no-block zapret2-strategy.service" in hook
+    down_branch = hook.split("down|dhcp4-change|dhcp6-change)", 1)[1].split(";;", 1)[0]
+    assert "zapret2-strategy physical" in down_branch
+    assert "start --no-block" not in down_branch, (
+        "down и смена адреса только перевязывают WAN, без запуска перебора"
+    )
 
 
 def test_strategy_install_refuses_foreign_file(tmp_path: Path):

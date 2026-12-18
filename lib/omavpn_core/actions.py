@@ -21,14 +21,16 @@ tg-ws-proxy, быстрый тест мастера. Своей логики з�
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import stat
 import subprocess
 import time
+from pathlib import Path
 from typing import Any, Sequence
 
-from . import checks, config, diagnose, paths, state, status, store, vpn
+from . import checks, config, diagnose, paths, state, status, store, vpn, zapret2
 
 __all__ = [
     "AUDIT_TIMEOUT",
@@ -62,12 +64,40 @@ TGWS_UNITS = ("tg-ws-proxy.service", "TgWsProxy.service")
 #: ``zapret2.service`` используем его, иначе откатываемся на zapret1.
 ZAPRET_UNIT = "zapret.service"
 ZAPRET2_UNIT = "zapret2.service"
+#: Вспомогательные юниты zapret2: при «стоп» их тоже гасим/снимаем с
+#: автозапуска, иначе таймер/rebind поднимут обход или перебор после выключения.
+_ZAPRET2_AUX_UNITS = (
+    "zapret2-strategy.timer",
+    "zapret2-strategy.service",
+    "zapret2-rebind.timer",
+    "zapret2-rescan.path",
+    "zapret2-rescan.service",
+)
 _ZAPRET_UNIT_DIRS = (
     "/etc/systemd/system",
     "/usr/lib/systemd/system",
     "/lib/systemd/system",
     "/run/systemd/system",
 )
+
+
+def _clear_all_off() -> None:
+    """Явный запуск обхода/моста/VPN снимает режим «Отключить всё»."""
+    try:
+        paths.all_off_path().unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _zapret2_stop_units(unit: str) -> list[str]:
+    """Служба zapret2 плюс установленные вспомогательные юниты."""
+    units = [unit]
+    if unit != ZAPRET2_UNIT:
+        return units
+    for name in _ZAPRET2_AUX_UNITS:
+        if any(os.path.exists(os.path.join(base, name)) for base in _ZAPRET_UNIT_DIRS):
+            units.append(name)
+    return units
 
 
 def _zapret_unit() -> str:
@@ -90,6 +120,8 @@ REFILTER_TIMEOUT = 300.0
 AUDIT_TIMEOUT = 300.0
 #: systemctl должен ответить быстро: это команда, а не служба.
 SYSTEMCTL_TIMEOUT = 30.0
+#: Установка/миграция zapret2: установка пакета и настройка под root.
+ZAPRET2_SETUP_TIMEOUT = 900.0
 
 #: Признаки отказа в правах в выводе systemctl/polkit.
 _PRIVILEGE_MARKERS = (
@@ -358,12 +390,117 @@ def tgws(op: str) -> dict[str, Any]:
     for unit in TGWS_UNITS:
         result = _systemctl(["systemctl", "--user", op, unit])
         if result.get("ok"):
+            if op == "start":
+                _clear_all_off()
             return {"ok": True, "action": op, "unit": unit}
         last = result
         if result.get("error") == "needs_privileges":
             break
     out = dict(last)
     out["action"] = op
+    return out
+
+
+def _zapret2_installer_path() -> Path:
+    """Путь к ``bin/omavpn-zapret2-install``: env, бандл, затем ~/.local/bin."""
+    override = os.environ.get("OMAVPN_ZAPRET2_INSTALL", "").strip()
+    if override:
+        return Path(override).expanduser()
+    bundle = Path(__file__).resolve().parents[2] / "bin" / "omavpn-zapret2-install"
+    if bundle.is_file():
+        return bundle
+    return Path.home() / ".local" / "bin" / "omavpn-zapret2-install"
+
+
+def _zapret2_cache() -> dict[str, Any]:
+    """Пользовательский кэш установки zapret2; битый/отсутствующий — пусто."""
+    try:
+        data = json.loads(zapret2.cache_path().read_text(encoding="utf-8") or "{}")
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _zapret2_needs_setup() -> bool:
+    """Пакет zapret2 есть, но установка не доведена до управления omavpn.
+
+    Кнопка «Запустить zapret» на таком состоянии раньше делала только
+    ``systemctl enable --now zapret2``: служба поднималась со стоковым
+    конфигом (NFQWS2_ENABLE=0) и тут же выходила. Здесь ловим только нашу
+    отложенную/незавершённую установку (fresh/pending в кэше или фаза
+    pending/installed); чужой /opt/zapret2 без доказательств не трогаем.
+    """
+    try:
+        info = zapret2.status()
+    except Exception:  # noqa: BLE001 — чтение состояния не должно ломать кнопку
+        return False
+    phase = str(info.get("phase") or "")
+    if phase in ("adopted", "migrated"):
+        return False
+    try:
+        if zapret2.marker_path().exists():
+            return False
+    except OSError:
+        return False
+    cache = _zapret2_cache()
+    install_phase = str(cache.get("install_phase") or "").strip().lower()
+    fresh = str(cache.get("fresh") or "").strip().lower() in ("1", "true", "yes")
+    if fresh and install_phase in ("pending", "fresh"):
+        return True
+    if phase in ("pending", "installed"):
+        return True
+    if phase == "foreign":
+        return False
+    if zapret2.dir().exists() and (
+        install_phase == "pending" or cache.get("deferred") or cache.get("needs_user")
+    ):
+        return True
+    return False
+
+
+def _installer_output(done: Any) -> str:
+    """Последняя содержательная строка вывода установщика zapret2."""
+    text = "\n".join(
+        part for part in (getattr(done, "stdout", ""), getattr(done, "stderr", ""))
+        if part
+    )
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    return lines[-1][:300] if lines else ""
+
+
+def _run_zapret2_setup() -> dict[str, Any]:
+    """Запустить ``omavpn-zapret2-install --quiet`` (он сам спросит пароль).
+
+    Установщик уже умеет принять свежий /opt/zapret2, мигрировать zapret1,
+    поставить автоподбор и запустить службу; при отказе pkexec — открыть
+    терминал с интерактивным продолжением. Здесь только вызываем его и
+    переводим код возврата в честный ответ API.
+    """
+    installer = _zapret2_installer_path()
+    if not installer.is_file():
+        return _bad(f"не найден установщик zapret2: {installer}")
+    try:
+        done = _run_command([str(installer), "--quiet"],
+                            timeout=ZAPRET2_SETUP_TIMEOUT)
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        return _bad(f"установщик zapret2 не запустился: {type(exc).__name__}: {exc}")
+    code = int(getattr(done, "returncode", 1) or 0)
+    detail = _installer_output(done)
+    if code == 0:
+        return {"ok": True, "setup": True, "code": code, "unit": ZAPRET2_UNIT}
+    if code == 3:
+        # Открыт терминал с интерактивным продолжением — не ошибка, но и не
+        # «служба уже работает»: UI получит обновление после завершения.
+        out = {"ok": True, "setup": True, "deferred": True, "code": code,
+               "unit": ZAPRET2_UNIT}
+        if detail:
+            out["note"] = detail
+        return out
+    reason = detail or f"установщик zapret2 завершился с кодом {code}"
+    out = {"ok": False, "setup": True, "code": code, "reason": reason,
+           "unit": ZAPRET2_UNIT}
+    if code == 4:
+        out["error"] = "needs_privileges"
     return out
 
 
@@ -375,6 +512,10 @@ def zapret(op: str) -> dict[str, Any]:
     намерение пользователя: после перезагрузки обход вернётся, а явное
     выключение переживёт ребут. ``restart`` не меняет автозапуск.
 
+    Если zapret2 установлен, но ещё не принят под управление (наша
+    отложенная установка), ``start`` сначала доводит установку/миграцию через
+    ``omavpn-zapret2-install``, а не запускает службу со стоковым конфигом.
+
     VPN и системный zapret друг друга не блокируют: конфликт зависит от настроек
     фильтра (MODE_FILTER/IFACE_WAN), и на части конфигураций zapret2 с TUN
     работает. Поэтому проверок «TUN поднят» здесь нет (4.0.1).
@@ -382,13 +523,22 @@ def zapret(op: str) -> dict[str, Any]:
     if op not in ("start", "stop", "restart"):
         return _bad("zapret: допустимо start, stop или restart")
     unit = _zapret_unit()
+    if op == "start" and unit == ZAPRET2_UNIT and _zapret2_needs_setup():
+        result = _run_zapret2_setup()
+        if result.get("ok"):
+            _clear_all_off()
+        result["action"] = op
+        result.setdefault("unit", unit)
+        return result
     if op == "start":
         command = ["systemctl", "enable", "--now", unit]
     elif op == "stop":
-        command = ["systemctl", "disable", "--now", unit]
+        command = ["systemctl", "disable", "--now", *_zapret2_stop_units(unit)]
     else:
         command = ["systemctl", op, unit]
     result = _systemctl(command)
+    if op == "start" and result.get("ok"):
+        _clear_all_off()
     result["action"] = op
     result["unit"] = unit
     return result
