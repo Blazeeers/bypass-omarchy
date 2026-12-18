@@ -351,16 +351,26 @@ verify_direct() {
     # omavpn, его запрос ушёл бы в TUN (и при YouTube в VPN получил бы ссылку
     # с чужим ip= в URL). На время выдачи ссылки пускаем root напрямую через
     # main; curl ниже всё равно скачивает видео с явным --interface "$WAN".
-    local rule_added=0
-    if ip rule add pref 8500 uidrange 0-0 lookup main 2>/dev/null; then
-      rule_added=1
-    fi
-    url="$(timeout 60 yt-dlp "-$WAN_FAMILY" --proxy '' --no-cache-dir -q --no-warnings \
-      -f 'worstvideo[protocol^=https]/worstaudio[protocol^=https]/worst' \
-      -g "$YT_TEST_URL" 2>/dev/null | head -n1)"
-    if [ "$rule_added" = 1 ]; then
-      ip rule del pref 8500 uidrange 0-0 lookup main 2>/dev/null || true
-    fi
+    # Правило живёт в подоболочке с трапом на EXIT/INT/TERM, чтобы не остаться
+    # при обрыве; застарелое такое же правило снимаем до add и владеем своим.
+    url="$(
+      rule_added=0
+      cleanup_rule() {
+        if [ "$rule_added" = 1 ]; then
+          ip rule del pref 8500 uidrange 0-0 lookup main >/dev/null 2>&1 || true
+        fi
+      }
+      trap cleanup_rule EXIT
+      trap 'exit 130' INT
+      trap 'exit 143' TERM
+      ip rule del pref 8500 uidrange 0-0 lookup main >/dev/null 2>&1 || true
+      if ip rule add pref 8500 uidrange 0-0 lookup main >/dev/null 2>&1; then
+        rule_added=1
+      fi
+      timeout 60 yt-dlp "-$WAN_FAMILY" --proxy '' --no-cache-dir -q --no-warnings \
+        -f 'worstvideo[protocol^=https]/worstaudio[protocol^=https]/worst' \
+        -g "$YT_TEST_URL" 2>/dev/null | head -n1
+    )"
   fi
   [ -n "$url" ] || { log "проверка: yt-dlp не дал ссылку на видео"; return 1; }
   bytes="$(curl "-$WAN_FAMILY" --noproxy '*' --interface "$WAN" -s -o /dev/null -w '%{size_download}' \
