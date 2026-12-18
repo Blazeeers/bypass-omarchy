@@ -52,7 +52,7 @@ LOG="${LOG:-/var/log/zapret2-strategy.log}"
 LOCK="${LOCK:-/run/zapret2-strategy.lock}"
 
 # Подбор: домены — то, что реально нужно открывать мимо туннеля.
-BC_DOMAINS="${BC_DOMAINS:-youtube.com googlevideo.com}"
+BC_DOMAINS="${BC_DOMAINS:-youtube.com redirector.googlevideo.com}"
 BC_LEVEL="${BC_LEVEL:-veryquick}"
 BC_REPEATS="${BC_REPEATS:-1}"
 BC_PARALLEL="${BC_PARALLEL:-0}"
@@ -277,11 +277,23 @@ import subprocess
 import sys
 
 cfg, key, script = sys.argv[1], sys.argv[2], sys.argv[3]
-args = sys.argv[4:]
+args = [a for a in sys.argv[4:] if a != "--bind-fix4"]
 text = open(cfg, encoding="utf-8").read()
 m = re.search(re.escape(key) + r'="(.*?)"', text, re.S)
 current = (m.group(1) if m else "").strip()
 segments = [s.strip() for s in re.split(r'\s+--new\s*', current) if s.strip()]
+# blockcheck2 печатает только payload/desync-аргументы (без --filter-*).
+# Восстанавливаем фильтр по типу payload, иначе classify не узнает класс и
+# в конфиг попадёт лишний профиль без фильтра.
+if not any(a.startswith("--filter-") for a in args):
+    payload = next((a.split("=", 1)[1] for a in args
+                    if a.startswith("--payload=")), "")
+    if payload.startswith("tls"):
+        args = ["--filter-tcp=443", "--filter-l7=tls", *args]
+    elif payload.startswith("http"):
+        args = ["--filter-tcp=80", "--filter-l7=http", *args]
+    elif payload.startswith("quic"):
+        args = ["--filter-udp=443", "--filter-l7=quic", *args]
 
 
 def call(*cmd):
@@ -299,6 +311,12 @@ new_class = call("classify", new_segment)
 out = []
 replaced = False
 for seg in segments:
+    # --bind-fix4 — глобальный флаг nfqws2, а не часть одного протокольного
+    # профиля. Вынимаем его из сегментов и ставим один раз в начало всего
+    # NFQWS2_OPT — иначе замена http/tls-сегмента могла бы его потерять.
+    seg = re.sub(r'(?<!\S)--bind-fix4(?!\S)\s*', '', seg).strip()
+    if not seg:
+        continue
     if call("classify", seg) == new_class:
         out.append(new_segment)
         replaced = True
@@ -306,7 +324,7 @@ for seg in segments:
         out.append(seg)
 if not replaced:
     out.append(new_segment)
-print("\n--new\n".join(out))
+print("--bind-fix4\n" + "\n--new\n".join(out))
 PY
 }
 
@@ -329,9 +347,30 @@ verify_direct() {
 
   url=""
   if command -v yt-dlp >/dev/null 2>&1; then
-    url="$(timeout 60 yt-dlp "-$WAN_FAMILY" --proxy '' --no-cache-dir -q --no-warnings \
-      -f 'worstvideo[protocol^=https]/worstaudio[protocol^=https]/worst' \
-      -g "$YT_TEST_URL" 2>/dev/null | head -n1)"
+    # yt-dlp не умеет SO_BINDTODEVICE как curl --interface: пока поднят
+    # omavpn, его запрос ушёл бы в TUN (и при YouTube в VPN получил бы ссылку
+    # с чужим ip= в URL). На время выдачи ссылки пускаем root напрямую через
+    # main; curl ниже всё равно скачивает видео с явным --interface "$WAN".
+    # Правило живёт в подоболочке с трапом на EXIT/INT/TERM, чтобы не остаться
+    # при обрыве; застарелое такое же правило снимаем до add и владеем своим.
+    url="$(
+      rule_added=0
+      cleanup_rule() {
+        if [ "$rule_added" = 1 ]; then
+          ip rule del pref 8500 uidrange 0-0 lookup main >/dev/null 2>&1 || true
+        fi
+      }
+      trap cleanup_rule EXIT
+      trap 'exit 130' INT
+      trap 'exit 143' TERM
+      ip rule del pref 8500 uidrange 0-0 lookup main >/dev/null 2>&1 || true
+      if ip rule add pref 8500 uidrange 0-0 lookup main >/dev/null 2>&1; then
+        rule_added=1
+      fi
+      timeout 60 yt-dlp "-$WAN_FAMILY" --proxy '' --no-cache-dir -q --no-warnings \
+        -f 'worstvideo[protocol^=https]/worstaudio[protocol^=https]/worst' \
+        -g "$YT_TEST_URL" 2>/dev/null | head -n1
+    )"
   fi
   [ -n "$url" ] || { log "проверка: yt-dlp не дал ссылку на видео"; return 1; }
   bytes="$(curl "-$WAN_FAMILY" --noproxy '*' --interface "$WAN" -s -o /dev/null -w '%{size_download}' \
@@ -525,14 +564,36 @@ begin_change() {
 }
 
 # --- сам подбор -------------------------------------------------------------
+# Быстрый список кандидатов: на практике рабочие для YouTube/Discord связки
+# почти всегда из семейства fake + split/disorder. Полный standard-перебор
+# blockcheck2 идёт по десяткам семейств и при первых неудачах не успевает
+# дойти до fake+multi за BC_TIMEOUT (540 с). Сначала пробуем этот список,
+# затем — штатный standard как запасной вариант.
+write_candidate_list() {
+  cat <<'EOF'
+--filter-tcp=443 --filter-l7=tls --payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:tcp_md5:tls_mod=sni=google.com:repeats=1 --lua-desync=multisplit:pos=1,midsld
+--filter-tcp=443 --filter-l7=tls --payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:tcp_md5:tls_mod=sni=google.com:repeats=1 --lua-desync=multidisorder:pos=1,midsld
+--filter-tcp=443 --filter-l7=tls --payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:tcp_md5:tcp_seq=-10000 --lua-desync=multidisorder:pos=1,midsld
+--filter-tcp=443 --filter-l7=tls --payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:tcp_md5 --lua-desync=multidisorder:pos=1,midsld
+--filter-tcp=443 --filter-l7=tls --payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:tcp_md5 --lua-desync=multisplit:pos=1,midsld
+--filter-tcp=443 --filter-l7=tls --payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:tcp_md5:tcp_seq=-10000 --lua-desync=multisplit:pos=1,midsld
+--filter-tcp=443 --filter-l7=tls --payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:tcp_md5:tls_mod=rnd,dupsid --lua-desync=multisplit:pos=1,midsld
+--filter-tcp=443 --filter-l7=tls --payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:badsum:repeats=1 --lua-desync=multisplit:pos=1,midsld
+--filter-tcp=443 --filter-l7=tls --payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:tcp_ts=-1000:repeats=1 --lua-desync=multisplit:pos=1,midsld
+--filter-tcp=443 --filter-l7=tls --payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:ip_ttl=6:repeats=1 --lua-desync=multisplit:pos=1,midsld
+--filter-tcp=443 --filter-l7=tls --payload=tls_client_hello --lua-desync=fake:blob=0x00000000:tcp_md5 --lua-desync=fake:blob=fake_default_tls:tcp_md5:tls_mod=rnd,dupsid --lua-desync=multisplit:pos=1,midsld
+--filter-tcp=443 --filter-l7=tls --payload=tls_client_hello --lua-desync=hostfakesplit:host=google.com:midhost=midsld:tcp_md5
+--filter-tcp=443 --filter-l7=tls --payload=tls_client_hello --lua-desync=fakedsplit:pos=1,midsld:tcp_md5
+EOF
+}
+
 scan_and_apply() { # $1 netkey
-  local key="$1" bc_log best merged rc
+  local key="$1" bc_log cand_file best merged rc
   network_unchanged && begin_change || return 1
   log "бэкап конфига: $PENDING_BACKUP"
 
   systemctl stop "$SERVICE" || return 1
   network_unchanged && zapret2_scope "$CFG" check || return 1
-  log "перебор: BATCH=1 TEST=standard DOMAINS=\"$BC_DOMAINS\" SCANLEVEL=$BC_LEVEL WAN=$WAN"
 
   bc_log="$(mktemp "$STATE_DIR/.blockcheck.XXXXXXXX")" || return 1
   # 1.12.2026: подбор падал на DNS-стадии (публичный 53 недоступен → ложный
@@ -543,25 +604,60 @@ scan_and_apply() { # $1 netkey
     bc_extra+=(SECURE_DNS=0 CURL_MAX_TIME_DOH=8)
     log "публичный DNS:53 недоступен — DoH-требование отключено (SECURE_DNS=0)"
   fi
-  timeout -k 15 "$BC_TIMEOUT" env -u http_proxy -u https_proxy -u HTTP_PROXY \
+  # --bind-fix4 обязателен и временному nfqws2 из blockcheck2: под omavpn
+  # policy-routing (ip rule iif lo lookup 2022) его сгенерированные пакеты
+  # уходят в TUN, и все стратегии «таймаутят» даже рабочие.
+  cand_file="$(mktemp "$STATE_DIR/.candidates.XXXXXXXX")" || return 1
+  write_candidate_list > "$cand_file"
+  log "перебор: BATCH=1 TEST=custom DOMAINS=\"$BC_DOMAINS\" WAN=$WAN"
+  timeout -k 15 "${BC_CANDIDATE_TIMEOUT:-240}" env -u http_proxy -u https_proxy -u HTTP_PROXY \
     -u HTTPS_PROXY -u all_proxy -u ALL_PROXY "${bc_extra[@]}" BATCH=1 \
-    TEST=standard \
+    TEST=custom \
     DOMAINS="$BC_DOMAINS" \
     IPVS="$WAN_FAMILY" \
-    SCANLEVEL="$BC_LEVEL" \
+    SCANLEVEL=quick \
     REPEATS="$BC_REPEATS" \
     PARALLEL="$BC_PARALLEL" \
-    ENABLE_HTTP=1 ENABLE_HTTPS_TLS12=1 ENABLE_HTTPS_TLS13=1 ENABLE_HTTP3=0 \
+    ENABLE_HTTP=0 ENABLE_HTTPS_TLS12=1 ENABLE_HTTPS_TLS13=1 ENABLE_HTTP3=0 \
+    SKIP_IPBLOCK=1 \
+    CURL_MAX_TIME="${BC_CANDIDATE_CURL_MAX_TIME:-2}" \
+    PKTWS_EXTRA_PRE="--bind-fix4" \
     CURL_OPT="--interface $WAN" \
+    LIST_HTTPS_TLS12="$cand_file" LIST_HTTPS_TLS13="$cand_file" \
     bash "$BLOCKCHECK" > "$bc_log" 2>&1
   rc=$?
-  log "blockcheck завершён (код $rc), лог: $bc_log"
+  log "blockcheck (кандидаты) завершён (код $rc), лог: $bc_log"
 
   best=""
   if [ "$rc" = 0 ]; then best="$(parse_best "$bc_log" || true)"; fi
   cp -f "$bc_log" "$STATE_DIR/last-blockcheck.log" 2>/dev/null || true
-  rm -f "$bc_log"
+  rm -f "$cand_file" "$bc_log"
   network_unchanged || return 1
+
+  if [ -z "$best" ] && [ "${BC_STANDARD_FALLBACK:-1}" = 1 ]; then
+    log "кандидаты не подошли — полный перебор: BATCH=1 TEST=standard DOMAINS=\"$BC_DOMAINS\" SCANLEVEL=$BC_LEVEL WAN=$WAN"
+    bc_log="$(mktemp "$STATE_DIR/.blockcheck.XXXXXXXX")" || return 1
+    timeout -k 15 "$BC_TIMEOUT" env -u http_proxy -u https_proxy -u HTTP_PROXY \
+      -u HTTPS_PROXY -u all_proxy -u ALL_PROXY "${bc_extra[@]}" BATCH=1 \
+      TEST=standard \
+      DOMAINS="$BC_DOMAINS" \
+      IPVS="$WAN_FAMILY" \
+      SCANLEVEL="$BC_LEVEL" \
+      REPEATS="$BC_REPEATS" \
+      PARALLEL="$BC_PARALLEL" \
+      ENABLE_HTTP=1 ENABLE_HTTPS_TLS12=1 ENABLE_HTTPS_TLS13=1 ENABLE_HTTP3=0 \
+      SKIP_IPBLOCK=1 \
+      PKTWS_EXTRA_PRE="--bind-fix4" \
+      CURL_OPT="--interface $WAN" \
+      bash "$BLOCKCHECK" > "$bc_log" 2>&1
+    rc=$?
+    log "blockcheck завершён (код $rc), лог: $bc_log"
+    best=""
+    if [ "$rc" = 0 ]; then best="$(parse_best "$bc_log" || true)"; fi
+    cp -f "$bc_log" "$STATE_DIR/last-blockcheck.log" 2>/dev/null || true
+    rm -f "$bc_log"
+    network_unchanged || return 1
+  fi
 
   if [ -z "$best" ]; then
     log "рабочая стратегия не найдена"
@@ -570,7 +666,11 @@ scan_and_apply() { # $1 netkey
   fi
   log "найдена стратегия: $best"
 
-  merged="$(merge_opt "$CFG" "$best" 2>/dev/null)" || merged=""
+  # parse_best отдаёт одну строку аргументов; merge_opt ждёт отдельные argv,
+  # иначе build_segment видит один токен и ставит <HOSTLIST> не туда.
+  local -a best_args=()
+  read -r -a best_args <<< "$best"
+  merged="$(merge_opt "$CFG" "${best_args[@]}" 2>/dev/null)" || merged=""
   if [ -z "$merged" ]; then
     log "не удалось собрать NFQWS2_OPT"
     cache_put "$key" "no-strategy" ""
