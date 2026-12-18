@@ -1073,7 +1073,11 @@ def test_nm_hook_restarts_stale_scan_on_new_network(tmp_path: Path):
     assert done.returncode == 0, done.stdout + done.stderr
     hook = (world["nm"] / "90-zapret2-strategy").read_text(encoding="utf-8")
     assert "restart --no-block zapret2-strategy.service" in hook
-    assert "start --no-block zapret2-strategy.service" in hook
+    down_branch = hook.split("down|dhcp4-change|dhcp6-change)", 1)[1].split(";;", 1)[0]
+    assert "zapret2-strategy physical" in down_branch
+    assert "start --no-block" not in down_branch, (
+        "down и смена адреса только перевязывают WAN, без запуска перебора"
+    )
 
 
 def test_strategy_install_refuses_foreign_file(tmp_path: Path):

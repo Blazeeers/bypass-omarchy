@@ -252,6 +252,9 @@ say "NM dispatcher: $NM_DIR/90-zapret2-strategy"
 write_file "$NM_DIR/90-zapret2-strategy" 755 <<'EOF'
 #!/bin/sh
 # Managed by omavpn zapret2
+# Автозапуск снят (ручное выключение или «Отключить всё») — событие сети не
+# должно запускать перебор и трогать nftables.
+systemctl is-enabled --quiet zapret2.service 2>/dev/null || exit 0
 #
 # Одно и то же «up» приходит от NetworkManager пачками (переподключение Wi-Fi,
 # DHCP, смена адреса). Полный перебор на каждое событие держал обход
@@ -300,6 +303,7 @@ case "${2:-}" in
     # Перебор без сети бессмысленен: blockcheck упадёт, а сервис останется
     # выключенным. Перевязываем только WAN; подбор сделает следующий «up».
     /usr/local/bin/zapret2-strategy physical "${1:-}" || exit 0 ;;
+  connectivity-change) ;;
   *) exit 0 ;;
 esac
 EOF

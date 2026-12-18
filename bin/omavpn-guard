@@ -39,6 +39,7 @@ SWITCH_HISTORY="$STATE_DIR/switch_history"
 LAST_NET_FILE="$STATE_DIR/last_net"
 VPN_STATE="$HOME_DIR/.local/state/omavpn/state.json"
 SESSION_FILE="$HOME_DIR/.local/state/omavpn/liveness-session.json"
+ALL_OFF_FILE="$HOME_DIR/.local/state/omavpn/all-off"
 XRAY_PID_FILE="$HOME_DIR/.local/state/omavpn/xray.pid"
 VPN_SETTINGS="$HOME_DIR/.config/omavpn/settings.json"
 SINGBOX_CFG="$HOME_DIR/.local/state/omavpn/singbox.json"
@@ -1908,6 +1909,14 @@ else
         log "пропуск: идёт другой прогон"
         exit 0
     fi
+fi
+
+# «Отключить всё» — полная пауза: не поднимаем VPN, не перезапускаем мост и
+# не запускаем перебор стратегии, пока пользователь сам не включит что-то
+# заново (omavpn on / кнопка в панели снимают метку).
+if [ -f "$ALL_OFF_FILE" ]; then
+    log "режим «Отключить всё» — ничего не чиню"
+    exit 0
 fi
 
 case "${1:-}" in
