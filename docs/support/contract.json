@@ -5,7 +5,7 @@
   "program": {
     "name": "omavpn",
     "label": "bypass-omarchy",
-    "version": "4.2.0",
+    "version": "4.2.1",
     "repo": "Blazeeers/bypass-omarchy",
     "license": "MIT",
     "manifest": "manifest.json"
@@ -213,6 +213,8 @@
       "versions": "~/.local/state/omavpn/versions.json",
       "updates_cache": "~/.local/state/omavpn/updates.json",
       "route_overrides": "~/.config/omavpn/route_overrides.json",
+      "selection": "~/.local/state/omavpn/selection.json",
+      "subupdate": "~/.local/state/omavpn/subupdate.json",
       "agent_log": "~/.local/state/omavpn/agent.log"
     },
     "secret_files": {
@@ -234,6 +236,7 @@
       "route_recheck_timer": "omavpn-route-recheck.timer",
       "updates_timer": "omavpn-updates.timer",
       "autoupdate_timer": "omavpn-autoupdate.timer",
+      "subscription_update_timer": "omavpn-subupdate.timer",
       "refilter_timer": "omavpn-refilter.timer",
       "tgws": "tg-ws-proxy.service"
     },

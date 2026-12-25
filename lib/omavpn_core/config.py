@@ -73,11 +73,19 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "profiles": [],
     "profile_index": 0,
     "node_index": -1,
+    # Стабильные признаки выбора: имя профиля и тег сервера. Индексы после
+    # обновления подписки съезжают (14 → 27 профилей), а имя/тег остаются.
+    # Поля опциональны: старые settings.json без них читаются как пустые.
+    "profile_name": "",
+    "node_tag": "",
     "mode": "tun",
     "strict_route": False,
     "stack": "gvisor",
     "mtu": None,
     "update_check_hours": 24,
+    # Автообновление подписки (таймер omavpn-subupdate.timer): часы между
+    # проверками, 0 — выключено.
+    "subscription_update_hours": 24,
     "blocked_list_enabled": True,
     "routing_mode": "normal",
     "scenario_snapshot": None,
@@ -243,6 +251,14 @@ def normalize_settings(raw: Any) -> dict[str, Any]:
         int(DEFAULT_SETTINGS["update_check_hours"]),
         minimum=0,
     )
+    settings["subscription_update_hours"] = _coerce_int(
+        settings.get("subscription_update_hours"),
+        int(DEFAULT_SETTINGS["subscription_update_hours"]),
+        minimum=0,
+    )
+    for key in ("profile_name", "node_tag"):
+        value = settings.get(key)
+        settings[key] = value.strip() if isinstance(value, str) else ""
     settings["profile_index"] = _coerce_int(
         settings.get("profile_index"), int(DEFAULT_SETTINGS["profile_index"]), minimum=0
     )
@@ -311,10 +327,16 @@ def validate_settings(settings: dict[str, Any]) -> dict[str, Any]:
             or not MTU_MIN <= mtu <= MTU_MAX
         ):
             raise SettingsError(f"mtu={mtu!r}: допустимо {MTU_MIN}..{MTU_MAX} или null")
-    if present("update_check_hours"):
-        hours = settings["update_check_hours"]
-        if isinstance(hours, bool) or not isinstance(hours, int) or hours < 0:
-            raise SettingsError("update_check_hours должно быть целым числом >= 0")
+    for key in ("update_check_hours", "subscription_update_hours"):
+        if present(key):
+            hours = settings[key]
+            if isinstance(hours, bool) or not isinstance(hours, int) or hours < 0:
+                raise SettingsError(f"{key} должно быть целым числом >= 0")
+    for key in ("profile_name", "node_tag"):
+        if present(key):
+            value = settings[key]
+            if value is not None and not isinstance(value, str):
+                raise SettingsError(f"{key} должно быть строкой")
     for key, minimum in (("profile_index", 0), ("node_index", -1)):
         if present(key):
             value = settings[key]

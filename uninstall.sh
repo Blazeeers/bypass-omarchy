@@ -53,7 +53,8 @@ stop_unit() {
 for unit in omavpn-guard.timer omavpn-autostart.service \
             omavpn-route-audit.timer omavpn-route-recheck.timer \
             omavpn-updates.timer omavpn-refilter.timer \
-            omavpn-autoupdate.timer omavpn-agent.service; do
+            omavpn-subupdate.timer omavpn-autoupdate.timer \
+            omavpn-agent.service; do
   if ! systemctl --user disable --now "$unit" >/dev/null 2>&1; then
     # Юниты опциональны и после предыдущего uninstall могут отсутствовать.
     if [ "$(systemctl --user show -p LoadState --value "$unit" 2>/dev/null || true)" != not-found ]; then
@@ -63,6 +64,7 @@ for unit in omavpn-guard.timer omavpn-autostart.service \
   fi
 done
 for unit in omavpn-guard.service omavpn-autoupdate.service omavpn-refilter.service \
+            omavpn-subupdate.service \
             omavpn-route-audit.service omavpn-route-recheck.service; do
   stop_unit "$unit"
 done
@@ -213,6 +215,10 @@ fi
 # было бы неправдой.
 rm -f "$HOME_DIR/.config/systemd/user/omavpn-refilter.service" \
       "$HOME_DIR/.config/systemd/user/omavpn-refilter.timer"
+# Автообновление подписки — часть программы: при обычном удалении файлы юнитов
+# тоже убираем, данные (sub.json, settings) остаются.
+rm -f "$HOME_DIR/.config/systemd/user/omavpn-subupdate.service" \
+      "$HOME_DIR/.config/systemd/user/omavpn-subupdate.timer"
 systemctl --user daemon-reload >/dev/null 2>&1 || true
 
 # Аудит маршрутов: те же правила — сначала таймеры (погашены выше), потом файлы.
@@ -273,6 +279,7 @@ if [ "$PURGE" = "--purge" ]; then
               omavpn-net-rebuild.service \
               omavpn-updates.service omavpn-updates.timer \
               omavpn-autoupdate.service omavpn-autoupdate.timer \
+              omavpn-subupdate.service omavpn-subupdate.timer \
               omavpn-refilter.service omavpn-refilter.timer \
               omavpn-route-audit.service omavpn-route-audit.timer \
               omavpn-route-recheck.service omavpn-route-recheck.timer; do

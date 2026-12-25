@@ -55,6 +55,7 @@ SUPPORTED_UNITS = (
     "omavpn-route-recheck.timer",
     "omavpn-updates.timer",
     "omavpn-autoupdate.timer",
+    "omavpn-subupdate.timer",
     "omavpn-refilter.timer",
     "tg-ws-proxy.service",
 )

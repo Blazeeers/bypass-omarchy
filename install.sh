@@ -1551,6 +1551,55 @@ else
   warn "Runtime не готов — omavpn-refilter.timer НЕ включён."
 fi
 
+# --- Автообновление подписки ------------------------------------------------
+# Подписка обновляется раз в сутки сама: провайдеры меняют сервера и ключи, и
+# без этого в профиле остаются дохлые ноды (23.12.2026). Таймер не ставит код
+# и оболочку — только подписку и, если она реально изменилась, применяет её
+# (перезапуск VPN с восстановлением выбора по имени профиля/тегу сервера).
+# Порог — settings.json: subscription_update_hours (0 — выключить).
+if [ -x "$LOCAL_BIN/omavpn" ]; then
+  say "Ставлю таймер автообновления подписки (omavpn-subupdate.timer)…"
+  mkdir -p "$HOME_DIR/.config/systemd/user"
+  write_unit "$HOME_DIR/.config/systemd/user/omavpn-subupdate.service" <<'EOF'
+[Unit]
+Description=Auto-update omavpn subscription (applies only real changes)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/omavpn --json update --auto
+Nice=10
+# 300 с: скачивание подписки (таймаут 40 с) и перезапуск VPN при изменении.
+TimeoutStartSec=300
+# KillMode=process обязателен: при изменении подписки omavpn перезапускает
+# VPN, а xray и sing-box живут в cgroup юнита — иначе systemd убил бы их
+# вместе с собой, и VPN ложился бы после каждого обновления подписки.
+KillMode=process
+EOF
+  write_unit "$HOME_DIR/.config/systemd/user/omavpn-subupdate.timer" <<'EOF'
+[Unit]
+Description=Daily omavpn subscription update
+
+[Timer]
+OnBootSec=10min
+OnActiveSec=10min
+OnUnitInactiveSec=24h
+RandomizedDelaySec=900
+Persistent=true
+Unit=omavpn-subupdate.service
+
+[Install]
+WantedBy=timers.target
+EOF
+  systemctl --user daemon-reload >/dev/null 2>&1 || true
+  if vpn_timers_ready; then
+    systemctl --user enable --now omavpn-subupdate.timer >/dev/null 2>&1 || \
+      warn "Не удалось включить omavpn-subupdate.timer — включи вручную: systemctl --user enable --now omavpn-subupdate.timer"
+  else
+    warn "Runtime не готов — omavpn-subupdate.timer НЕ включён."
+  fi
+fi
+
 # --- Подписка ---------------------------------------------------------------
 SUB_FILE="$HOME_DIR/.config/omavpn/subscription"
 

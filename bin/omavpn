@@ -152,6 +152,11 @@ SESSION = STATE / "liveness-session.json"
 # net-rebuild и zapret-хук ничего не чинят и не перезапускают; снимает его
 # только явный ручной on/start.
 ALL_OFF_FILE = STATE / "all-off"
+# Последнее применённое автообновление подписки: checked/applied/pending/error.
+SUBUPDATE_STATE = STATE / "subupdate.json"
+# Причина смены выбора профиля/ноды после обновления подписки (стабильные
+# признаки не совпали, сработал fallback). Видна человеку и в диагностике.
+SELECTION_STATE = STATE / "selection.json"
 
 SOCKS_PORT = 10808
 HTTP_PORT = 10809
@@ -1779,6 +1784,10 @@ def route_unset(domain: str, restart: bool = True) -> dict:
 DEFAULT_SETTINGS = {
     "profile_index": 0,
     "node_index": -1,
+    # Стабильные признаки выбора (имя профиля, тег сервера): индексы после
+    # обновления подписки съезжают, а имя и тег — нет (см. resolve_selection).
+    "profile_name": "",
+    "node_tag": "",
     "mode": "tun",
     "strict_route": False,
     # Стек TUN sing-box. Умолчание — `gvisor` (userspace Go-стек): он проверен
@@ -1791,6 +1800,9 @@ DEFAULT_SETTINGS = {
     # Ключ называется как в settings.json v2: легаси-`refilter` API выбрасывает
     # при любой своей записи, и CLI снова видел бы включённый фильтр.
     "blocked_list_enabled": True,
+    # Автообновление подписки (omavpn-subupdate.timer): часы между проверками,
+    # 0 — выключено.
+    "subscription_update_hours": 24,
 }
 
 
@@ -1898,6 +1910,9 @@ def settings() -> dict:
     if not isinstance(data, dict):
         warn(f"{SETTINGS}: ожидался объект настроек — беру умолчания")
     s.update(raw)
+    for key in ("profile_name", "node_tag"):
+        value = s.get(key)
+        s[key] = value.strip() if isinstance(value, str) else ""
     # Легаси v4.0.5: старый CLI писал `refilter=false` рядом с
     # `blocked_list_enabled`. Сохраняем фактический выбор и убираем легаси-ключи,
     # чтобы следующая запись не воскресила включённый фильтр.
@@ -1976,11 +1991,40 @@ def tun_mtu(value=None) -> int:
     return TUN_MTU_DEFAULT
 
 
+def _selection_identity(configs, profile_index: int,
+                        node_index: int) -> tuple[str, str] | None:
+    """(имя профиля, тег ноды) для индексов в кэше подписки.
+
+    None — кэша нет/индекс вне диапазона: старые значения не затираем, иначе
+    сохранение, например, одного node_index при временно битом кэше стёрло бы
+    якорь выбора. Для авто-ноды (-1) тег пустой.
+    """
+    if not isinstance(configs, list) or not (0 <= profile_index < len(configs)):
+        return None
+    name = profile_display_name(profile_index, configs[profile_index])
+    tag = ""
+    if node_index >= 0:
+        nd = node_outbounds(configs[profile_index])
+        if node_index >= len(nd):
+            return None
+        tag = str(node_meta(nd[node_index])[0])
+    return name, tag
+
+
 def set_settings(**kw) -> dict:
     # Чтение и запись под одним локом: агент пишет тот же файл.
     with settings_lock():
         s = settings()
         s.update(kw)
+        if "profile_index" in kw or "node_index" in kw:
+            pi = _num(s.get("profile_index"), 0)
+            ni = _num(s.get("node_index"), -1)
+            try:
+                identity = _selection_identity(get_configs(), pi, ni)
+            except Exception:  # noqa: BLE001 — нет кэша: якорь не обновляем
+                identity = None
+            if identity is not None:
+                s["profile_name"], s["node_tag"] = identity
         save_json(SETTINGS, s)
     return s
 
@@ -2092,12 +2136,11 @@ def _auto_start_after_subscription(quiet: bool = True) -> tuple[bool, str]:
             return False, ""
     except Exception:  # noqa: BLE001 — нет/битые данные подписки: молча не стартуем
         return False, ""
-    try:
-        res = cmd_on(None, None, None, quiet=quiet)
-    except Exception as exc:  # noqa: BLE001 — старт не должен ломать update/подписку
-        return False, str(exc)
-    if not isinstance(res, dict) or not res.get("ok"):
-        return False, str((res or {}).get("error") or "не удалось поднять VPN")
+    # Старт не должен ломать update/подписку; при мёртвой ноде helper сам
+    # один раз пробует безопасный авто-профиль.
+    ok, error, _ = _cmd_on_with_fallback(quiet=quiet)
+    if not ok:
+        return False, error or "не удалось поднять VPN"
     return True, ""
 
 
@@ -2134,8 +2177,11 @@ def subscription_set(url: str, restart: bool = True) -> dict:
             payload["error"] = "адрес не изменился, но VPN не поднялся: " + start_error
         return payload
     _write_subscription(new + "\n")
+    before_cache = load_json(SUBFILE, {})
+    old_configs = (before_cache.get("configs")
+                   if isinstance(before_cache, dict) else None)
     try:
-        update_sub()
+        cfg = update_sub()
     except Exception:  # noqa: BLE001 — откат при любой ошибке загрузки/разбора
         try:
             if old_exists:
@@ -2146,24 +2192,25 @@ def subscription_set(url: str, restart: bool = True) -> dict:
         except OSError as exc:
             warn(f"не удалось вернуть прежний URL подписки: {exc}")
         raise
+    selection = apply_selection_after_update(cfg, old_configs)
     restarted = False
     started = False
     error = ""
     if restart and is_on():
-        try:
-            cmd_on(None, None, None, quiet=True)
-            restarted = True
-        except Exception as exc:  # noqa: BLE001
+        ok, restart_error, _ = _cmd_on_with_fallback(quiet=True)
+        restarted = ok
+        if not ok:
             # Откатывать URL здесь нельзя: новый адрес уже проверен загрузкой и
             # sub.json перезаписан им — откат стёр бы рабочие данные. Проблема
             # только в перезапуске, поэтому говорим о ней прямо.
-            error = "адрес сменён, но VPN не перезапустился: " + str(exc)
+            error = "адрес сменён, но VPN не перезапустился: " + restart_error
     elif restart:
         started, start_error = _auto_start_after_subscription(quiet=True)
         if start_error:
             error = "адрес сменён, но VPN не поднялся: " + start_error
     payload = {"ok": not error, "url": new, "previous": previous, "changed": True,
-               "url_changed": True, "restarted": restarted, "started": started}
+               "url_changed": True, "restarted": restarted, "started": started,
+               "selection": selection}
     if error:
         payload["error"] = error
     return payload
@@ -2586,6 +2633,390 @@ def update_sub() -> list:
         if not isinstance(current, dict) or current != s:
             save_json(SETTINGS, s)
     return configs
+
+
+# --------------------------------------------------------------------------- #
+# Выбор профиля/ноды после обновления подписки
+# --------------------------------------------------------------------------- #
+# Индекс профиля — не стабильный идентификатор: провайдер добавил страны, и
+# `profile_index=13` из «Германии 1» стал «Японией» с мёртвой нодой (23.12.2026).
+# Поэтому якорь выбора — имя профиля и тег сервера. Якорь берём из settings, а
+# если его там ещё нет (старый файл) — из СТАРОГО кэша подписки до перезаписи.
+
+# Имена «авто-профиля» провайдера, куда безопасно откатиться: «Автоматический
+# выбор VIP» подбирает живую ноду сам.
+_AUTO_PROFILE_HINTS = ("автоматическ", "auto")
+
+# Признаки того, что старт упал из-за выбранного сервера (мёртвая нода), а не
+# из-за отсутствия сети/бинаря: только тогда повтор на авто-профиле осмыслен.
+_NODE_FAILURE_MARKERS = (
+    "трафик через него не идёт", "tun поднят, но трафик",
+    "tun не поднялся", "socks", "выхода через ноду", "не открыл",
+    "ip vpn-сервера уходит", "сервер",
+)
+
+
+def _auto_profile_index(configs: list) -> int:
+    """Индекс профиля-«авто» с нодами; иначе первый с нодами; -1 — пусто."""
+    if not isinstance(configs, list) or not configs:
+        return -1
+    for i, cfg in enumerate(configs):
+        name = profile_display_name(i, cfg).lower()
+        if any(hint in name for hint in _AUTO_PROFILE_HINTS) and node_outbounds(cfg):
+            return i
+    for i, cfg in enumerate(configs):
+        if node_outbounds(cfg):
+            return i
+    return 0
+
+
+def _record_selection(reason: str, before: dict, after: dict) -> None:
+    """Пишет причину смены выбора в state/selection.json и предупреждает."""
+    if not reason:
+        return
+    try:
+        save_json(SELECTION_STATE, {
+            "updated": time.time(),
+            "reason": reason,
+            "from": {
+                "profile_index": _num(before.get("profile_index"), 0),
+                "node_index": _num(before.get("node_index"), -1),
+                "profile_name": str(before.get("profile_name") or ""),
+                "node_tag": str(before.get("node_tag") or ""),
+            },
+            "to": {
+                "profile_index": _num(after.get("profile_index"), 0),
+                "node_index": _num(after.get("node_index"), -1),
+                "profile_name": str(after.get("profile_name") or ""),
+                "node_tag": str(after.get("node_tag") or ""),
+            },
+        })
+    except OSError as exc:
+        warn(f"не удалось записать {SELECTION_STATE}: {exc}")
+    warn("выбор профиля после обновления подписки: " + reason)
+
+
+def _selection_anchors(saved: dict, old_configs: list | None) -> tuple[str, str]:
+    """Имя профиля и тег ноды, по которым ищем выбор в новой подписке."""
+    name = str(saved.get("profile_name") or "").strip()
+    tag = str(saved.get("node_tag") or "").strip()
+    if not isinstance(old_configs, list) or not old_configs:
+        return name, tag
+    old_pi = _num(saved.get("profile_index"), 0)
+    if 0 <= old_pi < len(old_configs):
+        if not name:
+            name = profile_display_name(old_pi, old_configs[old_pi])
+        old_ni = _num(saved.get("node_index"), -1)
+        if not tag and old_ni >= 0:
+            nd = node_outbounds(old_configs[old_pi])
+            if old_ni < len(nd):
+                tag = str(node_meta(nd[old_ni])[0])
+    return name, tag
+
+
+def resolve_selection_after_update(new_configs: list,
+                                   old_configs: list | None = None,
+                                   saved: dict | None = None) -> dict:
+    """Восстанавливает выбор профиля/ноды в новой подписке.
+
+    Правила:
+    * профиль ищем по имени (дубли — предпочитаем прежний индекс);
+    * ноду ищем по тегу внутри профиля; исчезла — авто (-1);
+    * профиль исчез или индекса нет в старом кэше — fallback на «Автоматический
+      выбор» (или первый профиль с нодами) и авто-ноду;
+    * старые settings.json без profile_name/node_tag читаются: если есть старый
+      кэш, якорь берём из него, иначе оставляем прежний индекс в диапазоне.
+    """
+    s = dict(settings()) if saved is None else dict(saved)
+    old_pi = _num(s.get("profile_index"), 0)
+    old_ni = _num(s.get("node_index"), -1)
+    old_name = str(s.get("profile_name") or "")
+    old_tag = str(s.get("node_tag") or "")
+    result = {
+        "changed": False,
+        "profile_index": old_pi,
+        "node_index": old_ni,
+        "profile_name": old_name,
+        "node_tag": old_tag,
+        "fallback": "",
+        "reason": "",
+    }
+    if not isinstance(new_configs, list) or not new_configs:
+        return result
+
+    anchor_name, anchor_tag = _selection_anchors(s, old_configs)
+    reasons: list[str] = []
+    fallback = ""
+    pi: int | None = None
+
+    if anchor_name:
+        matches = [i for i, cfg in enumerate(new_configs)
+                   if profile_display_name(i, cfg) == anchor_name]
+        if matches:
+            pi = old_pi if old_pi in matches else matches[0]
+        else:
+            fallback = "profile_missing"
+            reasons.append(
+                f"профиль «{anchor_name}» исчез из подписки — беру безопасный")
+    elif 0 <= old_pi < len(new_configs):
+        pi = old_pi
+    else:
+        fallback = "index_out_of_range"
+        reasons.append(f"профиль #{old_pi} вне диапазона новой подписки")
+
+    if pi is None:
+        pi = _auto_profile_index(new_configs)
+        if pi < 0:
+            pi = 0
+    pi = max(0, min(pi, len(new_configs) - 1))
+    pi_name = profile_display_name(pi, new_configs[pi])
+
+    ni = -1
+    tag = ""
+    if fallback:
+        ni = -1
+        reasons.append(f"выбран профиль «{pi_name}», авто-нода")
+    else:
+        nd = node_outbounds(new_configs[pi])
+        if anchor_tag:
+            found = None
+            for j, o in enumerate(nd):
+                if str(node_meta(o)[0]) == anchor_tag:
+                    found = j
+                    break
+            if found is not None:
+                ni = found
+                tag = anchor_tag
+            else:
+                ni = -1
+                fallback = "node_missing"
+                reasons.append(
+                    f"сервер «{anchor_tag}» пропал из профиля «{pi_name}» — беру авто")
+        elif old_ni >= 0:
+            if 0 <= old_ni < len(nd):
+                ni = old_ni
+                tag = str(node_meta(nd[ni])[0])
+            else:
+                ni = -1
+                fallback = "node_missing"
+                reasons.append(
+                    f"сервер #{old_ni} пропал из профиля «{pi_name}» — беру авто")
+    if ni >= 0 and not tag:
+        nd = node_outbounds(new_configs[pi])
+        if ni < len(nd):
+            tag = str(node_meta(nd[ni])[0])
+
+    changed = (pi != old_pi or ni != old_ni or pi_name != old_name
+               or tag != old_tag)
+    result.update({
+        "changed": changed,
+        "profile_index": pi,
+        "node_index": ni,
+        "profile_name": pi_name,
+        "node_tag": tag,
+        "fallback": fallback,
+        "reason": "; ".join(reasons),
+    })
+    return result
+
+
+def apply_selection_after_update(new_configs: list,
+                                 old_configs: list | None = None) -> dict:
+    """Пересчитывает выбор по новой подписке и сохраняет, если он изменился.
+
+    Причину (исчез профиль/сервер) пишет в state/selection.json и stderr.
+    """
+    before = settings()
+    res = resolve_selection_after_update(new_configs, old_configs, before)
+    if res["changed"]:
+        set_settings(profile_index=res["profile_index"],
+                     node_index=res["node_index"],
+                     profile_name=res["profile_name"],
+                     node_tag=res["node_tag"])
+    if res["reason"]:
+        after = settings()
+        _record_selection(res["reason"], before, after)
+    return res
+
+
+def _looks_like_node_failure(exc: BaseException) -> bool:
+    text = str(exc).lower()
+    return any(marker in text for marker in _NODE_FAILURE_MARKERS)
+
+
+def _cmd_on_with_fallback(quiet: bool = True) -> tuple[bool, str, str]:
+    """cmd_on текущим выбором; при отказе ноды — один повтор на авто-профиле.
+
+    Мёртвая нода даёт «TUN поднят, но трафик через него не идёт» (23.12.2026).
+    Вместо того чтобы оставить VPN выключенным, переключаемся на профиль
+    «Автоматический выбор» с авто-нодой и пробуем ещё раз. cmd_on при ошибке
+    сам гасит процессы (fail-open), поэтому TUN без трафика не остаётся.
+    Возвращает (ok, error, причина_fallback).
+    """
+    try:
+        cmd_on(None, None, None, quiet=quiet)
+        return True, "", ""
+    except Exception as exc:  # noqa: BLE001
+        first_error = str(exc)
+        if not _looks_like_node_failure(exc):
+            return False, first_error, ""
+    configs: list = []
+    try:
+        configs = get_configs()
+    except Exception:  # noqa: BLE001 — кэша нет: переключать некуда
+        configs = []
+    pi = _auto_profile_index(configs)
+    if pi < 0:
+        return False, first_error, ""
+    before = settings()
+    same_profile = _num(before.get("profile_index"), 0) == pi
+    if same_profile and _num(before.get("node_index"), -1) == -1:
+        # Уже на авто-профиле с авто-нодой: повтор ничего не изменит.
+        return False, first_error, ""
+    name = profile_display_name(pi, configs[pi])
+    reason = (f"выбранный сервер не поднялся ({first_error}) — "
+              f"перехожу на «{name}», авто-нода")
+    set_settings(profile_index=pi, node_index=-1,
+                 profile_name=name, node_tag="")
+    _record_selection(reason, before, settings())
+    try:
+        cmd_on(None, None, None, quiet=quiet)
+        return True, "", reason
+    except Exception as exc2:  # noqa: BLE001
+        return False, f"{first_error}; повтор на «{name}»: {exc2}", reason
+
+
+def _profiles_payload(configs: list) -> list:
+    """Краткий список профилей для JSON `update` (как раньше в выводе)."""
+    return [{"index": i, "name": profile_display_name(i, c),
+             "node_count": len(node_outbounds(c))} for i, c in enumerate(configs)]
+
+
+def _subupdate_marker() -> dict:
+    data = load_json(SUBUPDATE_STATE, {})
+    return data if isinstance(data, dict) else {}
+
+
+def _save_subupdate_marker(**kw) -> None:
+    data = _subupdate_marker()
+    data.update(kw)
+    try:
+        save_json(SUBUPDATE_STATE, data)
+    except OSError as exc:
+        warn(f"не удалось записать {SUBUPDATE_STATE}: {exc}")
+
+
+def _subscription_update_hours() -> int:
+    """Порог автообновления подписки из settings.json (0 — выключено)."""
+    return max(0, _num(settings().get("subscription_update_hours"),
+                       int(DEFAULT_SETTINGS["subscription_update_hours"])))
+
+
+def auto_update_subscription() -> dict:
+    """Автообновление подписки по таймеру (omavpn-subupdate.timer).
+
+    Безопасность:
+    * subscription_update_hours=0 — выключено; интервал измеряется маркером
+      subupdate.json (таймер daily, порог можно увеличить);
+    * ctrl_lock занят (перезапуск/heal/аудит) — не ходим даже в сеть;
+    * ошибка сети не меняет sub.json/settings/VPN;
+    * подписка не изменилась — VPN не трогаем;
+    * изменилась — применяем выбор по стабильным признакам и перезапускаем/
+      поднимаем VPN, как ручной `update`; если лок заняли между скачиванием и
+      применением, изменение помечается pending и применится в следующий раз.
+    """
+    hours = _subscription_update_hours()
+    base = {"auto": True, "changed": False, "restarted": False,
+            "started": False, "skipped": ""}
+    if hours <= 0:
+        return {**base, "ok": True, "skipped": "disabled",
+                "message": "автообновление подписки выключено (subscription_update_hours=0)"}
+    now = time.time()
+    marker = _subupdate_marker()
+    checked = _num(marker.get("checked"), 0)
+    if checked > 0 and now - checked < hours * 3600:
+        return {**base, "ok": True, "skipped": "interval",
+                "next_check": checked + hours * 3600,
+                "message": f"следующая проверка подписки через {hours} ч"}
+    try:
+        with ctrl_lock(0):
+            pass
+    except RuntimeError:
+        return {**base, "ok": True, "skipped": "busy",
+                "message": "VPN сейчас перезапускается/heal/аудит — подписку не трогаю"}
+
+    before = load_json(SUBFILE, {})
+    old_stamp = before.get("updated") if isinstance(before, dict) else None
+    old_configs = before.get("configs") if isinstance(before, dict) else None
+    try:
+        cfg = update_sub()
+    except Exception as exc:  # noqa: BLE001 — сеть/подписка: состояние не трогаем
+        _save_subupdate_marker(checked=now, ok=False, error=str(exc))
+        return {**base, "ok": False,
+                "error": f"подписка не обновлена (состояние не тронуто): {exc}"}
+
+    after = load_json(SUBFILE, {})
+    new_stamp = after.get("updated") if isinstance(after, dict) else None
+    changed = new_stamp != old_stamp
+    pending = marker.get("pending")
+    applied = marker.get("applied")
+    needs_apply = changed or (
+        pending is not None and pending == new_stamp and pending != applied)
+    if not needs_apply:
+        selection = apply_selection_after_update(cfg, old_configs)
+        _save_subupdate_marker(checked=now, ok=True, applied=new_stamp,
+                               pending=None, error="")
+        return {**base, "ok": True, "changed": False,
+                "profiles": _profiles_payload(cfg),
+                "selection": selection,
+                "message": "подписка не изменилась"}
+
+    def _apply_locked() -> dict:
+        selection = apply_selection_after_update(cfg, old_configs)
+        running = is_on() or bool(_runtime_dict().get("running"))
+        restarted = False
+        started = False
+        restart_error = ""
+        start_error = ""
+        if running:
+            ok, err, _ = _cmd_on_with_fallback(quiet=True)
+            restarted = ok
+            if not ok:
+                restart_error = err
+        else:
+            started, start_error = _auto_start_after_subscription(quiet=True)
+        payload = {**base, "changed": True, "profiles": _profiles_payload(cfg),
+                   "selection": selection, "restarted": restarted,
+                   "started": started}
+        ok_all = not restart_error and not start_error
+        payload["ok"] = ok_all
+        if restart_error:
+            payload["error"] = "подписка обновлена, но VPN не перезапустился: " + restart_error
+        elif start_error:
+            payload["error"] = "подписка обновлена, но VPN не поднялся: " + start_error
+        if ok_all:
+            _save_subupdate_marker(checked=now, ok=True, applied=new_stamp,
+                                   pending=None, error="")
+            payload["message"] = "подписка обновлена" + (
+                " · VPN перезапущен" if restarted else
+                (" · VPN поднят" if started else ""))
+        else:
+            _save_subupdate_marker(checked=now, ok=False, pending=new_stamp,
+                                   error=payload.get("error", ""))
+        return payload
+
+    try:
+        with ctrl_lock(0):
+            return _apply_locked()
+    except RuntimeError as exc:
+        if "другой процесс управляет VPN" not in str(exc):
+            raise
+        # lock заняли между скачиванием и применением: sub.json уже новый,
+        # поэтому помечаем pending — следующий прогон применит без ожидания
+        # изменения содержимого (stamp тот же).
+        _save_subupdate_marker(pending=new_stamp)
+        return {**base, "ok": True, "skipped": "busy",
+                "message": "VPN занят — обновление подписки применю в следующий раз"}
 
 
 # --------------------------------------------------------------------------- #
@@ -6487,7 +6918,10 @@ def main(argv: list) -> int:
     p.add_argument("--json", action="store_true", help="вывод в JSON")
     sub = p.add_subparsers(dest="cmd")
 
-    sub.add_parser("update", help="обновить подписку")
+    supdate = sub.add_parser("update", help="обновить подписку")
+    supdate.add_argument("--auto", action="store_true",
+                         help="автообновление по таймеру: порог "
+                              "subscription_update_hours, пропуск при занятом VPN")
     sub.add_parser("profiles", help="список профилей")
     snodes = sub.add_parser("nodes", help="ноды профиля")
     snodes.add_argument("--profile-index", type=int, default=None,
@@ -6635,33 +7069,53 @@ def main(argv: list) -> int:
 
     try:
         if args.cmd == "update":
+            if getattr(args, "auto", False):
+                payload = auto_update_subscription()
+                if payload.get("skipped"):
+                    text = payload.get("message") or (
+                        "автообновление подписки пропущено: " + payload["skipped"])
+                elif not payload.get("ok"):
+                    text = payload.get("error") or "подписка не обновлена"
+                else:
+                    text = payload.get("message") or "подписка не изменилась"
+                    if payload.get("selection", {}).get("reason"):
+                        text += " · выбор: " + payload["selection"]["reason"]
+                emit(payload, text)
+                return 0 if payload.get("ok") else 1
             # update_sub() меняет только кэш подписки. Если провайдер сменил
             # ключи/адреса, работающий Xray остаётся со старым конфигом: SOCKS
             # жив, но сервер отвергает рукопожатие — и вместе с ним умирает
             # DNS, который sing-box гонит через SOCKS. Поэтому после реального
             # изменения подписки перезапускаем туннель (если он был включён).
+            # Выбор профиля/ноды пересчитываем по имени/тегу: индексы после
+            # обновления подписки съезжают.
             before = load_json(SUBFILE, {})
             old_stamp = before.get("updated") if isinstance(before, dict) else None
+            old_configs = (before.get("configs")
+                           if isinstance(before, dict) else None)
             cfg = update_sub()
             after = load_json(SUBFILE, {})
             new_stamp = after.get("updated") if isinstance(after, dict) else None
             changed = new_stamp != old_stamp
+            selection = apply_selection_after_update(cfg, old_configs)
             restarted = False
             started = False
             restart_error = ""
             start_error = ""
+            fallback_reason = ""
             if changed and (is_on() or bool(_runtime_dict().get("running"))):
-                try:
-                    cmd_on(None, None, None, quiet=True)
-                    restarted = True
-                except Exception as exc:  # noqa: BLE001
-                    restart_error = str(exc)
+                ok, restart_error, fallback_reason = _cmd_on_with_fallback(quiet=True)
+                restarted = ok
+                if ok:
+                    restart_error = ""
             elif not (is_on() or bool(_runtime_dict().get("running"))):
                 started, start_error = _auto_start_after_subscription(quiet=True)
-            pro = [{"index": i, "name": profile_display_name(i, c),
-                    "node_count": len(node_outbounds(c))} for i, c in enumerate(cfg)]
+            pro = _profiles_payload(cfg)
             payload = {"ok": True, "profiles": pro, "changed": changed,
-                       "restarted": restarted, "started": started}
+                       "restarted": restarted, "started": started,
+                       "selection": selection}
+            if fallback_reason:
+                payload["fallback"] = fallback_reason
             if restart_error:
                 payload["ok"] = False
                 payload["error"] = ("подписка обновлена, но VPN не перезапустился: "
@@ -6672,6 +7126,8 @@ def main(argv: list) -> int:
                                     + start_error)
             suffix = (" · перезапущено" if restarted else
                       (" · VPN поднят" if started else ""))
+            if selection.get("reason"):
+                suffix += " · выбор: " + selection["reason"]
             emit(payload, "\n".join(f"{x['index']}: {x['name']}" for x in pro)
                  + suffix)
         elif args.cmd == "profiles":

@@ -2,7 +2,7 @@
 
 **Виджет для бара Omarchy, который держит YouTube, Discord, Telegram и нужные сервисы рабочими в любой сети — и обычно вы его не замечаете.**
 
-![release](https://img.shields.io/badge/release-v4.2.0-6f42c1?style=flat-square)
+![release](https://img.shields.io/badge/release-v4.2.1-6f42c1?style=flat-square)
 ![license](https://img.shields.io/badge/license-MIT-2ea44f?style=flat-square)
 ![platform](https://img.shields.io/badge/platform-Arch%20Linux%20%2F%20Omarchy-1793d1?style=flat-square)
 
@@ -244,6 +244,7 @@ omarchy bar move io.github.blazeeers.omavpn --section right
 - Кнопка `↻` в шапке панели **только проверяет** обновления и ничего не устанавливает.
 - Установка — явная кнопка «Обновить всё» в разделе «Обновления» (или `omavpn-updater --update-json` в терминале).
 - Ежедневная проверка (`omavpn-autoupdate.timer`) сама **ничего не устанавливает**: она только обновляет кэш, а панель показывает «есть обновления». Код и оболочка без нажатия не меняются.
+- **Подписка обновляется сама.** `omavpn-subupdate.timer` раз в сутки (порог `subscription_update_hours` в `settings.json`, `0` — выключить) скачивает подписку и применяет её, только если она реально изменилась; при занятом VPN/перезапуске проверка пропускается. Выбор профиля и сервера хранится по имени профиля и тегу сервера (`profile_name`, `node_tag`), поэтому после обновления подписки нумерация не «съезжает» на чужую страну; если профиль исчез или нода мертва — переход на «Автоматический выбор» с записью причины в `~/.local/state/omavpn/selection.json`.
 - **Виджет и CLI переживают обновление, а zapret2 ставится сам.** С 4.0.2 `./install.sh` ставит `zapret2-bin` из AUR и переводит zapret1 с бэкапом; отключается `--no-zapret2`. Где бэкап, как откатиться и что делать без AUR — [docs/zapret2.md](docs/zapret2.md).
 - Обновление ставится только по явной команде и привязано к идентификатору: у компонентов проверяется sha256 ассета из метаданных релиза, архив программы скачивается по конкретному коммиту (SHA фиксируется перед скачиванием и показывается в сообщении). Это **не подпись**: и код, и SHA/метаданные приходят из одного канала — GitHub. Криптографического доверия сверх этого нет. Перед подменой виджета дополнительно сверяется, что runtime в архиве побайтово совпадает с установленным, иначе обновление откладывается до ручной установки.
 - Версии Xray и sing-box закреплены в `install.sh` (`XRAY_VER`/`SB_VER` + sha256); «последний релиз» на GitHub — только информация.
@@ -257,6 +258,7 @@ omavpn status                 # состояние
 omavpn on | off               # включить/выключить VPN
 omavpn telegram auto          # путь Telegram: auto (по факту) / direct / proxy
 omavpn subscription ask       # спросить URL подписки скрытым вводом
+omavpn --json update --auto   # автообновление подписки (то же, что таймер omavpn-subupdate.timer)
 omavpn-telegram               # поставить Telegram и подключить его к мосту
 omavpn-telegram --check       # только состояние Telegram и моста
 omavpn --json status          # всё состояние в JSON

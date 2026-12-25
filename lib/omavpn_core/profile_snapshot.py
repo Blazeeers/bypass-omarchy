@@ -100,6 +100,8 @@ _USER_UNITS = (
     "omavpn-updates.timer",
     "omavpn-autoupdate.service",
     "omavpn-autoupdate.timer",
+    "omavpn-subupdate.service",
+    "omavpn-subupdate.timer",
     "omavpn-refilter.service",
     "omavpn-refilter.timer",
     "omavpn-autostart.service",
