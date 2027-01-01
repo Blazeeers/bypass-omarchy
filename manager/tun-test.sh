@@ -23,12 +23,15 @@ echo '{"rev":1,"nodes":[{"id":"local","name":"local","endpoint":"external:local"
 echo ok > "$BYPASS_DATA_DIR/probe"
 nsenter -t "$peer" -n python3 -m http.server 18431 --bind 192.0.2.1 --directory "$BYPASS_DATA_DIR" &
 web=$!
-bypass-manager serve -data-dir "$BYPASS_DATA_DIR" -components "$BYPASS_COMPONENTS" &
+chown -R "$SUDO_UID:$SUDO_GID" "$BYPASS_DATA_DIR"
+chmod 755 "$BYPASS_DATA_DIR"
+OMARCHY_TUN_SERVICE=1 setpriv --reuid "$SUDO_UID" --regid "$SUDO_GID" --clear-groups --inh-caps=+net_admin,+net_raw --ambient-caps=+net_admin,+net_raw --no-new-privs bypass-manager serve -data-dir "$BYPASS_DATA_DIR" -components "$BYPASS_COMPONENTS" &
 daemon=$!
 trap 'kill "$daemon" "$web" "$peer" || true;wait || true' EXIT
-ctl(){ bypass-ctl "$@" -data-dir "$BYPASS_DATA_DIR"; }
-client(){ target/debug/omarchy-manager "$@"; }
+ctl(){ setpriv --reuid "$SUDO_UID" --regid "$SUDO_GID" --clear-groups bypass-ctl "$@" -data-dir "$BYPASS_DATA_DIR"; }
+client(){ setpriv --reuid "$SUDO_UID" --regid "$SUDO_GID" --clear-groups target/debug/omarchy-manager "$@"; }
 sleep 1
+grep -E "Uid:|CapEff:" "/proc/$daemon/status"
 ctl catalog -source "$BYPASS_DATA_DIR/input.json" -expected-rev 0 -operation-id tun-test-001
 sleep 1
 client select local 1 1

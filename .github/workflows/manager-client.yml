@@ -48,6 +48,7 @@ jobs:
           cache: false
       - run: |
           mkdir "$RUNNER_TEMP/bin"
+          bash manager/prepare-core.sh core
           cd core
           go build -o "$RUNNER_TEMP/bin/" ./cmd/bypass-manager ./cmd/bypass-ctl ./cmd/bypass-import
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
