@@ -41,6 +41,9 @@ for mode in tun_split tun_full; do
   client configure capture "$mode" | tee /dev/stderr | jq -e --arg m "$mode" '.capture==$m'
   client start | tee /dev/stderr | jq -e '.state=="running" and .tun and .path=="verified"'
   ip -br link | grep bypass-tun
+  # Wait for the first scheduled measurement, not just the startup probe.
+  sleep 7
+  client status | jq -e '.level=="ok" and .path=="verified" and .tun'
   curl --noproxy '*' --max-time 10 -fsS http://203.0.113.41:18431/probe | grep -qx ok
   client stop | tee /dev/stderr | jq -e '.state=="stopped"'
   if ip -br link | grep bypass-tun; then exit 1; fi

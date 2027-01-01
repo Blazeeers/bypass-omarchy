@@ -24,9 +24,14 @@ file="$BYPASS_DATA_DIR/omarchy-subscription.json"
 client schedule 6 | jq -e '.hours==6'
 client tick | jq -e '.saved and (.count==null)'
 client refresh | jq -e '.unchanged'
+nodes="$BYPASS_COMPONENTS/nodes.json"
+jq 'map_values(.data_probe=.probe)' "$nodes" >"$nodes.tmp"
+mv "$nodes.tmp" "$nodes"
+client refresh | jq -e '.unchanged'
 echo 'socks://127.0.0.1:1081' >>"$BYPASS_DATA_DIR/reply"
 sed -i -E 's/"updated":[0-9]+/"updated":1/' "$file"
 client tick | tee /dev/stderr | jq -e '.count==2'
+jq -e '[.[] | select(.data_probe!=null)]|length==1' "$nodes"
 client details | jq -e '(.nodes.items|length)==2 and (.subscription.failed==false)'
 echo malformed >"$BYPASS_DATA_DIR/reply"
 client refresh | jq -e '.error!=null'

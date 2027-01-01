@@ -1,0 +1,767 @@
+diff --git a/cmd/bypass-import/main.go b/cmd/bypass-import/main.go
+index 2bc8122..bab0b0a 100644
+--- a/cmd/bypass-import/main.go
++++ b/cmd/bypass-import/main.go
+@@ -127,6 +127,9 @@ func run(args []string, in io.Reader, out io.Writer) error {
+ 		}
+ 	}
+ 	r := links.ParseInput(string(raw))
++	if *remote && r.Kind == "json" && len(r.Servers) == 0 {
++		r = links.ParseInput(profileLinks(raw))
++	}
+ 	if !r.OK || len(r.Servers) == 0 || len(r.Warnings) != 0 {
+ 		return rejected
+ 	}
+diff --git a/cmd/bypass-import/omarchy_json.go b/cmd/bypass-import/omarchy_json.go
+new file mode 100644
+index 0000000..2d4ef43
+--- /dev/null
++++ b/cmd/bypass-import/omarchy_json.go
+@@ -0,0 +1,165 @@
++package main
++
++import (
++	"encoding/json"
++	"net"
++	"net/url"
++	"strconv"
++	"strings"
++)
++
++// Never execute a subscription's Xray configuration. Reconstruct only fields
++// supported by the ordinary VLESS parser; skip multi-hop profiles.
++type vlessAccount struct{ ID, Flow, Encryption string }
++type vlessEndpoint struct {
++	Address string
++	Port    int
++	Users   []vlessAccount
++}
++
++type xrayProfile struct {
++	Outbounds []struct {
++		Protocol      string
++		ProxySettings json.RawMessage
++		Settings      struct {
++			Vnext                []vlessEndpoint
++			Address              string
++			Port                 int
++			ID, Flow, Encryption string
++		}
++		StreamSettings struct {
++			Network, Security string
++			Sockopt           struct{ DialerProxy string }
++			RealitySettings   struct{ ServerName, Fingerprint, PublicKey, Password, ShortID string }
++			TLSSettings       struct {
++				ServerName, Fingerprint string
++				Alpn                    []string
++				AllowInsecure           bool
++			}
++			GRPCSettings struct {
++				ServiceName string
++				MultiMode   bool
++			}
++			WSSettings struct {
++				Path, Host string
++				Headers    map[string]string
++			}
++		}
++	}
++}
++
++func (p xrayProfile) link() string {
++	idx := -1
++	for i, o := range p.Outbounds {
++		switch o.Protocol {
++		case "freedom", "blackhole", "dns":
++			continue
++		case "vless":
++			if idx >= 0 {
++				return ""
++			}
++			idx = i
++		default:
++			return ""
++		}
++	}
++	if idx < 0 {
++		return ""
++	}
++	o := p.Outbounds[idx]
++	st := o.StreamSettings
++	if o.Settings.Address != "" {
++		s := o.Settings
++		if s.Vnext != nil {
++			return ""
++		}
++		o.Settings.Vnext = []vlessEndpoint{{Address: s.Address, Port: s.Port, Users: []vlessAccount{{ID: s.ID, Flow: s.Flow, Encryption: s.Encryption}}}}
++	}
++	if len(o.ProxySettings) != 0 || st.Sockopt.DialerProxy != "" || len(o.Settings.Vnext) != 1 {
++		return ""
++	}
++	v := o.Settings.Vnext[0]
++	if len(v.Users) != 1 || v.Port < 1 || v.Port > 65535 || v.Address == "" || strings.ContainsAny(v.Address, " /?#@[]%\\\r\n\t") {
++		return ""
++	}
++	if strings.Contains(v.Address, ":") && net.ParseIP(v.Address) == nil {
++		return ""
++	}
++	u := v.Users[0]
++	if u.ID == "" || (u.Encryption != "" && u.Encryption != "none") {
++		return ""
++	}
++	q := url.Values{"type": {st.Network}, "security": {st.Security}, "flow": {u.Flow}}
++	switch st.Network {
++	case "", "tcp", "raw":
++		q.Set("type", "tcp")
++	case "ws":
++		ws := st.WSSettings
++		host := ws.Host
++		if host == "" {
++			host = ws.Headers["Host"]
++		}
++		q.Set("host", host)
++		q.Set("path", ws.Path)
++	case "grpc":
++		q.Set("serviceName", st.GRPCSettings.ServiceName)
++		if st.GRPCSettings.MultiMode {
++			q.Set("mode", "multi")
++		}
++	default:
++		return ""
++	}
++	switch st.Security {
++	case "tls":
++		t := st.TLSSettings
++		if t.AllowInsecure {
++			return ""
++		}
++		q.Set("sni", t.ServerName)
++		q.Set("fp", t.Fingerprint)
++		q.Set("alpn", strings.Join(t.Alpn, ","))
++	case "reality":
++		t := st.RealitySettings
++		if t.PublicKey == "" {
++			t.PublicKey = t.Password
++		}
++		if t.PublicKey == "" || t.ServerName == "" {
++			return ""
++		}
++		q.Set("sni", t.ServerName)
++		q.Set("fp", t.Fingerprint)
++		q.Set("pbk", t.PublicKey)
++		q.Set("sid", t.ShortID)
++	default:
++		return ""
++	}
++	return (&url.URL{Scheme: "vless", User: url.User(u.ID), Host: net.JoinHostPort(v.Address, strconv.Itoa(v.Port)), RawQuery: q.Encode()}).String()
++}
++func profileLinks(raw []byte) string {
++	var rows []json.RawMessage
++	if json.Unmarshal(raw, &rows) != nil {
++		rows = []json.RawMessage{raw}
++	}
++	result := []string{}
++	seen := map[string]bool{}
++	for _, row := range rows {
++		var p xrayProfile
++		if json.Unmarshal(row, &p) != nil {
++			continue
++		}
++		link := p.link()
++		if link == "" {
++			continue
++		}
++		u, err := url.Parse(link)
++		if err != nil {
++			continue
++		}
++		key := strings.ToLower(u.Host)
++		if !seen[key] {
++			seen[key] = true
++			result = append(result, link)
++		}
++	}
++	return strings.Join(result, "\n")
++}
+diff --git a/cmd/bypass-import/omarchy_json_test.go b/cmd/bypass-import/omarchy_json_test.go
+new file mode 100644
+index 0000000..0fc4418
+--- /dev/null
++++ b/cmd/bypass-import/omarchy_json_test.go
+@@ -0,0 +1,35 @@
++package main
++
++import (
++	"github.com/Blazeeers/bypass-manager/internal/domain/links"
++	"strings"
++	"testing"
++)
++
++func TestOmarchyProfileLinks(t *testing.T) {
++	const out = `{"protocol":"vless","settings":{"vnext":[{"address":"server.example","port":443,"users":[{"id":"00000000-0000-4000-8000-000000000001","encryption":"none"}]}]},"streamSettings":{"network":"grpc","security":"tls","tlsSettings":{"serverName":"server.example"},"grpcSettings":{"serviceName":"svc"}}}`
++	wrap := func(s string) string { return `{"outbounds":[` + s + `],"inbounds":[{"port":1234}]}` }
++	p := wrap(out)
++	for _, raw := range []string{p, "[" + p + "," + p + "]"} {
++		got := profileLinks([]byte(raw))
++		parsed := links.ParseInput(got)
++		if !parsed.OK || len(parsed.Servers) != 1 || !strings.Contains(got, "serviceName=svc") || strings.Contains(got, "1234") {
++			t.Fatal("expected one independent gRPC link")
++		}
++	}
++	for _, raw := range []string{wrap(out + "," + out), strings.Replace(p, `"serverName":`, `"allowInsecure":true,"serverName":`, 1), strings.Replace(p, `"network":`, `"sockopt":{"dialerProxy":"other"},"network":`, 1), `{"outbounds":[]}`} {
++		if profileLinks([]byte(raw)) != "" {
++			t.Fatal("accepted unsupported profile")
++		}
++	}
++}
++
++func TestOmarchyCompactProfile(t *testing.T) {
++	raw := `{"outbounds":[{"protocol":"vless","settings":{"address":"server.example","port":443,"id":"00000000-0000-4000-8000-000000000001"},"streamSettings":{"security":"tls","tlsSettings":{"serverName":"server.example"}}}]}`
++	if !strings.Contains(profileLinks([]byte(raw)), "type=tcp") {
++		t.Fatal("compact VLESS not recognized")
++	}
++	if profileLinks([]byte(strings.Replace(raw, `"address"`, `"vnext":[],"address"`, 1))) != "" {
++		t.Fatal("mixed endpoint formats accepted")
++	}
++}
+diff --git a/cmd/bypass-manager/external.go b/cmd/bypass-manager/external.go
+index 5199b85..d550d06 100644
+--- a/cmd/bypass-manager/external.go
++++ b/cmd/bypass-manager/external.go
+@@ -661,9 +661,9 @@ func (s *externalSession) watch(disabled bool, observe func(string, time.Duratio
+ 	}
+ 	run := s.currentRun()
+ 	var pathC <-chan time.Time
+-	var pathT *time.Ticker
++	var pathT *time.Timer
+ 	if !disabled && run != nil && run.path != nil {
+-		pathT = time.NewTicker(run.path.interval)
++		pathT = time.NewTimer(run.path.interval)
+ 		pathC = pathT.C
+ 		defer pathT.Stop()
+ 	}
+@@ -827,6 +827,7 @@ func (s *externalSession) watch(disabled bool, observe func(string, time.Duratio
+ 			}
+ 			cancel()
+ 			suspect = state == "suspect"
++			pathT.Reset(run.path.nextDelay(state, time.Since(started)))
+ 			s.mu.Lock()
+ 			if s.watchCtx.Err() != nil || s.run != run {
+ 				s.mu.Unlock()
+diff --git a/cmd/bypass-manager/linux_fulltunnel.go b/cmd/bypass-manager/linux_fulltunnel.go
+index eab3437..bb52662 100644
+--- a/cmd/bypass-manager/linux_fulltunnel.go
++++ b/cmd/bypass-manager/linux_fulltunnel.go
+@@ -39,7 +39,7 @@ type linuxFullPreflight struct {
+ }
+ 
+ func checkFullTunnelAccess(euid int, tunDevice bool) error {
+-	if euid != 0 {
++	if euid != 0 && !omarchyNetworkCaps() {
+ 		return &capabilityMissingError{Feature: "Linux full tunnel requires root (CAP_NET_ADMIN) to create TUN and routes"}
+ 	}
+ 	if !tunDevice {
+diff --git a/cmd/bypass-manager/omarchy_caps_linux.go b/cmd/bypass-manager/omarchy_caps_linux.go
+new file mode 100644
+index 0000000..56a2021
+--- /dev/null
++++ b/cmd/bypass-manager/omarchy_caps_linux.go
+@@ -0,0 +1,25 @@
++package main
++
++import (
++	"os"
++	"strconv"
++	"strings"
++)
++
++func omarchyNetworkCaps() bool {
++	if os.Getenv("OMARCHY_TUN_SERVICE") != "1" {
++		return false
++	}
++	data, err := os.ReadFile("/proc/thread-self/status")
++	if err != nil {
++		return false
++	}
++	const required = 1<<12 | 1<<13 // CAP_NET_ADMIN and CAP_NET_RAW
++	for _, line := range strings.Split(string(data), "\n") {
++		if v, ok := strings.CutPrefix(line, "CapEff:"); ok {
++			bits, err := strconv.ParseUint(strings.TrimSpace(v), 16, 64)
++			return err == nil && bits&required == required
++		}
++	}
++	return false
++}
+diff --git a/cmd/bypass-manager/omarchy_caps_other.go b/cmd/bypass-manager/omarchy_caps_other.go
+new file mode 100644
+index 0000000..c4af82f
+--- /dev/null
++++ b/cmd/bypass-manager/omarchy_caps_other.go
+@@ -0,0 +1,6 @@
++//go:build !linux
++
++package main
++
++// Linux network capabilities cannot authorize TUN access on other platforms.
++func omarchyNetworkCaps() bool { return false }
+diff --git a/cmd/bypass-manager/omarchy_dns_linux_test.go b/cmd/bypass-manager/omarchy_dns_linux_test.go
+new file mode 100644
+index 0000000..169b121
+--- /dev/null
++++ b/cmd/bypass-manager/omarchy_dns_linux_test.go
+@@ -0,0 +1,59 @@
++package main
++
++import (
++	"context"
++	"net"
++	"testing"
++)
++
++func TestOmarchyResolverRoute(t *testing.T) {
++	for _, full := range []bool{false, true} {
++		dns := map[string]any{}
++		rules := []map[string]any{{"outboundTag": "block"}, {"outboundTag": "dns", "port": "53"}, {"outboundTag": "direct"}}
++		routing := map[string]any{"rules": rules}
++		cfg := map[string]any{"routing": routing, "dns": dns, "outbounds": []map[string]any{{"tag": "proxy", "protocol": "freedom"}}}
++		if err := pinExits(cfg, "xray", "test0", full); err != nil {
++			t.Fatal(err)
++		}
++		result := routing["rules"].([]map[string]any)
++		if !full {
++			if len(result) != 3 || dns["tag"] != nil {
++				t.Fatal("split policy changed")
++			}
++			continue
++		}
++		if len(result) != 4 || result[0]["outboundTag"] != "block" || result[1]["outboundTag"] != "proxy" || result[2]["outboundTag"] != "dns" || result[3]["outboundTag"] != "direct" {
++			t.Fatal(result)
++		}
++		tags := result[1]["inboundTag"].([]string)
++		if len(tags) != 1 || tags[0] == "" || tags[0] != dns["tag"] {
++			t.Fatal("unscoped resolver rule")
++		}
++	}
++}
++
++func TestOmarchyVLESSBootstrap(t *testing.T) {
++	endpoint := map[string]any{"address": "vpn.example"}
++	tls := map[string]any{"serverName": "identity.example"}
++	out := map[string]any{"protocol": "vless", "settings": map[string]any{"vnext": []any{endpoint}}, "streamSettings": map[string]any{"security": "reality", "realitySettings": tls}}
++	lookup := func(ctx context.Context, network, host string) ([]net.IP, error) {
++		if network != "ip4" || host != "vpn.example" {
++			t.Fatal(network, host)
++		}
++		return []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("203.0.113.8")}, nil
++	}
++	if err := bootstrapVLESS(out, lookup); err != nil || endpoint["address"] != "203.0.113.8" || tls["serverName"] != "identity.example" {
++		t.Fatal(err)
++	}
++	if err := bootstrapVLESS(out, nil); err != nil {
++		t.Fatal(err)
++	}
++	endpoint["address"] = "vpn.example"
++	if bootstrapVLESS(out, func(context.Context, string, string) ([]net.IP, error) { return nil, context.DeadlineExceeded }) == nil {
++		t.Fatal("unresolved endpoint accepted")
++	}
++	delete(tls, "serverName")
++	if err := bootstrapVLESS(out, nil); err != nil || endpoint["address"] != "vpn.example" {
++		t.Fatal(err)
++	}
++}
+diff --git a/cmd/bypass-manager/pathmonitor.go b/cmd/bypass-manager/pathmonitor.go
+index 75a3287..a49e269 100644
+--- a/cmd/bypass-manager/pathmonitor.go
++++ b/cmd/bypass-manager/pathmonitor.go
+@@ -46,6 +46,10 @@ func newPathMonitor(p0, p1 pathProbe, data pathData, interval time.Duration) *pa
+ 	m.ev.SetProbe(1, m.probe(1))
+ 	if data != nil {
+ 		m.ev.SetDataCriterionTri(pathquality.DataCriterionTri(data))
++	} else {
++		// No configured stream means no demand. An explicit criterion returning
++		// DataUnknown must still prevent a verified verdict.
++		m.ev.SetDataCriterionTri(func(context.Context) pathquality.DataState { return pathquality.DataNoDemand })
+ 	}
+ 	return m
+ }
+@@ -158,3 +162,13 @@ func pathState(s pathquality.State) string {
+ 	}
+ 	return "unknown"
+ }
++
++// Keep the next sample inside the daemon's 15s freshness window.
++// Count from the beginning of the probe, including its network latency.
++func (m *pathMonitor) nextDelay(state string, elapsed time.Duration) time.Duration {
++	interval := m.interval
++	if state == "verified" && interval == pathquality.CurrentObserver {
++		interval = 10 * time.Second
++	}
++	return max(time.Second, interval-elapsed)
++}
+diff --git a/cmd/bypass-manager/pathmonitor_test.go b/cmd/bypass-manager/pathmonitor_test.go
+index e0400cf..60d9478 100644
+--- a/cmd/bypass-manager/pathmonitor_test.go
++++ b/cmd/bypass-manager/pathmonitor_test.go
+@@ -169,3 +169,14 @@ func TestPathMonitorNoProbeWithoutBinding(t *testing.T) {
+ 		t.Errorf("проба второй цели: вызовов = %d, хотим 1 (цель привязана)", second)
+ 	}
+ }
++
++func TestOmarchyOptionalStream(t *testing.T) {
++	ok := func(context.Context) error { return nil }
++	m := newPathMonitor(ok, ok, nil, 0)
++	if m.tick(context.Background(), time.Now()) != "verified" {
++		t.Fatal("optional stream blocked healthy TUN")
++	}
++	if m.nextDelay("verified", time.Second) != 9*time.Second || m.nextDelay("suspect", 0) != 5*time.Second || m.nextDelay("unavailable", 12*time.Second) != time.Second {
++		t.Fatal("unexpected adaptive interval")
++	}
++}
+diff --git a/cmd/bypass-manager/split.go b/cmd/bypass-manager/split.go
+index 790c9ce..12cf0b6 100644
+--- a/cmd/bypass-manager/split.go
++++ b/cmd/bypass-manager/split.go
+@@ -8,6 +8,7 @@ import (
+ 	"log"
+ 	"net"
+ 	"runtime"
++	"slices"
+ 	"strings"
+ 	"time"
+ 
+@@ -119,6 +120,11 @@ func pinExits(cfg map[string]any, engine, iface string, skipLocal bool) error {
+ 			if skipLocal && containsLoopbackAddress(out["settings"]) {
+ 				continue
+ 			}
++			if skipLocal && runtime.GOOS == "linux" {
++				if err := bootstrapVLESS(out, net.DefaultResolver.LookupIP); err != nil {
++					return err
++				}
++			}
+ 			settings := out
+ 			for _, key := range []string{"streamSettings", "sockopt"} {
+ 				if settings[key] == nil {
+@@ -138,6 +144,23 @@ func pinExits(cfg map[string]any, engine, iface string, skipLocal bool) error {
+ 			return errors.New("unsupported split engine")
+ 		}
+ 	}
++	if runtime.GOOS == "linux" && engine == "xray" && skipLocal {
++		// Keep Xray's own DNS queries out of the port-53 interception loop.
++		// Only internal queries use this tag, never an application inbound.
++		dns, _ := cfg["dns"].(map[string]any)
++		routing, _ := cfg["routing"].(map[string]any)
++		rules, _ := routing["rules"].([]map[string]any)
++		for i, rule := range rules {
++			if rule["outboundTag"] != "dns" || rule["port"] != "53" || dns == nil {
++				continue
++			}
++			const tag = "omarchy-resolver"
++			dns["tag"] = tag
++			upstream := map[string]any{"type": "field", "inboundTag": []string{tag}, "outboundTag": "proxy"}
++			routing["rules"] = slices.Insert(rules, i, upstream)
++			break
++		}
++	}
+ 	if engine == "sing-box" {
+ 		if err := pinSingBoxDNS(cfg, iface); err != nil {
+ 			return err
+@@ -419,3 +442,42 @@ func waitBridgeWith(ctx context.Context, ready func() bool, alive func() bool, r
+ 		}
+ 	}
+ }
++
++// Resolve the transport endpoint before installing DNS capture. Keep the
++// original TLS identity and never exempt the endpoint from the routing policy.
++func bootstrapVLESS(out map[string]any, lookup func(context.Context, string, string) ([]net.IP, error)) error {
++	if out["protocol"] != "vless" {
++		return nil
++	}
++	stream, _ := out["streamSettings"].(map[string]any)
++	security, _ := stream["security"].(string)
++	if security != "reality" && security != "tls" {
++		return nil
++	}
++	options, _ := stream[security+"Settings"].(map[string]any)
++	if name, _ := options["serverName"].(string); name == "" {
++		return nil
++	}
++	settings, _ := out["settings"].(map[string]any)
++	endpoints, _ := settings["vnext"].([]any)
++	if len(endpoints) != 1 {
++		return nil
++	}
++	endpoint, _ := endpoints[0].(map[string]any)
++	host, _ := endpoint["address"].(string)
++	if host == "" || net.ParseIP(host) != nil {
++		return nil
++	}
++	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
++	defer cancel()
++	ips, err := lookup(ctx, "ip4", host)
++	if err == nil {
++		for _, ip := range ips {
++			if ip.To4() != nil && ip.IsGlobalUnicast() && !ip.IsPrivate() && component.ValidTarget(ip.String()) {
++				endpoint["address"] = ip.String()
++				return nil
++			}
++		}
++	}
++	return errors.New("no public IPv4 for full tunnel endpoint")
++}
+diff --git a/cmd/bypass-manager/tunnel_linux.go b/cmd/bypass-manager/tunnel_linux.go
+index 51e789f..3d50fae 100644
+--- a/cmd/bypass-manager/tunnel_linux.go
++++ b/cmd/bypass-manager/tunnel_linux.go
+@@ -9,6 +9,7 @@ import (
+ 	"net"
+ 	"os"
+ 	"os/exec"
++	"path/filepath"
+ 	"strconv"
+ 	"strings"
+ 	"sync"
+@@ -74,8 +75,29 @@ func startLinuxBridge(spec linuxBridgeSpec, cfg map[string]any) (func() error, f
+ 	if err != nil {
+ 		return nil, nil, err
+ 	}
+-	// component.Start verifies the pinned executable digest before spawning.
+-	child, err := component.Start(dir, "sing-box", cfg)
++	// Do not take over a rule block already used by another VPN.
++	if os.Getenv("OMARCHY_TUN_SERVICE") == "1" && os.Getenv("RUNTIME_DIRECTORY") != "" {
++		for _, rule := range rulesBefore {
++			if bridgeOwnedRule(rule) {
++				return nil, nil, errors.New("policy routing block already in use")
++			}
++		}
++		path := filepath.Join(os.Getenv("RUNTIME_DIRECTORY"), "bridge")
++		tmp, err := os.CreateTemp(filepath.Dir(path), ".bridge-*")
++		if err != nil {
++			return nil, nil, err
++		}
++		defer os.Remove(tmp.Name())
++		_, writeErr := tmp.WriteString(spec.name)
++		if err = errors.Join(writeErr, tmp.Close()); err != nil {
++			return nil, nil, err
++		}
++		if err = os.Rename(tmp.Name(), path); err != nil {
++			return nil, nil, err
++		}
++	}
++	// StartLinuxBridge verifies the pinned executable digest before spawning.
++	child, err := component.StartLinuxBridge(dir, cfg)
+ 	if err != nil {
+ 		return nil, nil, err
+ 	}
+@@ -269,6 +291,15 @@ func openFullTunnelNamed(ctx context.Context, dir, registry string, managed, lea
+ 	if err := waitBridge(ctx, func() bool { return fullTunnelReady(name) }, alive, release, "full"); err != nil {
+ 		return nil, "", err
+ 	}
++	// systemd-resolved binds queries to a link and can otherwise keep
++	// using the Wi-Fi DNS server despite the full-tunnel policy rules.
++	if os.Getenv("OMARCHY_TUN_SERVICE") == "1" && os.Getenv("OMARCHY_DNS_SOCKET") != "" {
++		if _, err := os.Stat("/run/systemd/resolve/stub-resolv.conf"); err == nil {
++			if err := setTunnelDNS(ctx, name); err != nil {
++				return nil, "", errors.Join(err, release())
++			}
++		}
++	}
+ 	return release, name, nil
+ }
+ 
+@@ -308,3 +339,33 @@ func tunnelIPInUse() (bool, error) {
+ 	}
+ 	return false, nil
+ }
++
++// Link-scoped settings are removed by resolved when the TUN disappears.
++// Do not modify resolv.conf or DNS on the physical uplink.
++func setTunnelDNS(ctx context.Context, name string) error {
++	iface, err := net.InterfaceByName(name)
++	if err != nil {
++		return err
++	}
++	c, cancel := context.WithTimeout(ctx, 8*time.Second)
++	defer cancel()
++	conn, err := (&net.Dialer{}).DialContext(c, "unix", os.Getenv("OMARCHY_DNS_SOCKET"))
++	if err != nil {
++		return fmt.Errorf("full tunnel DNS socket: %w", err)
++	}
++	defer conn.Close()
++	deadline, _ := c.Deadline()
++	if err := conn.SetDeadline(deadline); err != nil {
++		return err
++	}
++	stop := context.AfterFunc(c, func() { conn.Close() })
++	defer stop()
++	if _, err := fmt.Fprintf(conn, "%s %d\n", name, iface.Index); err != nil {
++		return err
++	}
++	var answer string
++	if _, err := fmt.Fscanln(conn, &answer); err != nil || answer != "ok" {
++		return errors.New("full tunnel DNS setup failed")
++	}
++	return nil
++}
+diff --git a/internal/childproc/process_linux.go b/internal/childproc/process_linux.go
+index ecda9b8..5e2314b 100644
+--- a/internal/childproc/process_linux.go
++++ b/internal/childproc/process_linux.go
+@@ -11,6 +11,15 @@ import (
+ // Linux ties Pdeathsig to the creating thread. Keep it alive until Wait,
+ // even if the original caller exits or the scheduler retires idle threads.
+ func Start(cmd *exec.Cmd) (func(), error) {
++	return startWithSignal(cmd, syscall.SIGKILL)
++}
++
++// StartBridge lets sing-box remove the policy rules it owns if the manager dies.
++func StartBridge(cmd *exec.Cmd) (func(), error) {
++	return startWithSignal(cmd, syscall.SIGTERM)
++}
++
++func startWithSignal(cmd *exec.Cmd, sig syscall.Signal) (func(), error) {
+ 	started := make(chan error, 1)
+ 	done := make(chan struct{})
+ 	go func() {
+@@ -19,7 +28,7 @@ func Start(cmd *exec.Cmd) (func(), error) {
+ 		if cmd.SysProcAttr == nil {
+ 			cmd.SysProcAttr = &syscall.SysProcAttr{}
+ 		}
+-		cmd.SysProcAttr.Pdeathsig = syscall.SIGKILL
++		cmd.SysProcAttr.Pdeathsig = sig
+ 		err := cmd.Start()
+ 		started <- err
+ 		if err == nil {
+diff --git a/internal/component/network_test.go b/internal/component/network_test.go
+index ccc65a3..4fea6c2 100644
+--- a/internal/component/network_test.go
++++ b/internal/component/network_test.go
+@@ -66,9 +66,21 @@ func TestRejectUnknownBinary(t *testing.T) {
+ 	}
+ }
+ 
++func TestLinuxARM64RejectUnknownBinary(t *testing.T) {
++	dir := t.TempDir()
++	for _, engine := range []string{"xray", "sing-box"} {
++		if err := os.WriteFile(filepath.Join(dir, engine), []byte("invalid"), 0755); err != nil {
++			t.Fatal(err)
++		}
++		if _, err := startForArch("arm64", "linux", dir, engine, nil); err == nil || !strings.Contains(err.Error(), "SHA-256") {
++			t.Fatalf("%s: %v", engine, err)
++		}
++	}
++}
++
+ func TestRejectUnsupportedArch(t *testing.T) {
+ 	// Проверка архитектуры — до файла/хеша: файл можно не создавать.
+-	_, err := startForArch("arm64", runtime.GOOS, t.TempDir(), "xray", nil)
++	_, err := startForArch("arm64", "windows", t.TempDir(), "xray", nil)
+ 	if err == nil || !strings.Contains(err.Error(), "unsupported") {
+ 		t.Fatalf("arm64: %v, хотим отказ по архитектуре/component", err)
+ 	}
+diff --git a/internal/component/process.go b/internal/component/process.go
+index 208fd7d..880e5d5 100644
+--- a/internal/component/process.go
++++ b/internal/component/process.go
+@@ -24,6 +24,12 @@ var digests = map[string]string{
+ 	"sing-box.exe": "3b05bed4dcbfcaf2cea3de786486d8bcc0354582b104a31db67c3a7c27ff9b2c",
+ }
+ 
++// Official Linux arm64 binaries from the same releases as amd64.
++var linuxARM64Digests = map[string]string{
++	"xray":     "c2d1e66a130556d32089adcf38202fcb6f9027e41fb456cc2cda9a5fabdc093a",
++	"sing-box": "6c197cce43fd8c7aeeb409576d5a507a1a943b17ef586abac07ba321237e4dec",
++}
++
+ // Pinned engine versions (docs/EXTERNAL.md), keyed like digests.
+ var versions = map[string]string{
+ 	"xray":         "26.11.9",
+@@ -54,7 +60,17 @@ func Start(dir, engine string, config any) (*Child, error) {
+ // startForArch — внутренний запуск с явными goarch/goos (для детерминированных
+ // тестов архитектуры и хеша на любом хосте). startBound остаётся платформенным.
+ func startForArch(goarch, goos, dir, engine string, config any) (*Child, error) {
+-	if goarch != "amd64" || !filepath.IsAbs(dir) || (engine != "xray" && engine != "sing-box") {
++	return startBoundForArch(goarch, goos, dir, engine, config, startBound)
++}
++
++func startBoundForArch(goarch, goos, dir, engine string, config any, launch func(*exec.Cmd) (func(), error)) (*Child, error) {
++	pins := digests
++	if goarch == "arm64" && goos == "linux" {
++		pins = linuxARM64Digests
++	} else if goarch != "amd64" {
++		return nil, errors.New("unsupported component or directory")
++	}
++	if !filepath.IsAbs(dir) || (engine != "xray" && engine != "sing-box") {
+ 		return nil, errors.New("unsupported component or directory")
+ 	}
+ 	file := engine
+@@ -75,7 +91,7 @@ func startForArch(goarch, goos, dir, engine string, config any) (*Child, error)
+ 	if _, err := io.Copy(h, f); err != nil {
+ 		return nil, err
+ 	}
+-	if fmt.Sprintf("%x", h.Sum(nil)) != digests[file] {
++	if fmt.Sprintf("%x", h.Sum(nil)) != pins[file] {
+ 		return nil, fmt.Errorf("%s: SHA-256 mismatch", file)
+ 	}
+ 	payload, err := json.Marshal(config)
+@@ -100,7 +116,7 @@ func startForArch(goarch, goos, dir, engine string, config any) (*Child, error)
+ 		return nil, err
+ 	}
+ 	defer pipe.Close()
+-	release, err := startBound(cmd)
++	release, err := launch(cmd)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+diff --git a/internal/component/process_linux.go b/internal/component/process_linux.go
+index 4960390..8463e4c 100644
+--- a/internal/component/process_linux.go
++++ b/internal/component/process_linux.go
+@@ -3,6 +3,12 @@ package component
+ import (
+ 	"github.com/Blazeeers/bypass-manager/internal/childproc"
+ 	"os/exec"
++	"runtime"
+ )
+ 
+ func startBound(cmd *exec.Cmd) (func(), error) { return childproc.Start(cmd) }
++
++// StartLinuxBridge uses the same pinned binary checks as Start.
++func StartLinuxBridge(dir string, cfg map[string]any) (*Child, error) {
++	return startBoundForArch(runtime.GOARCH, runtime.GOOS, dir, "sing-box", cfg, childproc.StartBridge)
++}
+diff --git a/internal/kernel/routing/omarchy_test.go b/internal/kernel/routing/omarchy_test.go
+new file mode 100644
+index 0000000..81b80c5
+--- /dev/null
++++ b/internal/kernel/routing/omarchy_test.go
+@@ -0,0 +1,14 @@
++package routing
++
++import "testing"
++
++func TestOmarchyNoEscalationDuringFullCapture(t *testing.T) {
++	in := Input{Settings: Settings{TunEnabled: true}, Broken: []string{"youtube"}}
++	if len(policyEscalation(in)) != 0 {
++		t.Fatal("unnecessary full tunnel restart")
++	}
++	in.Settings.TunSplit = true
++	if len(policyEscalation(in)) == 0 {
++		t.Fatal("split fallback disabled")
++	}
++}
+diff --git a/internal/kernel/routing/policy_escalation.go b/internal/kernel/routing/policy_escalation.go
+index 9804f01..0f63039 100644
+--- a/internal/kernel/routing/policy_escalation.go
++++ b/internal/kernel/routing/policy_escalation.go
+@@ -13,6 +13,11 @@ import (
+ // эскалированных сервисов (свежая ok-проба пункта).
+ 
+ func policyEscalation(in Input) []Action {
++	// Full capture already sends these services over the VPN. Restarting
++	// it during an outage can remove the only working recovery path.
++	if in.Settings.TunEnabled && !in.Settings.TunSplit {
++		return nil
++	}
+ 	networkChanged := in.Budgets.PrevNetworkKey != "" && in.Budgets.NetworkKey != in.Budgets.PrevNetworkKey
+ 	if len(in.Overrides.Escalation) > 0 {
+ 		if networkChanged || escalatedRecovered(in) {

@@ -156,13 +156,25 @@ pub fn import(args:&[String],input:&str,refresh:bool)->Result<Value>{
     }
     let target=components.join("nodes.json");
     let marker=components.join(".import-pending");
+    // IDs only identify host and port. Never forward a local probe URL
+    // through a different outbound, even if its ID was reused.
+    let candidate_path = dir.join("nodes.json");
+    if !marker.exists() && target.is_file() {
+        let old: Value = serde_json::from_slice(&fs::read(&target).map_err(|_|"Нет доступа к узлам")?)
+            .map_err(|_|"Повреждён исходный каталог")?;
+        let mut next: Value = serde_json::from_slice(&fs::read(&candidate_path).map_err(|_|"Нет новых узлов")?)
+            .map_err(|_|"Некорректные узлы")?;
+        if retain_probes(&old, &mut next) {
+            fs::write(&candidate_path, next.to_string()).map_err(|_|"Не удалось сохранить проверки")?;
+        }
+    }
     if refresh && !marker.exists() {
         let new_bytes=fs::read(dir.join("nodes.json")).map_err(|_|"Нет новых узлов")?;
         let updated:Value=serde_json::from_slice(&new_bytes).map_err(|_|"Некорректные узлы")?;
         if let Some(active)=before["active_node"].as_str(){
             if updated.get(active).is_none(){let _=fs::remove_dir_all(&dir);return Err("Выбранный сервер исчез. Требуется ручной импорт");}
         }
-        if fs::read(&target).ok().as_ref()==Some(&new_bytes){
+        if fs::read(&target).ok().and_then(|b|serde_json::from_slice::<Value>(&b).ok()).as_ref()==Some(&updated){
             let _=fs::remove_dir_all(&dir);
             return Ok(json!({"count":updated.as_object().map(|m|m.len()),"unchanged":true}));
         }
@@ -252,4 +264,33 @@ pub fn module_options(action:&str,args:&[String])->Result<Value>{
         _=>return Err("Недопустимая настройка модуля"),
     }
     query("modules",&[])
+}
+
+fn retain_probes(old: &Value, next: &mut Value) -> bool {
+    let Some(nodes) = next.as_object_mut() else { return false };
+    let mut changed = false;
+    for (id, node) in nodes {
+        let Some(previous) = old.get(id) else { continue };
+        if ["engine", "outbound", "probe"].iter().any(|key| node[*key] != previous[*key]) {
+            continue;
+        }
+        for key in ["data_probe", "probe2"] {
+            if node.get(key).is_none() && previous[key].is_string() {
+                node[key] = previous[key].clone();
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+#[test]
+fn retains_probes_only_for_unchanged_nodes() {
+    let old = json!({"a":{"engine":"xray","outbound":{"port":1},"probe":"p","data_probe":"d"}});
+    let mut next = json!({"a":{"engine":"xray","outbound":{"port":2},"probe":"p"}});
+    assert!(!retain_probes(&old, &mut next));
+    next["a"]["outbound"]["port"] = json!(1);
+    assert!(retain_probes(&old, &mut next));
+    assert_eq!(next["a"]["data_probe"], "d");
+    assert!(!retain_probes(&old, &mut next));
 }
