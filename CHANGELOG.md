@@ -4,6 +4,68 @@
 Формат — [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 версии — [SemVer](https://semver.org/lang/ru/).
 
+## [4.2.2] — 2027-01-01
+
+### Исправлено
+- **guard не лечит во время обновления системы.** Инцидент 01.01.2027:
+  `omarchy update` скачивал 1.3 ГБ пакетов, а `omavpn-guard` в это время видел
+  «не работают: youtube», запускал лечение и перезапускал движок/TUN — закачка
+  рвалась на «Connection reset by peer». Пока виден `pacman`/`paru`/`yay`/
+  `omarchy-update` или свежий `/var/lib/pacman/db.lck` (старше 6 ч без живого
+  процесса — осиротевший замок и не учитывается), `cmd_check` пишет в
+  `guard.log` «идёт обновление системы — проверку пропускаю» и выходит без
+  лечения и без `mark_fail`.
+- **YouTube лечится только по подтверждённому `bad`.** Если группа YouTube уже
+  в proxy-оверрайде, а прямой путь не проверен (`unknown` — обход выключен
+  автотюном), `guard` больше не считает youtube сломанным и не запускает
+  `heal_vpn`/перезапуск TUN: проба текущего пути в этом режиме меряет VPN, а не
+  обход. Фильтр применяется в `cmd_check` и в `heal()` до `heal_vpn`; при
+  подтверждённом `bad` лечение идёт как раньше.
+- **health zapret2 без ложного `warn`.** В `bypass-status` строка `zapret` при
+  `mode=no-strategy` больше не пишет «в этой сети обход не находится — включите
+  VPN…» (при включённом VPN это выглядело поломкой и давало `verdict=warn`):
+  теперь `idle` с текстом «обход не подобран, VPN включён — обход не
+  используется» (или «обход не подобран — zapret2 не запускается» без VPN).
+  Мёртвый zapret2 при ожидании обхода по-прежнему `bad`.
+- **Версия zapret2 в health и `zapret2.install-state`.** `bypass-status` для
+  активных фаз берёт версию пакета из `pacman -Q <package>` (health показывает
+  1.0.9 при пакете 1.0.9-1, не 1.0.8 из старого state). Сам state обновляется:
+  `update_zapret` после успешного `pacman -S` (ветки `sudo -n` и `pkexec` —
+  одним вызовом), `omavpn-zapret2-install` под root в managed-ветке,
+  `zapret2-migrate.sh` в noop-ветке и штатный root-прогон `zapret2-strategy run`
+  по таймеру (новые `z2_state_refresh_version` и
+  `refresh_install_state_version`, version меняется атомарно с сохранением
+  phase/reason/backup/rollback).
+
+### Изменено
+- **zapret2 — основной обход, legacy zapret1 не выбирается.** При наличии
+  `/opt/zapret2` `omavpn-guard`, `bypass-status` и `omavpn` работают только с
+  поколением zapret2: «идёт перебор» — это `zapret2-strategy.service`
+  (active/activating) или занятый `/run/zapret2-strategy.lock`, а не legacy
+  `zapret-autotune.service`/`probe.json`; запрос переподбора пишется в
+  `~/.cache/omavpn/zapret2-rescan.request`; режим стратегии `omavpn` читает из
+  публичной сводки `zapret2-strategy status` (ok/no-strategy с проверкой
+  свежести), а не из legacy-кэша `/var/lib/zapret-autotune`; `no-strategy`
+  считается отсутствием обхода; `zapret_service_active` выбирает
+  `zapret2.service`; `scan_running` в `bypass-status` не смешивает поколения.
+  На машинах без zapret2 поведение прежнее (legacy).
+- **Legacy-стек гасится при управляемом zapret2.** `zapret2-strategy-install.sh`
+  больше не отказывается ставить файлы при найденном legacy-автотюне, а
+  отключает остатки zapret1 (`zapret-autotune.timer/.service`,
+  `zapret.service`, NM-хук `90-zapret-autotune` → `.omavpn-disabled`), как это
+  делает мигратор при переходе; вызывается и при `--update` из `install.sh`.
+
+### Тесты
+- `tests/test_guard_system_update.py`, `tests/test_guard_zapret2.py`,
+  `tests/test_zapret2_primary.py` — новые; дополнены `test_youtube_guard.py`,
+  `test_health_false_alarms.py`, `test_zapret2_health.py`,
+  `test_zapret2_state.py`, `test_zapret_scripts.py`: пропуск при обновлении
+  системы и осиротевший `db.lck`, youtube unknown/bad, health zapret2
+  no-strategy при VPN и без, версия из pacman и refresh install-state
+  (state.sh/migrate/strategy/update_zapret), guard-перебор по zapret2,
+  выбор поколения в `omavpn`/`bypass-status`, отключение legacy при установке.
+  Полный набор — 1758 passed.
+
 ## [4.2.1] — 2026-12-25
 
 ### Добавлено

@@ -360,6 +360,9 @@ esac
     env.update(ZAPRET_FORCE_VERSION="2", ZAPRET_DIR_OVERRIDE=str(tmp_path),
                LOG=str(tmp_path / "log"), LOCK=str(tmp_path / "lock"),
                STATE_DIR=str(tmp_path / "state"), ACTIVE=str(active_path),
+               # Пустой каталог состояния: refresh версии не должен трогать
+               # настоящий /etc/omavpn (даже если pytest запущен под root).
+               ZAPRET2_STATE_DIR=str(tmp_path / "etc-omavpn"),
                CALLS=str(calls), WAN_IFACE="")
     key = _run("netkey", env=env).stdout.strip()
     assert key, "не удалось определить ключ сети"
@@ -1205,3 +1208,107 @@ def test_strategy_install_update_keeps_manually_changed_bin(tmp_path: Path):
     assert done.returncode == 2, done.stdout + done.stderr
     assert "изменён вручную" in done.stderr
     assert world["bin"].read_text(encoding="utf-8") == modified
+
+
+# --- zapret2-strategy run: актуализация версии в install-state ---------------
+
+def test_strategy_run_refreshes_stale_install_state_version(tmp_path: Path, sandbox):
+    """После pacman -Syu таймер подтягивает version в install-state."""
+    now = 1_800_000_000
+    script = tmp_path / "zapret2-strategy"
+    shutil.copyfile(STRATEGY, script)
+    (tmp_path / "zapret2-strategy-env.sh").write_text("""
+        ZAPRET_DIR="$TEST_ROOT"
+        id() { [ "$*" = "-u" ] && printf '0\\n'; }
+        date() { printf '%s\\n' "$TEST_NOW"; }
+        systemctl() { [ "$*" = 'is-active --quiet zapret2.service' ] || exit 87; }
+        curl() {
+            case "${@: -1}" in
+                https://www.youtube.com/) echo 200 ;;
+                https://redirector.googlevideo.com/generate_204) echo 204 ;;
+                https://fixture.invalid/video) echo 200000 ;;
+                *) return 1 ;;
+            esac
+        }
+    """)
+    (tmp_path / "zapret2-strategy-wan.sh").write_text("""
+        zapret2_wan() { WAN=wlan0 WAN_FAMILY=4 WAN_ROUTE4=fixture WAN_ROUTE6=; }
+        zapret2_managed() { return 0; }
+        zapret2_adopted() { return 0; }
+        zapret2_scope() { [ "$2" = check ]; }
+        zapret2_hosts_write() { return 0; }
+        iwgetid() { printf Lab; }
+    """)
+    _stub(tmp_path, "yt-dlp", "#!/bin/sh\necho https://fixture.invalid/video\n")
+    _stub(tmp_path, "blockcheck2.sh", "#!/bin/sh\nexit 88\n")
+    _stub(tmp_path, "pacman",
+          '#!/bin/sh\n[ "$1" = "-Q" ] && echo "zapret2-bin 1.0.9-1"\nexit 0\n')
+    config = tmp_path / "config"
+    config.write_text('NFQWS2_OPT="fixture-only"\n')
+    private = tmp_path / "cache"
+    private.mkdir()
+    (private / "wifi-Lab.conf").write_text(
+        "status=ok\nupdated=123\nwan=wlan0\nstrategy=PRIVATE_SENTINEL\n")
+    (private / "wifi-Lab.opt").write_text("fixture-only\n")
+    public = tmp_path / "cache-status"
+    public.mkdir(mode=0o711)
+    public.chmod(0o711)
+    (public / "wifi-Lab.wlan0.status").write_text("ok 123\n")
+    state_dir = tmp_path / "etc-omavpn"
+    state_dir.mkdir()
+    state_file = state_dir / "zapret2.install-state"
+    state_file.write_text(
+        "phase=adopted\nreason=already-managed\npackage=zapret2-bin\n"
+        "version=1.0.8-1\nts=2026-12-07T09:33:51Z\nbackup=\nrollback=\n")
+
+    result = subprocess.run(
+        ["bash", str(script), "run"],
+        env=dict(PATH=f"{tmp_path}:{os.environ.get('PATH', os.defpath)}",
+                 HOME=str(sandbox), TEST_ROOT=str(tmp_path), TEST_NOW=str(now),
+                 STATE_DIR=str(private), LOCK=str(tmp_path / "lock"),
+                 LOG=str(tmp_path / "log"), ZAPRET_CONFIG=str(config),
+                 ZAPRET2_STATE_DIR=str(state_dir)),
+        capture_output=True, text=True, timeout=5,
+    )
+
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    state = dict(line.split("=", 1) for line in state_file.read_text().splitlines()
+                 if "=" in line)
+    assert state["version"] == "1.0.9-1", state
+    assert state["phase"] == "adopted" and state["reason"] == "already-managed"
+    log = (tmp_path / "log").read_text(encoding="utf-8")
+    assert "версия zapret2 в install-state обновлена: 1.0.8-1 → 1.0.9-1" in log, log
+
+
+# --- zapret2-strategy-install: legacy zapret1 гасится при управляемом zapret2 -
+
+def test_strategy_install_disables_legacy_stack(tmp_path: Path):
+    """legacy-автотюн и zapret.service не остаются рядом с управляемым zapret2."""
+    world = _strategy_install_world(tmp_path)
+    bindir = Path(world["env"]["PATH"].split(":")[0])
+    log = tmp_path / "systemctl.log"
+    _stub(bindir, "systemctl", f"""
+echo "$*" >> "{log}"
+case "$1" in
+  is-enabled|is-active)
+    case "$*" in
+      *zapret-autotune.timer*|*zapret-autotune.service*|*zapret.service*) exit 0 ;;
+    esac
+    exit 1 ;;
+  enable|daemon-reload|disable) exit 0 ;;
+  *) exit 1 ;;
+esac
+""")
+    hook = world["nm"] / "90-zapret-autotune"
+    hook.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    hook.chmod(0o755)
+
+    done = _run_strategy_install(world)
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    calls = log.read_text(encoding="utf-8").splitlines()
+    assert any("disable --now zapret-autotune.timer" in c for c in calls), calls
+    assert any("disable --now zapret.service" in c for c in calls), calls
+    assert not hook.exists()
+    assert (world["nm"] / "90-zapret-autotune.omavpn-disabled").exists()
+    assert "legacy" in done.stdout

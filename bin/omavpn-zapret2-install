@@ -402,6 +402,11 @@ cmd_run() {
       exit 5
     fi
     z2_user_note_success || true
+    # Версия пакета в install-state могла устареть после pacman -Syu — под
+    # root обновляем сразу (у пользователя это сделает штатный прогон strategy).
+    if [ "$Z2_EUID" -eq 0 ]; then
+      z2_state_refresh_version >/dev/null 2>&1 || true
+    fi
     # Управляемый zapret2 уже настроен — миграцию и подбор не повторяем, но
     # системную копию скрипта обновляем: иначе после апгрейда /usr/local/bin
     # остаётся от прошлой версии (так и терялась команда status в 4.0.6).

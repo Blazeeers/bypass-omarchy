@@ -215,6 +215,27 @@ z2_state_write() { # phase reason package version backup rollback
   return 0
 }
 
+# Актуальная версия пакета в install-state. После `pacman -Syu` файл хранит
+# версию времён миграции (1.0.8-1 при пакете 1.0.9-1): обновляем version,
+# сохраняя phase/reason/backup/rollback. 0 — версия обновлена, 1 — менять нечего.
+z2_state_refresh_version() {
+  local phase pkg have ver
+  phase="$(z2_state_phase 2>/dev/null || true)"
+  case "$phase" in installed|adopted|migrated) ;; *) return 1 ;; esac
+  pkg="$(z2_state_get package 2>/dev/null || true)"
+  [ -n "$pkg" ] || pkg="$(z2_zapret2_package 2>/dev/null || true)"
+  # Имя пакета из state-файла — только допустимые символы pacman (не опция).
+  case "$pkg" in ''|*[!A-Za-z0-9@._+-]*) return 1 ;; esac
+  have="$(z2_state_get version 2>/dev/null || true)"
+  ver="$(z2_pkg_version "$pkg" 2>/dev/null || true)"
+  case "$ver" in ''|*[!A-Za-z0-9._:+~-]*) return 1 ;; esac
+  [ "$ver" != "$have" ] || return 1
+  z2_state_write "$phase" "$(z2_state_get reason 2>/dev/null || true)" \
+    "$pkg" "$ver" "$(z2_state_get backup 2>/dev/null || true)" \
+    "$(z2_state_get rollback 2>/dev/null || true)" || return 1
+  return 0
+}
+
 # --- пользовательский кэш ---------------------------------------------------
 
 z2_user_state_file() { printf '%s/zapret2-install.json\n' "$Z2_CACHE_DIR"; }

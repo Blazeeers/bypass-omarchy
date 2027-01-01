@@ -1116,9 +1116,18 @@ def cached_youtube(app: str) -> dict:
 
 
 def scan_running() -> bool:
-    """Идёт ли прямо сейчас подбор стратегий zapret."""
-    for unit in ("zapret-autotune-rescan.service", "zapret-autotune.service",
-                 "zapret2-rescan.service", "zapret2-strategy.service"):
+    """Идёт ли прямо сейчас подбор стратегий zapret.
+
+    Поколения не смешиваются: при zapret2 ждём его юниты и его flock, legacy
+    zapret-autotune не может держать guard/панель в «идёт перебор».
+    """
+    if zapret2_present():
+        for unit in ("zapret2-rescan.service", "zapret2-strategy.service"):
+            state = run(["systemctl", "is-active", unit]) or ""
+            if state not in ("", "inactive", "failed", "unknown"):
+                return True
+        return strategy_lock_held()
+    for unit in ("zapret-autotune-rescan.service", "zapret-autotune.service"):
         state = run(["systemctl", "is-active", unit]) or ""
         if state not in ("", "inactive", "failed", "unknown"):
             return True
@@ -1524,10 +1533,16 @@ def health_items(app: str, cli: str) -> tuple[list, dict]:
             items.append({"id": "zapret", "name": "zapret", "state": "idle",
                           "detail": "не используется: YouTube/Discord идут через VPN"})
         elif z.get("mode") == "no-strategy":
-            # Подбор честно отработал и не нашёл стратегию для этой сети.
-            # Это не авария службы: обход здесь невозможен, лечить нечего.
-            items.append({"id": "zapret", "name": "zapret", "state": "warn",
-                          "detail": "в этой сети обход не находится — включите VPN или подберите заново"})
+            # Подбор отработал и не нашёл стратегию: zapret2 в этой сети не
+            # запускается. Это не авария службы и не повод для warn: при
+            # включённом VPN трафик идёт через туннель, а совет «включите
+            # VPN» при уже включённом VPN выглядел поломкой (verdict=warn).
+            if v.get("running"):
+                items.append({"id": "zapret", "name": "zapret", "state": "idle",
+                              "detail": "в этой сети обход не подобран, VPN включён — обход не используется"})
+            else:
+                items.append({"id": "zapret", "name": "zapret", "state": "idle",
+                              "detail": "в этой сети обход не подобран — zapret2 не запускается"})
         else:
             items.append({"id": "zapret", "name": "zapret", "state": "bad",
                           "detail": "zapret2 не работает"})
@@ -3197,6 +3212,15 @@ def zapret2_present() -> bool:
     return bool(path) and os.path.isdir(path)
 
 
+def _sandboxed() -> bool:
+    """Песочница (тесты/агенты): OMAVPN_ROOT задан — настоящий pacman не зовём.
+
+    Только OMAVPN_ROOT, не OMAVPN_SYSTEM_BIN: второй — штатный override пути
+    root-бинарников и в бою не означает песочницу.
+    """
+    return bool(os.environ.get("OMAVPN_ROOT", "").strip())
+
+
 def _zapret2_state_file() -> str:
     """Системный файл фазы миграции (пишут мигратор и установщик под root)."""
     override = os.environ.get("ZAPRET2_STATE_DIR", "").strip()
@@ -3296,13 +3320,21 @@ def zapret2_status() -> dict:
     phase = state.get("phase", "")
     if phase not in ZAPRET2_PHASES:
         phase = ""
+    # Пакет обновили (pacman -Syu / панель) — в install-state остаётся версия
+    # времён миграции. Для активных фаз показываем реально установленный
+    # пакет; в песочнице настоящий pacman не спрашиваем.
+    version = state.get("version", "")
+    if phase in ZAPRET2_ACTIVE_PHASES and not _sandboxed():
+        live = _package_version(state.get("package", "") or installed_zapret_name())
+        if live:
+            version = live
     cache = _read_json(_zapret2_cache_file())
     cache = cache if isinstance(cache, dict) else {}
     result = {
         "phase": phase,
         "reason": state.get("reason", "") if phase else "",
         "package": state.get("package", ""),
-        "version": state.get("version", ""),
+        "version": version,
         "backup": state.get("backup", ""),
         "rollback": state.get("rollback", ""),
         "deferred": bool(cache.get("deferred")),
@@ -3323,12 +3355,23 @@ def installed_zapret_name() -> str:
     return ""
 
 
-def installed_zapret_version() -> str:
-    pkg = installed_zapret_name()
-    if not pkg:
+_PKG_NAME_RE = re.compile(r"^[A-Za-z0-9@._+-]+$")
+
+
+def _package_version(pkg: str) -> str:
+    """Версия установленного пакета из pacman: ``1.0.9-1`` или пусто.
+
+    Имя пакета может прийти из state-файла: чужеродное (с пробелами или
+    ведущим «-») не передаём pacman даже аргументом.
+    """
+    if not pkg or not _PKG_NAME_RE.fullmatch(pkg):
         return ""
     fields = run(["pacman", "-Q", pkg]).split()
     return fields[1] if len(fields) > 1 and fields[0] == pkg else ""
+
+
+def installed_zapret_version() -> str:
+    return _package_version(installed_zapret_name())
 
 
 def installed_tgws_version() -> str:
@@ -3552,6 +3595,36 @@ def aur_helper() -> str:
     return ""
 
 
+def zapret2_state_script() -> str:
+    """zapret2-state.sh: рядом с репозиторием или в установленной раскладке."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    candidates = (
+        os.path.normpath(os.path.join(here, "..", "zapret", "zapret2-state.sh")),
+        os.path.join(HOME, ".local", "share", "omavpn", "zapret", "zapret2-state.sh"),
+    )
+    for path in candidates:
+        if os.path.isfile(path):
+            return path
+    return ""
+
+
+def _refresh_zapret2_state(prefix: list[str]) -> None:
+    """Обновить version в /etc/omavpn/zapret2.install-state после pacman.
+
+    Best-effort: не удалось (нет root/скрипта) — обновление пакета всё равно
+    успешно, а health берёт версию прямо из pacman.
+    """
+    script = zapret2_state_script()
+    if not script:
+        return
+    code = (f'. {shlex.quote(script)} >/dev/null 2>&1 && '
+            "z2_state_refresh_version >/dev/null 2>&1 || true")
+    try:
+        run_rc([*prefix, "bash", "-c", code], timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
 def update_zapret() -> dict:
     """zapret — установленный пакет zapret2-*: repo через pkexec, AUR через терминал.
 
@@ -3580,10 +3653,23 @@ def update_zapret() -> dict:
             rc, _ = run_rc([sudo, "-n", "pacman", "-S", "--noconfirm", "--needed", pkg],
                            timeout=1800)
             if rc == 0:
+                _refresh_zapret2_state([sudo, "-n"])
                 return {"ok": True, "package": pkg}
         pkexec = shutil.which("pkexec")
         if pkexec:
-            rc, _ = run_rc([pkexec, "pacman", "-S", "--noconfirm", "--needed", pkg], timeout=1800)
+            script = zapret2_state_script()
+            if script:
+                # Один вызов pkexec: после pacman обновляем version в
+                # /etc/omavpn/zapret2.install-state (иначе там навсегда 1.0.8-1
+                # при пакете 1.0.9-1). Код возврата — код pacman.
+                inner = (f'. {shlex.quote(script)} >/dev/null 2>&1 && '
+                         "z2_state_refresh_version >/dev/null 2>&1 || true")
+                text = (f"pacman -S --noconfirm --needed {shlex.quote(pkg)}; rc=$?; "
+                        f'if [ "$rc" -eq 0 ]; then {inner}; fi; exit "$rc"')
+                rc, _ = run_rc([pkexec, "bash", "-c", text], timeout=1800)
+            else:
+                rc, _ = run_rc([pkexec, "pacman", "-S", "--noconfirm", "--needed", pkg],
+                               timeout=1800)
             if rc == 0:
                 return {"ok": True, "package": pkg}
         if term_cmd and _launch_in_terminal(term_cmd):

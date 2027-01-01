@@ -349,10 +349,142 @@ def test_successful_cached_recheck_refreshes_only_public_timestamp(tmp_path, san
         env=dict(PATH=f"{tmp_path}:{Path(sys.executable).parent}:{os.defpath}",
                  HOME=str(sandbox), TEST_ROOT=str(tmp_path), TEST_NOW=str(STATUS_NOW),
                  STATE_DIR=str(private), LOCK=str(tmp_path / "lock"),
-                 LOG=str(tmp_path / "log"), ZAPRET_CONFIG=str(config)),
+                 LOG=str(tmp_path / "log"), ZAPRET_CONFIG=str(config),
+                 # Пустой каталог: refresh версии не трогает настоящий /etc/omavpn.
+                 ZAPRET2_STATE_DIR=str(tmp_path / "etc-omavpn")),
         capture_output=True, text=True, timeout=5,
     )
     assert result.returncode == 0, (result.stdout, result.stderr)
     assert not (tmp_path / "unexpected-scan").exists()
     assert record.read_text() == f"ok {STATUS_NOW}\n"
     assert {path: path.read_bytes() for path in before} == before
+
+
+# --- версия zapret2 из pacman и поколение перебора -------------------------
+
+def test_zapret2_status_prefers_installed_package_version(tmp_path, monkeypatch):
+    """install-state хранит версию времён миграции — health показывает пакет."""
+    directory = tmp_path / "etc-omavpn"
+    _write_state(directory, "adopted", reason="already-managed",
+                 package="zapret2-bin", version="1.0.8-1")
+    monkeypatch.setenv("ZAPRET2_STATE_DIR", str(directory))
+    mod = _load(STATUS, "bypass_status_z2_live_version")
+    monkeypatch.setattr(mod, "_sandboxed", lambda: False)
+    monkeypatch.setattr(mod, "run", lambda cmd, **kw: (
+        "zapret2-bin 1.0.9-1" if cmd[:2] == ["pacman", "-Q"] else ""))
+
+    state = mod.zapret2_status()
+
+    assert state["version"] == "1.0.9-1", state
+    assert "1.0.9" in state["detail"] and "1.0.8" not in state["detail"]
+
+
+def test_zapret2_status_uses_live_version_in_health(tmp_path, monkeypatch):
+    directory = tmp_path / "etc-omavpn"
+    _write_state(directory, "adopted", reason="already-managed",
+                 package="zapret2-bin", version="1.0.8-1")
+    monkeypatch.setenv("ZAPRET2_STATE_DIR", str(directory))
+    mod = _load(STATUS, "bypass_status_z2_live_health")
+    _health_stubs(mod, monkeypatch)
+    monkeypatch.setattr(mod, "_sandboxed", lambda: False)
+    monkeypatch.setattr(mod, "zapret2_present", lambda: True)
+    monkeypatch.setattr(mod, "run", lambda cmd, **kw: (
+        "zapret2-bin 1.0.9-1" if cmd[:2] == ["pacman", "-Q"] else ""))
+
+    result = mod.run_health(heal_vpn=False)
+
+    item = next(i for i in result["items"] if i["id"] == "zapret2")
+    assert "1.0.9" in item["detail"], item
+    assert "1.0.8" not in item["detail"], item
+
+
+def test_scan_running_checks_only_current_generation(monkeypatch):
+    calls: list[list[str]] = []
+
+    def make_run(reply):
+        def run(command, **_):
+            calls.append(command)
+            return reply.get(" ".join(command), "inactive")
+        return run
+
+    mod = _load(STATUS, "bypass_status_scan_gen2")
+    monkeypatch.setattr(mod, "zapret2_present", lambda: True)
+    monkeypatch.setattr(mod, "strategy_lock_held", lambda: False)
+    monkeypatch.setattr(mod, "run", make_run(
+        {"systemctl is-active zapret2-strategy.service": "activating"}))
+    assert mod.scan_running() is True
+    assert all("zapret-autotune" not in " ".join(c) for c in calls), calls
+
+    calls.clear()
+    mod = _load(STATUS, "bypass_status_scan_gen2_idle")
+    monkeypatch.setattr(mod, "zapret2_present", lambda: True)
+    monkeypatch.setattr(mod, "strategy_lock_held", lambda: False)
+    monkeypatch.setattr(mod, "run", make_run(
+        {"systemctl is-active zapret-autotune.service": "active"}))
+    assert mod.scan_running() is False, \
+        "legacy zapret-autotune не должен считаться перебором при zapret2"
+
+    mod = _load(STATUS, "bypass_status_scan_gen2_lock")
+    monkeypatch.setattr(mod, "zapret2_present", lambda: True)
+    monkeypatch.setattr(mod, "strategy_lock_held", lambda: True)
+    monkeypatch.setattr(mod, "run", lambda command, **_: "inactive")
+    assert mod.scan_running() is True
+
+    mod = _load(STATUS, "bypass_status_scan_gen1")
+    monkeypatch.setattr(mod, "zapret2_present", lambda: False)
+    monkeypatch.setattr(mod, "run", make_run(
+        {"systemctl is-active zapret-autotune.service": "activating"}))
+    assert mod.scan_running() is True
+
+
+def test_update_zapret_refreshes_install_state_after_pacman(tmp_path, monkeypatch):
+    zapret2_dir = tmp_path / "opt-zapret2"
+    zapret2_dir.mkdir()
+    monkeypatch.setenv("ZAPRET2_DIR_OVERRIDE", str(zapret2_dir))
+    mod = _load(STATUS, "bypass_status_update_z2_refresh")
+    monkeypatch.setattr(mod, "installed_zapret_name", lambda: "zapret2-bin")
+    monkeypatch.setattr(mod, "run", lambda cmd, **kw: (
+        "zapret2-bin" if cmd[:2] == ["pacman", "-Si"] else ""))
+    monkeypatch.setattr(mod.shutil, "which",
+                        lambda name: "/usr/bin/sudo" if name == "sudo" else "")
+    calls: list[list[str]] = []
+
+    def fake_run_rc(cmd, timeout=900):
+        calls.append([str(x) for x in cmd])
+        return 0, ""
+
+    monkeypatch.setattr(mod, "run_rc", fake_run_rc)
+
+    result = mod.update_zapret()
+
+    assert result["ok"] is True, result
+    assert calls[0][:3] == ["/usr/bin/sudo", "-n", "pacman"], calls
+    assert any("z2_state_refresh_version" in " ".join(c) for c in calls[1:]), calls
+
+
+def test_update_zapret_pkexec_refreshes_state_in_same_call(tmp_path, monkeypatch):
+    zapret2_dir = tmp_path / "opt-zapret2"
+    zapret2_dir.mkdir()
+    monkeypatch.setenv("ZAPRET2_DIR_OVERRIDE", str(zapret2_dir))
+    mod = _load(STATUS, "bypass_status_update_z2_pkexec")
+    monkeypatch.setattr(mod, "installed_zapret_name", lambda: "zapret2-bin")
+    monkeypatch.setattr(mod, "run", lambda cmd, **kw: (
+        "zapret2-bin" if cmd[:2] == ["pacman", "-Si"] else ""))
+    monkeypatch.setattr(mod.shutil, "which",
+                        lambda name: "/usr/bin/pkexec" if name == "pkexec" else "")
+    calls: list[list[str]] = []
+
+    def fake_run_rc(cmd, timeout=900):
+        calls.append([str(x) for x in cmd])
+        return 0, ""
+
+    monkeypatch.setattr(mod, "run_rc", fake_run_rc)
+
+    result = mod.update_zapret()
+
+    assert result["ok"] is True, result
+    assert len(calls) == 1, calls
+    assert calls[0][:3] == ["/usr/bin/pkexec", "bash", "-c"], calls
+    script = calls[0][3]
+    assert "pacman -S --noconfirm --needed zapret2-bin" in script
+    assert "z2_state_refresh_version" in script

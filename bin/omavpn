@@ -187,7 +187,11 @@ TUN_RETRY_PAUSE = 2.0
 # этой сети подобран рабочий обход; `vpn` = обход не тянет; `off`/пусто =
 # обход выключен. Читается пользователем (файлы 0644, каталог world-readable).
 ZAPRET_CACHE = Path("/var/lib/zapret-autotune")
-ZAPRET_NO_BYPASS = ("vpn", "off", "")
+ZAPRET2_STRATEGY_BIN = os.environ.get("ZAPRET2_STRATEGY_BIN") or "/usr/local/bin/zapret2-strategy"
+# Та же свежесть публичной сводки zapret2-strategy, что в bypass-status.
+ZAPRET2_STATUS_MAX_AGE = {"ok": 3600, "no-strategy": 21600}
+# `no-strategy` — zapret2 в этой сети не запускается, обхода нет (как vpn/off).
+ZAPRET_NO_BYPASS = ("vpn", "off", "", "no-strategy")
 
 # Тест серверов (нод): на каждую ноду поднимается отдельный временный Xray на
 # свободном локальном SOCKS-порту, через него гоняются реальные пробы. Живой
@@ -771,13 +775,39 @@ def net_key() -> str:
     return "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in key)
 
 
-def _strategy_mode() -> str | None:
-    """Стратегия обхода для текущей сети из кэша автотюна.
+def _zapret2_present() -> bool:
+    """Есть ли zapret2 (главный обход). В песочнице настоящий /opt не читаем."""
+    override = os.environ.get("ZAPRET2_DIR_OVERRIDE", "").strip()
+    if override:
+        return Path(override).expanduser().is_dir()
+    if os.environ.get("OMAVPN_ROOT", "").strip():
+        return False
+    return Path("/opt/zapret2").is_dir()
 
-    None — файла нет или он не читается (решение неизвестно, доверяем сервису).
-    Иначе — значение файла в нижнем регистре: число = zapret подобран, `vpn` =
+
+def _strategy_mode() -> str | None:
+    """Стратегия обхода для текущей сети.
+
+    При zapret2 — из его публичной сводки (`zapret2-strategy status`:
+    `ok` или `no-strategy`, с проверкой свежести): legacy-кэш автотюна
+    zapret1 к zapret2-установке отношения не имеет. None — сводки нет или она
+    устарела (решение неизвестно, доверяем сервису).
+
+    Без zapret2 — прежний кэш zapret-autotune: число = обход подобран, `vpn` =
     обход не тянет, `off`/пусто = обход выключен.
     """
+    if _zapret2_present():
+        parts = _run_out([ZAPRET2_STRATEGY_BIN, "status"], 3).split()
+        if len(parts) != 4 or parts[2] not in ZAPRET2_STATUS_MAX_AGE:
+            return None
+        try:
+            stamp = int(parts[3])
+        except ValueError:
+            return None
+        age = int(time.time()) - stamp
+        if stamp <= 0 or age < 0 or age > ZAPRET2_STATUS_MAX_AGE[parts[2]]:
+            return None
+        return parts[2]
     try:
         raw = (ZAPRET_CACHE / f"{net_key()}.strategy").read_bytes()
     except OSError:
@@ -786,14 +816,16 @@ def _strategy_mode() -> str | None:
 
 
 def zapret_service_active() -> bool:
-    """Запущен ли zapret.service (без учёта решения автотюна по этой сети).
+    """Запущен ли сервис обхода (zapret2.service при zapret2, иначе zapret.service)
+    без учёта решения автотюна по этой сети.
 
     Отдельно от `zapret_active()`: проверке живого YouTube нужны оба факта по
     раздельности, чтобы честно написать причину — «сервис выключен» и «сервис
     жив, но стратегия сети `vpn`» лечатся по-разному.
     """
+    unit = "zapret2.service" if _zapret2_present() else "zapret.service"
     try:
-        return subprocess.run(["systemctl", "is-active", "--quiet", ("zapret2.service" if os.path.isdir("/opt/zapret2") else "zapret.service")],
+        return subprocess.run(["systemctl", "is-active", "--quiet", unit],
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                               timeout=3).returncode == 0
     except (OSError, subprocess.SubprocessError):
@@ -1197,7 +1229,8 @@ def youtube_direct_ok(timeout: float = YOUTUBE_PROBE_TIMEOUT) -> dict:
     # 20 секунд на три таймаута незачем. Это не «сломано», а «так решено» —
     # домены в этом режиме и так уходят в туннель (BUILTIN не подмешивается).
     if not service or not strategy_ok:
-        why = ("zapret.service не работает" if not service
+        unit_name = "zapret2.service" if _zapret2_present() else "zapret.service"
+        why = (f"{unit_name} не работает" if not service
                else f"стратегия сети «{strategy}» — обход выключен")
         return {"ok": True, "direct_ok": False, "probed": False, "reason": why,
                 "path_now": cur_path, "path_source": route.get("source", ""),

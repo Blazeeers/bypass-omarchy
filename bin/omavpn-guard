@@ -23,8 +23,17 @@
 #   omavpn-guard --status     короткий JSON для отладки (без блокировки)
 
 set -uo pipefail
+# Управляемый zapret2 есть — основным обходом считаем его: legacy zapret1
+# (zapret.service, zapret-autotune) не выбираем, не ждём его перебора и не
+# перезапускаем. Без zapret2 всё по-прежнему на legacy-стеке.
+ZAPRET2_DIR="${ZAPRET2_DIR_OVERRIDE:-/opt/zapret2}"
+zapret2_present() { [ -d "$ZAPRET2_DIR" ]; }
 ZAPRET_SERVICE=zapret.service
-[ -d /opt/zapret2 ] && ZAPRET_SERVICE=zapret2.service
+if zapret2_present; then ZAPRET_SERVICE=zapret2.service; fi
+# Публичная сводка подбора zapret2 и его flock: «WAN KEY MODE UPDATED»,
+# замок держится всё время перебора (то же, что strategy_lock_held в bypass-status).
+ZAPRET2_STRATEGY_BIN="${ZAPRET2_STRATEGY_BIN:-/usr/local/bin/zapret2-strategy}"
+ZAPRET2_STRATEGY_LOCK="${OMAVPN_ZAPRET2_LOCK:-/run/zapret2-strategy.lock}"
 
 HOME_DIR="${OMAVPN_ROOT:-${HOME:?}}"
 OMAVPN="$HOME_DIR/.local/bin/omavpn"
@@ -57,6 +66,20 @@ SB_BIN="$HOME_DIR/.local/share/omavpn/bin/sing-box"
 [ -x /usr/local/libexec/omavpn/sing-box ] && SB_BIN=/usr/local/libexec/omavpn/sing-box
 AUTOTUNE_DIR="/var/lib/zapret-autotune"
 RESCAN_REQUEST="$HOME_DIR/.cache/zapret-autotune/rescan.request"
+# Переподбор zapret2 — свой файл-триггер и свой path-юнит (zapret2-rescan.path):
+# legacy zapret-autotune-rescan.path на zapret2-машине может остаться живым и
+# поднял бы legacy-автотюн.
+ZAPRET2_RESCAN_REQUEST="$HOME_DIR/.cache/omavpn/zapret2-rescan.request"
+# Обновление системы: пока идёт закачка/установка пакетов, сеть занята, а
+# перезапуск TUN/движка рвёт закачку (01.01.2027 omarchy update падал на
+# «Connection reset by peer», совпадая с перезапусками движка). Пока виден
+# pacman/paru/yay/omarchy-update или свежий db.lck, guard ничего не лечит.
+UPDATE_PROCS='pacman paru yay'
+# Переопределяется в тестах: трогать настоящий /var/lib/pacman нельзя.
+PACMAN_LOCK="${OMAVPN_PACMAN_LOCK:-/var/lib/pacman/db.lck}"
+# Осиротевший db.lck (pacman убили) иначе запрещал бы лечение навсегда: без
+# живого пакетного менеджера замок старше этого возраста не учитываем.
+PACMAN_LOCK_STALE=21600
 # Юнит tg-ws-proxy менялся: в 1.11.4 появился системный tg-ws-proxy.service,
 # до этого был автозапуск из .desktop. Смотрим оба, иначе после обновления
 # компонента guard считает Telegram сломанным и лечит его по кругу.
@@ -510,8 +533,21 @@ net_key() {
     printf '%s' "$key" | tr -c 'A-Za-z0-9._-' '_'
 }
 
+# Поле публичной сводки zapret2-strategy: «WAN KEY MODE UPDATED» (MODE может
+# отсутствовать). 3 — режим (ok|no-strategy), 4 — метка времени последнего
+# подбора/проверки; пусто, если сводки нет.
+zapret2_status_field() { # $1 — номер поля
+    timeout 3 "$ZAPRET2_STRATEGY_BIN" status 2>/dev/null \
+        | awk -v n="$1" 'NF >= n {print $n; exit}'
+}
+
 autotune_mode() {
-    local key f v
+    local key f v m
+    if zapret2_present; then
+        m=$(zapret2_status_field 3)
+        case "$m" in ok|no-strategy) echo "$m" ;; *) echo unknown ;; esac
+        return
+    fi
     key=$(net_key)
     [ -n "$key" ] || { echo unknown; return; }
     f="$AUTOTUNE_DIR/$key.strategy"
@@ -524,6 +560,12 @@ autotune_mode() {
 
 autotune_lastscan() {
     local key f v
+    if zapret2_present; then
+        v=$(zapret2_status_field 4)
+        case "$v" in ''|*[!0-9]*) v=0 ;; esac
+        echo "$v"
+        return
+    fi
     key=$(net_key)
     [ -n "$key" ] || { echo 0; return; }
     f="$AUTOTUNE_DIR/$key.lastscan"
@@ -535,15 +577,42 @@ autotune_lastscan() {
 
 zapret_active() { systemctl is-active --quiet "$ZAPRET_SERVICE" 2>/dev/null; }
 
-# Идёт ли перебор стратегий прямо сейчас (автотюн ходит под своим flock).
-autotune_running() { systemctl is-active --quiet zapret-autotune.service 2>/dev/null; }
+# Идёт ли перебор стратегий zapret2: юнит в работе (в том числе activating —
+# Type=oneshot не бывает active, пока идёт blockcheck) или занят его flock.
+zapret2_scanning() {
+    local state
+    state=$(systemctl is-active zapret2-strategy.service 2>/dev/null || true)
+    case "$state" in
+        active|activating|deactivating) return 0 ;;
+    esac
+    [ -e "$ZAPRET2_STRATEGY_LOCK" ] || return 1
+    command -v flock >/dev/null 2>&1 || return 1
+    ! flock -n "$ZAPRET2_STRATEGY_LOCK" true >/dev/null 2>&1
+}
+
+# Идёт ли перебор стратегий прямо сейчас. Поколения не смешиваются: при
+# zapret2 смотрим только его юнит/flock, legacy zapret-autotune игнорируем
+# (остаток zapret1 не должен держать guard в «идёт перебор»). Без zapret2 —
+# прежний legacy-автотюн.
+autotune_running() {
+    if zapret2_present; then
+        zapret2_scanning
+    else
+        systemctl is-active --quiet zapret-autotune.service 2>/dev/null
+    fi
+}
 
 # Перебор идёт или только что закончился. Во время перебора zapret
 # перезапускается каждые ~20 секунд, и проверки guard видят «всё сломано»:
 # так он набирал ложные неудачи и уходил в паузу на 30 минут сразу после
 # удачного подбора. Пока идёт подбор (или прошло меньше 30 секунд после
 # последней пробы), проверку пропускаем, счётчик неудач не трогаем.
+# Для zapret2 probe.json — файл legacy-автотюна, его не читаем вовсе.
 autotune_testing() {
+    if zapret2_present; then
+        zapret2_scanning && return 0
+        return 1
+    fi
     autotune_running && return 0
     local probe="$AUTOTUNE_DIR/probe.json" ts
     [ -f "$probe" ] || return 1
@@ -551,9 +620,47 @@ autotune_testing() {
     [ $(( $(now) - ts )) -le 30 ]
 }
 
+# Идёт ли обновление системы. Возврат: 0 и признак в stdout (pacman, paru,
+# yay, omarchy-update, db.lck), иначе 1. db.lck живёт всю транзакцию pacman,
+# но без живого пакетного менеджера это обычно след убитого pacman — такой
+# замок старше PACMAN_LOCK_STALE не учитываем (иначе guard замолчал бы навсегда).
+system_updating() {
+    local p mtime age
+    for p in $UPDATE_PROCS; do
+        pgrep -x "$p" >/dev/null 2>&1 && { printf '%s' "$p"; return 0; }
+    done
+    # omarchy-update — скрипт (bash), поэтому по командной строке; шаблон с
+    # границами пути, чтобы не ловить `grep omarchy-update` и редакторы.
+    pgrep -f '(^|/)omarchy-update([[:space:]]|$)' >/dev/null 2>&1 \
+        && { printf '%s' 'omarchy-update'; return 0; }
+    if [ -e "$PACMAN_LOCK" ]; then
+        mtime=$(stat -c %Y "$PACMAN_LOCK" 2>/dev/null || echo 0)
+        case "$mtime" in ''|*[!0-9]*) mtime=0 ;; esac
+        age=$(( $(now) - mtime ))
+        if [ "$mtime" -gt 0 ] && [ "$age" -lt "$PACMAN_LOCK_STALE" ]; then
+            printf 'db.lck'
+            return 0
+        fi
+    fi
+    return 1
+}
+
 request_rescan() {
     # Свой перебор уже идёт — второй запрос только сбил бы его и добавил
     # guard'у ложное «перебор не начался».
+    if zapret2_present; then
+        if zapret2_scanning; then
+            log "zapret2 уже перебирает стратегии — жду его результат"
+            return 0
+        fi
+        # Файл ловит zapret2-rescan.path → zapret2-strategy rescan. Legacy-
+        # запрос не пишем: на zapret2-машине он поднял бы legacy-автотюн.
+        mkdir -p "$(dirname "$ZAPRET2_RESCAN_REQUEST")" 2>/dev/null
+        rm -f "$ZAPRET2_RESCAN_REQUEST" 2>/dev/null
+        printf '%s\n' "$(now)" >"$ZAPRET2_RESCAN_REQUEST" 2>/dev/null || return 1
+        log "запросил перебор стратегий zapret2"
+        return 0
+    fi
     if autotune_running; then
         log "autotune уже перебирает стратегии — жду его результат"
         return 0
@@ -989,6 +1096,35 @@ yt_group_needs_vpn() {
     yt_probe_run || return 1
     [ "$YT_PROBE_STATE" = "bad" ] || return 1
     [ "$YT_PROBE_GROUP_DIRECT" -gt 0 ] || return 1
+    return 0
+}
+
+# Вся группа YouTube уже идёт через VPN (все домены в proxy, group_direct=0).
+# Тогда проба прямого пути при выключенном обходе честно отвечает unknown:
+# мерить обход не на чем, а проба текущего пути меряет VPN, а не обход.
+yt_group_in_proxy() {
+    yt_probe_run || return 1
+    [ "$YT_PROBE_GROUP_DIRECT" -eq 0 ]
+}
+
+# Убрать youtube из списка сломанных сервисов, когда лечить его нельзя:
+# группа уже в proxy-оверрайде, а прямой путь не подтверждён как bad.
+# Иначе heal_vpn (omavpn heal) перезапустил бы xray/sing-box и порвал TUN со
+# всеми соединениями — 01.01.2027 так рвалась закачка omarchy update.
+# $1 — список сервисов; результат — в BROKEN_FILTERED; 0 — youtube убран.
+drop_unproven_youtube() {
+    local list="$1" state svc
+    BROKEN_FILTERED="$list"
+    [[ " $list " == *" youtube "* ]] || return 1
+    yt_group_in_proxy || return 1
+    state=$(yt_direct_state)
+    [ "$state" = "bad" ] && return 1
+    log "YouTube в proxy-оверрайде, прямой путь $state — лечение по youtube пропускаю"
+    BROKEN_FILTERED=""
+    for svc in $list; do
+        [ "$svc" = youtube ] && continue
+        BROKEN_FILTERED="${BROKEN_FILTERED:+$BROKEN_FILTERED }$svc"
+    done
     return 0
 }
 
@@ -1494,12 +1630,14 @@ heal() {
     fi
 
     broken=$(broken_services_quiet)
+    if drop_unproven_youtube "$broken"; then broken="$BROKEN_FILTERED"; fi
     [ -n "$broken" ] || { log "всё уже работает"; return 0; }
 
     # Telegram — своя логика: локальный прокси, VPN только как последнее средство
     if [[ " $broken " == *" telegram "* ]]; then
         if restart_tg; then
             broken=$(broken_services_quiet)
+            if drop_unproven_youtube "$broken"; then broken="$BROKEN_FILTERED"; fi
             log "помог перезапуск tg-ws-proxy${broken:+, осталось: $broken}"
             [ -z "$broken" ] && return 0
         else
@@ -1706,6 +1844,14 @@ cmd_check() {
     reset_on_net_change
     want=$(intent_update)
 
+    # Обновление системы: закачка пакетов и так занимает сеть, а перезапуск
+    # TUN/движка (heal, vpn_restart) рвёт её. Пропускаем прогон целиком — ни
+    # лечения, ни паузы (иначе mark_fail ещё и отложил бы следующий тик).
+    if updating=$(system_updating); then
+        log "идёт обновление системы — проверку пропускаю (признак: $updating)"
+        return 0
+    fi
+
     # Перебор стратегий временно останавливает zapret и перезапускает VPN:
     # проверки в этот момент видят «сломано всё» и копят ложные неудачи.
     # Пропускаем прогон целиком — ни лечения, ни паузы.
@@ -1789,6 +1935,9 @@ cmd_check() {
     yt_maybe_return
 
     broken=$(broken_services_quiet)
+    # YouTube в proxy-оверрайде лечим только по подтверждённому bad прямого
+    # пути: при unknown проба текущего пути меряет VPN, а не обход.
+    if drop_unproven_youtube "$broken"; then broken="$BROKEN_FILTERED"; fi
     if [ -z "$broken" ] && [ "$VPN_BLOCKED" = 0 ] && yt_group_needs_vpn; then
         # Пробы по текущему пути прошли, а обход YouTube не пропускает: видео
         # пойдёт по мёртвому direct. Это поломка, а не «всё в порядке» — иначе

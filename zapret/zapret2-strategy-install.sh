@@ -8,8 +8,9 @@
 # меняет состояние таймера: так очередной ./install.sh не дёргает сеть.
 #
 # Идемпотентно: юнит/хук перезаписываются только при изменении содержимого,
-# прежняя версия сохраняется рядом как .bak-<ts>. Сторонние файлы и службы
-# (включая legacy-автотюн) не меняются.
+# прежняя версия сохраняется рядом как .bak-<ts>. Сторонние файлы не меняются;
+# остатки legacy zapret1 (zapret-autotune.timer/.service, NM-хук, zapret.service)
+# при управляемом zapret2 отключаются — обход ведёт только zapret2.
 set -euo pipefail
 _HERE="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=/dev/null
@@ -71,12 +72,31 @@ fi
 
 say() { printf '\033[1;36m==>\033[0m %s\n' "$*"; }
 
-if systemctl is-enabled --quiet zapret-autotune.timer 2>/dev/null ||
-   systemctl is-active --quiet zapret-autotune.timer zapret-autotune.service 2>/dev/null ||
-   [ -x "$NM_DIR/90-zapret-autotune" ]; then
-  echo "Найден конкурирующий legacy-автотюн; отключи его вручную перед установкой." >&2
-  exit 1
-fi
+# Управляемый zapret2 — основной обход: остатки legacy zapret1 рядом с ним не
+# должны работать. Мигратор гасит их при переходе, но после повторного/ручного
+# включения (или на давно принятой установке) они оставались — legacy-перебор
+# снова перезапускал zapret/VPN и рвал соединения (01.01.2027).
+disable_legacy_stack() {
+  local u hook
+  for u in zapret-autotune.timer zapret-autotune.service; do
+    if systemctl is-enabled --quiet "$u" 2>/dev/null ||
+       systemctl is-active --quiet "$u" 2>/dev/null; then
+      systemctl disable --now "$u" >/dev/null 2>&1 || true
+      say "Отключаю legacy-автотюн $u — обход ведёт zapret2"
+    fi
+  done
+  hook="$NM_DIR/90-zapret-autotune"
+  if [ -e "$hook" ]; then
+    mv -f -- "$hook" "$hook.omavpn-disabled" 2>/dev/null || true
+  fi
+  # Юнит zapret.service (если остался от zapret1): при управляемом zapret2
+  # обходом рулит только zapret2-strategy/zapret2.service.
+  if systemctl is-enabled --quiet zapret.service 2>/dev/null ||
+     systemctl is-active --quiet zapret.service 2>/dev/null; then
+    systemctl disable --now zapret.service >/dev/null 2>&1 || true
+    say "Отключаю legacy zapret.service — обход ведёт zapret2"
+  fi
+}
 
 for dst in "$BIN" "$BIN-env.sh" "$BIN-wan.sh" \
   "$UNIT_DIR/zapret2-strategy.service" "$UNIT_DIR/zapret2-strategy.timer" \
@@ -308,6 +328,7 @@ case "${2:-}" in
 esac
 EOF
 
+disable_legacy_stack
 systemctl daemon-reload
 # Активная служба без автозапуска после перезагрузки исчезала молча: health
 # видел «zapret2 не работает» и красил бар. Включаем юнит, но не запускаем и

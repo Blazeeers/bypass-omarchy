@@ -473,7 +473,9 @@ cmd_migrate() {
   case "$action" in
     noop)
       case "$(z2_state_phase)" in
-        migrated|pending|adopted) ;; # Не теряем фазу, причину и путь для отката.
+        # Фазу, причину и путь для отката не теряем; версию пакета подтягиваем
+        # (после pacman -Syu в файле могла остаться старая).
+        migrated|pending|adopted) z2_state_refresh_version >/dev/null 2>&1 || true ;;
         *)
           # Метка может остаться после неполного отката; это не успех.
           if [ "$(z2_state_get rollback 2>/dev/null || true)" = failed ]; then

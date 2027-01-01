@@ -53,9 +53,10 @@ def _health_stubs(mod, monkeypatch) -> None:
      "idle", "сеть чистая", "ok"),
     ({"service": "inactive", "mode": "vpn", "testing": False},
      "idle", "режим VPN", "ok"),
-    # Подбор отработал и стратегии для этой сети нет: это не авария службы.
+    # Подбор отработал и стратегии для этой сети нет: это не авария службы и
+    # не warn (совет «включите VPN» при включённом VPN выглядел поломкой).
     ({"service": "inactive", "mode": "no-strategy", "testing": False},
-     "warn", "обход не находится", "warn"),
+     "idle", "обход не подобран", "ok"),
     # Мёртвый zapret2 не маскируется: сигнал остаётся в health.
     ({"service": "inactive", "mode": "", "testing": False},
      "bad", "zapret2 не работает", "bad"),
@@ -96,6 +97,31 @@ def test_legacy_zapret_line_without_zapret2(
     item = next(i for i in result["items"] if i["id"] == "zapret")
     assert item["state"] == expected_state, item
     assert result["verdict"] == verdict, result["summary"]
+
+
+def test_zapret2_no_strategy_with_vpn_is_idle_not_warn(sandbox, monkeypatch):
+    """Регрессия 01.01.2027: zapret2 no-strategy при включённом VPN давал
+    warn «обход не находится — включите VPN…» при уже включённом VPN."""
+    mod = _load("bypass_status_zapret2_no_strategy_vpn")
+    _health_stubs(mod, monkeypatch)
+    monkeypatch.setattr(mod, "vpn_status", lambda cli: {"running": True})
+    # VPN-проверка health иначе лезла бы в сеть/порты: считаем туннель живым.
+    monkeypatch.setattr(mod, "port_open", lambda port: True)
+    monkeypatch.setattr(mod, "socks_port", lambda app: 10808)
+    monkeypatch.setattr(mod, "_telegram_api_port", lambda app: 10810)
+    monkeypatch.setattr(mod, "run", lambda cmd, timeout=8.0: "200")
+    monkeypatch.setattr(mod, "zapret2_present", lambda: True)
+    monkeypatch.setattr(mod, "zapret_status",
+                        lambda iface: {"service": "inactive", "mode": "no-strategy",
+                                       "testing": False})
+
+    result = mod.run_health(heal_vpn=False)
+
+    item = next(i for i in result["items"] if i["id"] == "zapret")
+    assert item["state"] == "idle", item
+    assert "VPN" in item["detail"] and "обход не используется" in item["detail"]
+    assert "включите VPN" not in item["detail"]
+    assert result["verdict"] == "ok", result["summary"]
 
 
 def test_zapret2_off_is_idle_when_vpn_covers_dpi(sandbox, monkeypatch):

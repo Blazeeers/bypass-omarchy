@@ -183,3 +183,140 @@ cmd_check
     guard_state = tmp_path / ".local" / "state" / "omavpn-guard"
     assert (guard_state / "fail_streak").read_text().strip() == "1"
     assert "после перезапуска" in (guard_state / "guard.log").read_text()
+
+
+# --- YouTube в proxy-оверрайде: лечение только по подтверждённому bad --------
+
+_YT_UNKNOWN_PROXY = ('{"direct_ok":false,"probed":false,"group_direct":[],'
+                     '"group_size":10,"reason":"стратегия сети — обход выключен"}')
+_YT_BAD_PROXY = ('{"direct_ok":false,"probed":true,"group_direct":[],'
+                 '"group_size":10,"reason":"страница не открылась"}')
+
+
+def _omavpn_youtube_stub(check_json: str) -> str:
+    return f'''mkdir -p "$(dirname "$OMAVPN")"
+cat > "$OMAVPN" <<'SH'
+#!/bin/sh
+case "$*" in
+  '--json youtube check') cat <<'JSON'
+{check_json}
+JSON
+  ;;
+  *) exit 99 ;;
+esac
+SH
+chmod +x "$OMAVPN"
+'''
+
+
+@pytest.mark.skipif(not shutil.which("jq"), reason="guard requires jq")
+def test_guard_does_not_treat_youtube_in_proxy_override_when_direct_unknown(tmp_path):
+    """Группа в proxy-оверрайде, прямой путь unknown → youtube не лечится и
+    не попадает в «не работают», TUN не перезапускается."""
+    definitions, marker, _ = GUARD.read_text().partition("# --- точка входа")
+    assert marker
+    harness = tmp_path / "guard-harness"
+    harness.write_text(definitions + '''
+net_key() { echo network-a; }
+intent_update() { echo on; }
+autotune_testing() { return 1; }
+caps_state() { echo ok; }
+yt_stale_direct() { return 1; }
+vpn_consistent() { return 0; }
+vpn_alive() { return 0; }
+vpn_restart() { touch "$HOME/vpn_restart"; }
+vpn_up() { touch "$HOME/vpn_up"; }
+tgws_churn_fix() { :; }
+yt_maybe_return() { :; }
+broken_services_quiet() { echo youtube; }
+heal() { touch "$HOME/heal"; return 0; }
+path_now() { echo proxy; }
+autotune_mode() { echo 22; }
+vpn_mode() { echo tun; }
+''' + _omavpn_youtube_stub(_YT_UNKNOWN_PROXY) + '''
+cmd_check
+''')
+    done = subprocess.run(["bash", str(harness)], capture_output=True, text=True,
+                          env=_env(tmp_path), timeout=10)
+    assert done.returncode == 0, done.stdout + done.stderr
+    log = (tmp_path / ".local/state/omavpn-guard/guard.log").read_text()
+    assert "YouTube в proxy-оверрайде" in log and "unknown" in log
+    assert "не работают:youtube" not in log
+    assert not (tmp_path / "heal").exists(), "heal не должен запускаться"
+    assert not (tmp_path / "vpn_restart").exists(), "TUN не должен перезапускаться"
+    assert not (tmp_path / "vpn_up").exists()
+    assert "всё в порядке" in log
+
+
+@pytest.mark.skipif(not shutil.which("jq"), reason="guard requires jq")
+def test_guard_treats_youtube_when_direct_path_is_bad(tmp_path):
+    """Прямой путь подтверждённо bad → youtube остаётся в broken и лечится."""
+    definitions, marker, _ = GUARD.read_text().partition("# --- точка входа")
+    assert marker
+    harness = tmp_path / "guard-harness"
+    harness.write_text(definitions + '''
+net_key() { echo network-a; }
+intent_update() { echo on; }
+autotune_testing() { return 1; }
+caps_state() { echo ok; }
+yt_stale_direct() { return 1; }
+vpn_consistent() { return 0; }
+vpn_alive() { return 0; }
+vpn_restart() { touch "$HOME/vpn_restart"; }
+vpn_up() { touch "$HOME/vpn_up"; }
+tgws_churn_fix() { :; }
+yt_maybe_return() { :; }
+broken_services_quiet() { echo youtube; }
+heal() { touch "$HOME/heal"; return 0; }
+path_now() { echo proxy; }
+autotune_mode() { echo 22; }
+vpn_mode() { echo tun; }
+''' + _omavpn_youtube_stub(_YT_BAD_PROXY) + '''
+cmd_check
+''')
+    done = subprocess.run(["bash", str(harness)], capture_output=True, text=True,
+                          env=_env(tmp_path), timeout=10)
+    assert done.returncode == 0, done.stdout + done.stderr
+    log = (tmp_path / ".local/state/omavpn-guard/guard.log").read_text()
+    assert (tmp_path / "heal").exists(), "при подтверждённом bad лечение нужно"
+    assert "не работают:youtube — запускаю лечение" in log
+    assert "лечение по youtube пропускаю" not in log
+
+
+@pytest.mark.skipif(not shutil.which("jq"), reason="guard requires jq")
+@pytest.mark.parametrize("check_json,expect_heal_vpn", [
+    (_YT_UNKNOWN_PROXY, False),
+    (_YT_BAD_PROXY, True),
+])
+def test_heal_skips_youtube_heal_vpn_until_direct_bad(tmp_path, check_json,
+                                                     expect_heal_vpn):
+    """heal() не зовёт heal_vpn (перезапуск xray/sing-box) по youtube при
+    unknown; при подтверждённом bad — зовёт."""
+    definitions, marker, _ = GUARD.read_text().partition("# --- точка входа")
+    assert marker
+    harness = tmp_path / "guard-harness"
+    harness.write_text(definitions + '''
+autotune_mode() { echo 22; }
+vpn_mode() { echo tun; }
+vpn_alive() { return 0; }
+path_now() { echo proxy; }
+broken_services_quiet() { echo youtube; }
+heal_vpn() { touch "$HOME/heal_vpn"; return 0; }
+wait_vpn() { return 0; }
+health_ok_quiet() { return 0; }
+request_rescan() { return 1; }
+vpn_up() { touch "$HOME/vpn_up"; return 1; }
+''' + _omavpn_youtube_stub(check_json) + '''
+heal
+''')
+    done = subprocess.run(["bash", str(harness)], capture_output=True, text=True,
+                          env=_env(tmp_path), timeout=10)
+    assert done.returncode == 0, done.stdout + done.stderr
+    log = (tmp_path / ".local/state/omavpn-guard/guard.log").read_text()
+    assert (tmp_path / "heal_vpn").exists() is expect_heal_vpn, log
+    if expect_heal_vpn:
+        assert "помогло: omavpn heal" in log
+    else:
+        assert "YouTube в proxy-оверрайде" in log and "unknown" in log
+        assert "всё уже работает" in log
+        assert not (tmp_path / "vpn_up").exists()

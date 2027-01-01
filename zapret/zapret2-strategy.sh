@@ -84,6 +84,39 @@ need_root() {
   [ "$(id -u)" -eq 0 ] || die "нужен root: sudo $0 ${1:-run}"
 }
 
+# Версия пакета zapret2 в /etc/omavpn/zapret2.install-state устаревает после
+# `pacman -Syu`: фаза и причина остаются от миграции, а version — старая
+# (1.0.8-1 при пакете 1.0.9-1). Штатный root-прогон по таймеру синхронизирует
+# version (атомарно, сохраняя phase/reason/backup/rollback). Путь каталога
+# переопределяется ZAPRET2_STATE_DIR (тесты).
+refresh_install_state_version() {
+  local dir file phase pkg have ver tmp
+  dir="${ZAPRET2_STATE_DIR:-/etc/omavpn}"
+  file="$dir/zapret2.install-state"
+  [ -f "$file" ] || return 0
+  phase="$(sed -n 's/^phase=//p' "$file" | head -n1)"
+  case "$phase" in installed|adopted|migrated) ;; *) return 0 ;; esac
+  pkg="$(sed -n 's/^package=//p' "$file" | head -n1)"
+  # Имя пакета из state-файла — только допустимые символы pacman (не опция).
+  case "$pkg" in ''|*[!A-Za-z0-9@._+-]*) return 0 ;; esac
+  have="$(sed -n 's/^version=//p' "$file" | head -n1)"
+  ver="$(pacman -Q "$pkg" 2>/dev/null | awk '{print $2; exit}')"
+  case "$ver" in ''|*[!A-Za-z0-9._:+~-]*) return 0 ;; esac
+  [ "$ver" != "$have" ] || return 0
+  tmp="$(mktemp "$dir/.zapret2.install-state.XXXXXX" 2>/dev/null)" || return 0
+  if ! sed "s/^version=.*/version=$ver/" "$file" >"$tmp" 2>/dev/null; then
+    rm -f -- "$tmp"
+    return 0
+  fi
+  chmod 0644 "$tmp" 2>/dev/null || true
+  if mv -f -- "$tmp" "$file" 2>/dev/null; then
+    log "версия zapret2 в install-state обновлена: ${have:-?} → $ver"
+  else
+    rm -f -- "$tmp"
+  fi
+  return 0
+}
+
 # --- сеть -------------------------------------------------------------------
 # WAN — физический выход. VPN/туннели и мосты пропускаем: иначе подберём
 # стратегию под трафик, который в туннель и так не попадает.
@@ -729,6 +762,8 @@ run() { # $1 = force|normal
   mkdir -p "$STATE_DIR" || die "нет $STATE_DIR"
   exec 9>"$LOCK" || die "не открыть лок $LOCK"
   flock -n 9 || { log "уже выполняется, пропуск"; exit 0; }
+  # Под локом: не гонимся с мигратором/переподбором за install-state.
+  refresh_install_state_version || true
 
   if ! zapret2_wan; then
     if systemctl is-active --quiet "$SERVICE"; then systemctl stop "$SERVICE" || exit 1; fi

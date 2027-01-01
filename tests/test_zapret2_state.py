@@ -791,3 +791,65 @@ if flock -n "$ZAPRET2_STRATEGY_LOCK" true; then exit 1; fi
     assert done.returncode == 0, done.stdout + done.stderr
     assert not (world["home"] / "strategy-ran").exists()
     assert "phase=failed\n" in (world["state"] / "zapret2.install-state").read_text()
+
+
+# --- версия пакета в install-state после pacman -Syu ------------------------
+
+def _run_state_refresh(world: dict) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [BASH, "-c", f'. "{STATE}" && z2_state_refresh_version'],
+        capture_output=True, text=True, env=world["env"], timeout=15)
+
+
+def test_state_refresh_version_updates_stale_install_state(tmp_path: Path):
+    world = _world(tmp_path, zapret2=True, packages=("zapret2-bin 1.0.9-1",))
+    path = world["state"] / "zapret2.install-state"
+    path.write_text(
+        "phase=adopted\nreason=already-managed\npackage=zapret2-bin\n"
+        "version=1.0.8-1\nts=2026-12-07T09:33:51Z\nbackup=/b\nrollback=\n",
+        encoding="utf-8")
+
+    done = _run_state_refresh(world)
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    state = _state(world)
+    assert state["version"] == "1.0.9-1"
+    assert state["phase"] == "adopted" and state["reason"] == "already-managed"
+    assert state["package"] == "zapret2-bin" and state["backup"] == "/b"
+
+
+def test_state_refresh_version_noop_when_current_or_inactive(tmp_path: Path):
+    world = _world(tmp_path, zapret2=True, packages=("zapret2-bin 1.0.9-1",))
+    path = world["state"] / "zapret2.install-state"
+    original = ("phase=adopted\nreason=already-managed\npackage=zapret2-bin\n"
+                "version=1.0.9-1\nts=2026-12-07T09:33:51Z\nbackup=\nrollback=\n")
+    path.write_text(original, encoding="utf-8")
+
+    done = _run_state_refresh(world)
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert path.read_text(encoding="utf-8") == original
+
+    failed = original.replace("phase=adopted", "phase=failed")
+    path.write_text(failed, encoding="utf-8")
+    done = _run_state_refresh(world)
+    assert done.returncode == 1
+    assert path.read_text(encoding="utf-8") == failed
+
+
+def test_second_run_refreshes_package_version_in_state(tmp_path: Path):
+    world = _world(tmp_path, legacy=True, zapret2=True,
+                   packages=("zapret2-bin 1.0-1",))
+    first = _run(world, "--migrate")
+    assert first.returncode == 0, first.stdout + first.stderr
+    before = _state(world)
+    assert before["version"] == "1.0-1"
+    # Пакет обновился после миграции — в файле осталась старая версия.
+    world["state"].joinpath("zapret2.install-state").write_text(
+        "".join(f"{key}={'0.9-1' if key == 'version' else value}\n"
+                for key, value in before.items()), encoding="utf-8")
+    second = _run(world, "--migrate")
+    assert second.returncode == 0, second.stdout + second.stderr
+    after = _state(world)
+    assert after["version"] == "1.0-1"
+    assert after["phase"] == before["phase"] and after["reason"] == before["reason"]
+    assert after["backup"] == before["backup"]
