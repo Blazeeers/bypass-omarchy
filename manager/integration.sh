@@ -63,6 +63,7 @@ rm "$BYPASS_COMPONENTS/.import-pending"
 client tick | jq -e '.saved==false'
 printf 'http://invalid' | client import subscription https://example.org/ remember | jq -e '.error!=null'
 bash subscription-test.sh
+bash tun-dns-test.sh
 # Exercise the GUI module contract without supplying a production signing key.
 (
   fixture=$(mktemp -d)

@@ -5,13 +5,15 @@ mode=${1:---proxy}
 [[ $mode == --tun || $mode == --proxy ]] || { echo 'install.sh [--tun|--proxy]'; exit 2; }
 system="bypass-omarchy-$UID.service"
 if [[ $mode == --tun ]]; then
-  [[ -c /dev/net/tun && $HOME =~ ^/home/[a-zA-Z0-9._-]+$ ]] || { echo 'Проверьте /dev/net/tun и путь домашнего каталога'; exit 1; }
+  [[ -c /dev/net/tun && -r /dev/net/tun && -w /dev/net/tun && $HOME =~ ^/home/[a-zA-Z0-9._-]+$ ]] || { echo 'Проверьте права чтения и записи /dev/net/tun и путь домашнего каталога'; exit 1; }
   echo 'Системная служба работает от вашего UID с CAP_NET_ADMIN и CAP_NET_RAW. Сетевые права наследуют дочерние процессы ядра.'
-  sudo -v
+  sudo -n true 2>/dev/null || sudo -v
 fi
 cd "$(dirname "$0")"
-[[ "$EUID" != 0 && "$(uname -sm)" == "Linux x86_64" ]] || { echo 'Нужен обычный пользователь Linux x86_64' >&2; exit 1; }
-for cmd in git cargo go curl unzip tar sha256sum systemctl omarchy omarchy-shell jq; do
+[[ "$EUID" != 0 && "$(uname -s)" == Linux && "$(uname -m)" =~ ^(x86_64|aarch64)$ ]] || { echo 'Нужен обычный пользователь Linux x86_64 или aarch64' >&2; exit 1; }
+tools=(sha256sum systemctl omarchy omarchy-shell jq ip)
+if [[ ! -d offline ]]; then tools+=(git cargo go curl unzip tar); fi
+for cmd in "${tools[@]}"; do
   command -v "$cmd" >/dev/null || { echo "Не найден $cmd" >&2; exit 1; }
 done
 # Report enabled timers even if they have not fired since login.
@@ -39,15 +41,23 @@ if systemctl --user is-active --quiet bypass-omarchy.service || systemctl is-act
   "$bin/omarchy-manager" status | jq -e '.state=="stopped"' >/dev/null || { echo 'Остановите сеанс перед обновлением'; exit 1; }
 fi
 export CARGO_TARGET_DIR="$tmp/target"
-cargo test
-cargo build --release
-pin=6595da3af6aa6e186c576d65ca0fd4967abcc564
-git init -q "$tmp/core"
-git -C "$tmp/core" fetch -q --depth=1 https://github.com/Blazeeers/bypass-manager.git "$pin"
-git -C "$tmp/core" checkout -q --detach "$pin"
-bash prepare-core.sh "$tmp/core"
-(cd "$tmp/core" && go build -trimpath -o "$tmp/bin/" ./cmd/bypass-manager ./cmd/bypass-ctl ./cmd/bypass-import)
-bash engines.sh "$tmp/engines"
+if [[ -d offline ]]; then
+  (cd offline && sha256sum --strict -c SHA256SUMS && [[ $(<arch) == "$(uname -m)" ]])
+  mkdir -p "$tmp"/{bin,engines,target/release}
+  install -m755 offline/{bypass-manager,bypass-ctl,bypass-import} "$tmp/bin/"
+  install -m755 offline/{xray,sing-box} "$tmp/engines/"
+  install -m755 offline/omarchy-manager "$CARGO_TARGET_DIR/release/"
+else
+  cargo test --locked
+  cargo build --release --locked
+  pin=6595da3af6aa6e186c576d65ca0fd4967abcc564
+  git init -q "$tmp/core"
+  git -C "$tmp/core" fetch -q --depth=1 https://github.com/Blazeeers/bypass-manager.git "$pin"
+  git -C "$tmp/core" checkout -q --detach "$pin"
+  bash prepare-core.sh "$tmp/core"
+  (cd "$tmp/core" && go build -trimpath -o "$tmp/bin/" ./cmd/bypass-manager ./cmd/bypass-ctl ./cmd/bypass-import)
+  bash engines.sh "$tmp/engines"
+fi
 test -s "$tmp/bin/bypass-ctl"
 if systemctl --user is-active --quiet bypass-omarchy.service || systemctl is-active --quiet "$system"; then
   "$bin/omarchy-manager" status | jq -e '.state=="stopped"' >/dev/null || { echo 'Сеанс активен'; exit 1; }
@@ -62,6 +72,7 @@ fi
 if systemctl --user is-active --quiet bypass-omarchy.service || systemctl --user is-enabled --quiet bypass-omarchy.service 2>/dev/null; then
   systemctl --user disable --now bypass-omarchy.service
 fi
+install -m755 recover.sh "$bin/recover"
 for f in "$tmp/engines/"*; do install -m755 "$f" "$base/components/"; done
 install -m755 "$tmp/bin/"* "$bin/"
 install -m755 "$CARGO_TARGET_DIR/release/omarchy-manager" "$bin/client"
@@ -116,14 +127,20 @@ if [[ $mode == --tun ]]; then
   lib="/usr/local/libexec/bypass-omarchy-$UID"
   sudo install -d -m755 -o root -g root "$lib"
   sudo install -o root -g root -m755 "$tmp/bin/bypass-manager" "$tmp/engines/"* "$lib/"
+  sudo install -o root -g root -m755 cleanup-tun.sh "$lib/"
+  source ./dns-units.sh
   cat >"$tmp/$system" <<UNIT
 [Unit]
 Description=Bypass Manager network service for UID $UID
 RequiresMountsFor=$base
-After=network.target
+Requires=$dns.socket
+After=network.target $dns.socket
 [Service]
 User=$UID
-Environment=OMARCHY_TUN_SERVICE=1
+Environment=OMARCHY_TUN_SERVICE=1 OMARCHY_DNS_SOCKET=/run/$dns.sock
+RuntimeDirectory=bypass-omarchy-$UID
+RuntimeDirectoryMode=0700
+ExecStopPost=$lib/cleanup-tun.sh
 ExecStart=$lib/bypass-manager serve -data-dir $base/data -components $base/components
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
 AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
@@ -165,5 +182,10 @@ install -Dm644 plugin/components/StatusIcon.qml "$dest/components/StatusIcon.qml
 install -Dm644 plugin/PanelV4.qml "$dest/PanelV4.qml"
 install -Dm644 plugin/manifest.json "$dest/manifest.json"
 omarchy-shell shell rescanPlugins
+# Quickshell updates its plugin catalog asynchronously.
+for _ in {1..20}; do
+  if omarchy-shell shell listPlugins | jq -e --arg id "$id" 'any(.[]; .id == $id)' >/dev/null; then break; fi
+  sleep 0.25
+done
 omarchy plugin enable "$id"
 echo "Ядро отвечает. Если щит не появился, выполните omarchy bar move $id --section right"
