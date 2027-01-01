@@ -30,3 +30,9 @@ func omarchyNetworkCaps() bool {
     return false
 }
 GO
+
+# Keep stable endpoint IDs. Only equal serialized Xray outbounds are aliases.
+importer=cmd/bypass-import/main.go
+grep -Fq 'if _, exists := nodes[id]; exists {' "$importer"
+sed -i '/^import ($/a\	"bytes"
+s/if _, exists := nodes\[id\]; exists {/if previous, exists := nodes[id]; exists {\n			if bytes.Equal(previous.Outbound, b) {\n				continue\n			}/' "$importer"

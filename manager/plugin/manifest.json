@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.blazeeers.manager",
   "name": "Bypass Manager",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "author": "blazeeers",
   "license": "MIT",
   "description": "Сеанс, профили и серверы Bypass Manager",

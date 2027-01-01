@@ -20,7 +20,7 @@ systemctl --user start bypass-omarchy-refresh.service
 bash disable.sh
 bash install.sh --proxy
 "$cli" details | jq -e '.tunAvailable==false and .state=="stopped"'
-"$cli" rules | jq -e '.capture=="existing_proxy"'
+"$cli" rules | jq -e '.capture=="existing_proxy" and .routing=="all"'
 test -s "$HOME/.config/omarchy/plugins/io.github.blazeeers.manager/components/Board.qml"
 bash disable.sh
 trap - EXIT

@@ -19,6 +19,32 @@ fn revision(v: &Value) -> Result<u64> {
     v["config_rev"].as_u64().ok_or("Нет ревизии")
 }
 
+// Versions through 0.1.0 stored split routing even for explicit SOCKS5.
+// Use the revision displayed by the catalog and never start on a failed change.
+pub fn prepare_session(rev: u64) -> Result<u64> {
+    let read = || call("settings", None, &["-keys".into(), "capture_mode,routing_mode".into()]);
+    let settings = read()?;
+    if revision(&settings)? != rev {
+        return Err("Настройки изменились. Обновите список серверов");
+    }
+    let config = &settings["settings"];
+    match config["capture_mode"].as_str() {
+        Some("tun_split" | "tun_full") => return Ok(rev),
+        Some("existing_proxy") if config["routing_mode"] == "all" => return Ok(rev),
+        Some("existing_proxy") => {}
+        _ => return Err("Не удалось определить режим захвата"),
+    }
+    let changed = patch(json!({"routing_mode":"all"}), rev)?;
+    let current = read()?;
+    if revision(&current)? != revision(&changed)?
+        || current["settings"]["capture_mode"] != "existing_proxy"
+        || current["settings"]["routing_mode"] != "all"
+    {
+        return Err("Маршрут SOCKS5 не подтверждён. Запуск отменён");
+    }
+    revision(&current)
+}
+
 pub fn configure(args: &[String]) -> Result<Value> {
     let settings = call("settings",None,&["-keys".into(),"routing_profiles,routing_active,automation,capture_mode,routing_mode".into()])?;
     let rev = revision(&settings)?;
@@ -28,7 +54,7 @@ pub fn configure(args: &[String]) -> Result<Value> {
     match args {
         [key,value] if key=="capture" && ["existing_proxy","tun_split","tun_full"].contains(&value.as_str())=>{
             if call("status",None,&[])?["health"]["session"]["state"]!="stopped"{return Err("Остановите сеанс перед сменой захвата");}
-            let mode=if value=="tun_full"{"all"}else{"blocked"};
+            let mode=if value=="tun_split"{"blocked"}else{"all"};
             patch(json!({"capture_mode":value,"routing_mode":mode}),rev)
         }
         [mode] if ["manual","profile","automatic"].contains(&mode.as_str()) =>
@@ -62,7 +88,7 @@ pub fn query(action:&str,args:&[String])->Result<Value>{
         "rules"=>{
             let s=call("settings",None,&["-keys".into(),"routing_profiles,routing_active,automation,capture_mode,routing_mode".into()])?;
             let names:Vec<_>=s["settings"]["routing_profiles"].as_object().into_iter().flat_map(|m|m.keys()).collect();
-            return Ok(json!({"capture":s["settings"]["capture_mode"],"names":names,"active":s["settings"]["routing_active"],"mode":s["automation"]["preset"]}));
+            return Ok(json!({"routing":s["settings"]["routing_mode"],"capture":s["settings"]["capture_mode"],"names":names,"active":s["settings"]["routing_active"],"mode":s["automation"]["preset"]}));
         }
         _=>return Err("Нет команды")
     }

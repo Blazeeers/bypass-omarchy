@@ -17,6 +17,7 @@ chmod 700 "$BYPASS_DATA_DIR/fetch/bypass-import"
 export PATH="$BYPASS_DATA_DIR/fetch:$PATH"
 client(){ target/debug/omarchy-manager "$@"; }
 echo 'socks://127.0.0.1:1080' >"$BYPASS_DATA_DIR/reply"
+echo "socks://127.0.0.1:1080#alias" >> "$BYPASS_DATA_DIR/reply"
 printf '%s' https://invalid.example/fixture-secret | client import subscription https://example.org/ remember | tee /dev/stderr | jq -e '.count==1 and .subscription.hours==24'
 file="$BYPASS_DATA_DIR/omarchy-subscription.json"
 [[ $(stat -c %a "$file") == 600 ]]

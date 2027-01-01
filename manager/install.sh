@@ -14,6 +14,19 @@ cd "$(dirname "$0")"
 for cmd in git cargo go curl unzip tar sha256sum systemctl omarchy omarchy-shell jq; do
   command -v "$cmd" >/dev/null || { echo "Не найден $cmd" >&2; exit 1; }
 done
+# Report enabled timers even if they have not fired since login.
+legacy=()
+for timer in omavpn-{guard,route-audit,route-recheck,updates,autoupdate,refilter,subupdate}.timer; do
+  if systemctl --user is-enabled --quiet "$timer" 2>/dev/null ||
+     systemctl --user is-active --quiet "$timer" 2>/dev/null; then
+    legacy+=("$timer")
+  fi
+done
+if (( ${#legacy[@]} )); then
+  printf 'ВНИМАНИЕ! Обнаружены включённые или активные таймеры v4. Они могут повторно запустить старый клиент.\n' >&2
+  printf '  %s\n' "${legacy[@]}" >&2
+  printf 'Перед подключением проверьте их. Команда отключения: systemctl --user disable --now %s\n' "${legacy[*]}" >&2
+fi
 id=io.github.blazeeers.manager
 base="$HOME/.local/share/bypass-omarchy"
 bin="$base/bin"
@@ -143,8 +156,8 @@ for _ in {1..40}; do
 done
 "$bin/omarchy-manager" details | jq -e '.state and .nodes.items and .profiles.items' >/dev/null
 if [[ $mode == --proxy ]]; then
-  "$bin/omarchy-manager" rules | jq -e '.capture=="existing_proxy"' >/dev/null ||
-    "$bin/omarchy-manager" configure capture existing_proxy | jq -e '.capture=="existing_proxy"' >/dev/null
+  "$bin/omarchy-manager" rules | jq -e '.capture=="existing_proxy" and .routing=="all"' >/dev/null ||
+    "$bin/omarchy-manager" configure capture existing_proxy | jq -e '.capture=="existing_proxy" and .routing=="all"' >/dev/null
 fi
 systemctl --user enable --now bypass-omarchy-refresh.timer
 install -Dm644 plugin/components/Board.qml "$dest/components/Board.qml"

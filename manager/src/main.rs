@@ -99,10 +99,25 @@ fn run(action: &str) -> Result<Value> {
             };
             let nodes = call("nodes", None, &[])?;
             let rev = nodes["config_rev"].as_u64().ok_or("Нет ревизии настроек")?;
-            let current=snapshot(&call("status", None, &[])?)?;
+            let mut current=snapshot(&call("status", None, &[])?)?;
             if current["state"] != before && !(action=="stop" && current["state"]=="degraded") {
                 return Err("Состояние изменилось");
             }
+            let rev = if action == "stop" {
+                rev
+            } else {
+                let selected = nodes["pending_node"].as_str().filter(|s| !s.is_empty())
+                    .or_else(|| nodes["active_node"].as_str().filter(|s| !s.is_empty()));
+                if selected.is_none() {
+                    current["error"] = json!(if nodes["nodes"].as_array().is_some_and(Vec::is_empty) {
+                        "Нет серверов. Добавьте их на вкладке «Импорт»"
+                    } else {
+                        "Не выбран сервер. Выберите узел на вкладке «Серверы»"
+                    });
+                    return Ok(current);
+                }
+                control::prepare_session(rev)?
+            };
             let result = call(action, Some(rev), &[]);
             let mut view = snapshot(&call("status", None, &[])?)?;
             if let Err(error) = result {
