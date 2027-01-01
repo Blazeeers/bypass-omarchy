@@ -53,3 +53,5 @@ client configure home example.net vpn | jq -e '.error!=null'
 before=$(sha256sum "$BYPASS_COMPONENTS/nodes.json")
 printf 'invalid' | client import links https://example.org/ | jq -e '.error!=null'
 test "$before" = "$(sha256sum "$BYPASS_COMPONENTS/nodes.json")"
+grep -r -A14 'func checkFullTunnelAccess' ../core/cmd/bypass-manager || true
+sudo env PATH="$PATH" unshare --net bash tun-test.sh "$BYPASS_COMPONENTS"
