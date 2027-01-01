@@ -147,6 +147,7 @@ fn main() {
     let args:Vec<_>=env::args().skip(2).collect();
     let view = match action.as_str() {
         "import"|"refresh"|"tick"|"forget"|"schedule"=>subscription::run(&action,&args),
+        "module-port"|"module-profile"|"module-autostart"=>control::module_options(&action,&args),
         "module-install"|"module-rollback"=>control::package(&action,&args),
         "configure"=>control::configure(&args).and_then(|_|control::query("rules",&[])),
         "rules"|"modules"|"runtime-start"|"runtime-stop"|"runtime-restart"|"enable"|"disable"|"flows"|"history"=>control::query(&action,&args),

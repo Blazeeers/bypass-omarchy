@@ -28,7 +28,7 @@ Flickable {
     boundsBehavior: Flickable.StopAtBounds
     C.ScrollBar.vertical: C.ScrollBar {}
 
-    function clearInput() { source.clear(); confirm.checked = false }
+    function clearInput() { source.clear(); confirm.checked = false; remember.checked = false }
     readonly property string query: ["","","","rules","modules","flows","history",""][tab]
     readonly property var info: host.category === query ? host.extra : ({})
     function reload() {
@@ -360,6 +360,46 @@ Flickable {
                     text: board.tab === 4 ? row.moduleId + "   ·   " + (row.modelData.observed || row.modelData.state || row.modelData.status || "—")
                         : board.tab === 5 ? row.modelData.target + " → " + row.modelData.upstream + "    ↓ " + (row.modelData.rx_bytes ?? "—") + "   ↑ " + (row.modelData.tx_bytes ?? "—")
                         : new Date(row.modelData.window_start_ms).toLocaleTimeString() + "    " + (row.modelData.node || "") + "    ↓ " + (row.modelData.rx_bps ?? "—") + "   ↑ " + (row.modelData.tx_bps ?? "—")
+                }
+                Row {
+                    width: stack.width
+                    spacing: Style.space(8)
+                    visible: board.tab === 4 && (row.modelData.profiles || []).length > 0
+                    C.ComboBox {
+                        id: serviceProfile
+                        width: (parent.width - parent.spacing)/2
+                        model: row.modelData.profiles || []
+                    }
+                    Chip {
+                        width: (parent.width - parent.spacing)/2
+                        text: "Выбрать профиль"
+                        enabled: !board.host.refreshing && !!serviceProfile.currentText
+                        onClicked: board.host.execute("module-profile",[row.moduleId,serviceProfile.currentText])
+                    }
+                }
+                Row {
+                    width: stack.width
+                    spacing: Style.space(8)
+                    visible: board.tab === 4 && row.moduleId === "tg-ws-proxy"
+                    C.TextField {
+                        id: telegramPort
+                        width: (parent.width - parent.spacing)/2
+                        placeholderText: "Порт Telegram"
+                        validator: IntValidator { bottom: 1; top: 65535 }
+                    }
+                    Chip {
+                        width: (parent.width - parent.spacing)/2
+                        text: "Применить порт"
+                        enabled: !board.host.refreshing && telegramPort.acceptableInput
+                        onClicked: board.host.execute("module-port",[row.moduleId,telegramPort.text])
+                    }
+                }
+                Chip {
+                    width: stack.width
+                    visible: board.tab === 4 && !!row.modelData.autostart
+                    enabled: !board.host.refreshing
+                    text: row.modelData.autostart === "on" ? "Выключить автозапуск" : "Включить автозапуск"
+                    onClicked: board.host.execute("module-autostart",[row.moduleId,row.modelData.autostart === "on" ? "off" : "on"])
                 }
                 Chip {
                     width: stack.width

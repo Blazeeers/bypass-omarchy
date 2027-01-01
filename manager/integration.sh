@@ -62,3 +62,26 @@ rm "$BYPASS_COMPONENTS/.import-pending"
 client tick | jq -e '.saved==false'
 printf 'http://invalid' | client import subscription https://example.org/ remember | jq -e '.error!=null'
 bash subscription-test.sh
+# Exercise the GUI module contract without supplying a production signing key.
+(
+  fixture=$(mktemp -d)
+  export PATH="$fixture:$PATH"
+  cat > "$fixture/bypass-ctl" <<'MOCK'
+#!/bin/bash
+[[ $1 == modules && $3 == -data-dir ]] || exit 2
+case "$2" in
+  runtime-status) echo '{"modules":[{"module_id":"tg-ws-proxy","autostart":"off","observed":"running","secret":"sensitive"}]}' ;;
+  profiles-list) echo '{"profiles":[{"id":"demo"}]}' ;;
+  profiles-validate) [[ $6 == demo ]] || exit 5; echo '{"valid":true}' ;;
+  profiles-select) [[ $6 == demo ]] || exit 5; echo '{}' ;;
+  settings-update) jq -e '.launch_policy=="on" or .port==1443' >/dev/null <<< "$6" || exit 5; echo '{}' ;;
+  *) exit 2 ;;
+esac
+MOCK
+  chmod 700 "$fixture/bypass-ctl"
+  client modules | jq -e '.items[0] | .secret==null and .profiles==["demo"]'
+  client module-port tg-ws-proxy 1443 | jq -e '.items[0].observed=="running"'
+  client module-autostart tg-ws-proxy on | jq -e '.error==null'
+  client module-profile tg-ws-proxy demo | jq -e '.error==null'
+  client module-port tg-ws-proxy 0 | jq -e '.error!=null'
+)

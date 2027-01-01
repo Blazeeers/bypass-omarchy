@@ -12,6 +12,8 @@ if [[ "$1" == import ]]; then
   read -r secret || :
   [[ "$secret" == "check-stdin" ]] || exit 4
   echo '{"count":1}'
+elif [[ "$1" == modules ]]; then
+  echo '{"items":[{"module_id":"tg-ws-proxy","profiles":["demo"],"autostart":"off","enabled":true,"observed":"stopped"}]}'
 else
   echo '{"level":"off","state":"stopped","graph":{"generation":1,"nodes":[{"id":"session","state":"stopped"}],"edges":[{"from":"session","to":"executor"}]},"subscription":{"saved":true,"updated":42,"hours":24}}'
 fi

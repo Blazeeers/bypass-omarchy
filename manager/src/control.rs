@@ -78,16 +78,27 @@ pub fn query(action:&str,args:&[String])->Result<Value>{
     let (field,keys):(&str,&[&str])=match action{
         "history"=>("samples",&["node","window_start_ms","rx_bps","tx_bps"]),
         "flows"=>("connections",&["target","upstream","rx_bytes","tx_bytes","protocol"]),
-        _=>("modules",&["module_id","id","state","status","running","observed","enabled","installed"]),
+        _=>("modules",&["module_id","id","state","status","running","observed","enabled","installed","autostart","version","readiness"]),
     };
     let rows=data[field].as_array().or_else(||data["items"].as_array()).or_else(||data.as_array()).ok_or("Нет списка от ядра")?;
-    let items:Vec<_>=rows.iter().take(100).map(|row|{
+    let mut items:Vec<_>=rows.iter().take(100).map(|row|{
         let mut item=json!({});
         for &key in keys {
             if !row[key].is_object() && !row[key].is_array(){item[key]=row[key].clone();}
         }
         item
     }).collect();
+    if action=="modules" {
+        for row in &mut items {
+            let Some(id)=row["module_id"].as_str().or_else(||row["id"].as_str()) else {continue;};
+            if !matches!(id,"zapret2"|"tg-ws-proxy"){continue;}
+            if let Ok(v)=module_command("profiles-list",id,&[]){
+                let profiles:Vec<_>=v["profiles"].as_array().into_iter().flatten()
+                    .filter_map(|p|p["profile_id"].as_str().or_else(||p["id"].as_str()).or_else(||p.as_str())).collect();
+                row["profiles"]=json!(profiles);
+            }
+        }
+    }
     Ok(json!({"items":items}))
 }
 
@@ -186,4 +197,33 @@ pub fn package(action:&str,args:&[String])->Result<Value>{
     let mut view=query("modules",&[])?;
     view["transaction"]=result["transaction_id"].clone();
     Ok(view)
+}
+
+fn module_command(sub:&str,id:&str,extra:&[String])->Result<Value>{
+    let out=Command::new("bypass-ctl").args(["modules",sub,"-data-dir"])
+        .arg(env::var_os("BYPASS_DATA_DIR").ok_or("Нет профиля")?)
+        .arg(id).args(extra).output().map_err(|_|"Нет bypass-ctl")?;
+    if !out.status.success(){return Err("Проверьте установку модуля и доступность профиля");}
+    serde_json::from_slice(&out.stdout).map_err(|_|"Некорректный ответ модуля")
+}
+
+pub fn module_options(action:&str,args:&[String])->Result<Value>{
+    let id=args.first().filter(|s|matches!(s.as_str(),"zapret2"|"tg-ws-proxy")).ok_or("Нет модуля")?;
+    let fields=&args[1..];
+    match (action,fields){
+        ("module-profile",[key]) if !key.is_empty() && !key.starts_with('-')=>{
+            let check=module_command("profiles-validate",id,fields)?;
+            if check["valid"]==false{return Err("Несовместимый профиль");}
+            module_command("profiles-select",id,fields)?;
+        }
+        ("module-autostart",[policy]) if matches!(policy.as_str(),"on"|"off")=>{
+            module_command("settings-update",id,&[json!({"launch_policy":policy}).to_string()])?;
+        }
+        ("module-port",[port]) if id=="tg-ws-proxy"=>{
+            let port=port.parse::<u16>().ok().filter(|p|*p!=0).ok_or("Нужен порт 1–65535")?;
+            module_command("settings-update",id,&[json!({"port":port}).to_string()])?;
+        }
+        _=>return Err("Недопустимая настройка модуля"),
+    }
+    query("modules",&[])
 }
