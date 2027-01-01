@@ -3121,6 +3121,10 @@ def extract_nodes(configs: list, profile_index: int) -> list:
                 address = str(seq[0].get("address") or seq[0].get("server") or "")
                 port = int(_num(seq[0].get("port")))
                 break
+        if not address:
+            # плоский settings нового Xray (26.12.x) и нового формата ссылок
+            address = str(st.get("address") or "")
+            port = int(_num(st.get("port")))
         # Каждое вложенное поле — через _d: провайдер может отдать
         # realitySettings/tlsSettings/xhttpSettings списком или строкой, и
         # `.get` на таком значении давал AttributeError (rc=1, пустой stdout).

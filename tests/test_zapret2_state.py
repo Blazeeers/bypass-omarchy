@@ -713,7 +713,7 @@ def _setup_world(tmp_path: Path) -> dict:
     sub.parent.mkdir(parents=True)
     sub.write_text(json.dumps({"configs": [{"outbounds": [{
         "protocol": "vless",
-        "settings": {"vnext": [{"address": "203.0.113.7"}]}}]}]}),
+        "settings": {"address": "203.0.113.7"}}]}]}),
         encoding="utf-8")
     db = tmp_path / "pacman-db"
     db.write_text("zapret2-bin 1.20-1\n", encoding="utf-8")

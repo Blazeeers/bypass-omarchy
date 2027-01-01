@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import shutil
 import stat
@@ -939,7 +940,7 @@ def test_setup_removes_own_backup_dir(tmp_path: Path):
     sub = home / ".cache" / "omavpn" / "sub.json"
     sub.parent.mkdir(parents=True)
     sub.write_text('{"configs":[{"outbounds":[{"protocol":"vless",'
-                   '"settings":{"vnext":[{"address":"203.0.113.7"}]}}]}]}\n',
+                   '"settings":{"address":"203.0.113.7"}}]}]}\n',
                    encoding="utf-8")
     (tmp_path / "ipset").mkdir()
     _stub(bindir, "id", "echo 0")
@@ -972,6 +973,36 @@ esac
     leftovers = list(tmp_path.glob("config.omavpn-backup.*"))
     assert leftovers == [], f"бэкап-каталог остался: {leftovers}"
 
+
+
+def _run_setup_python_block(tmp_path: Path, sub_json: str) -> str:
+    """Выполняет только python-блок исключений из zapret-setup.sh."""
+    script = (ZDIR / "zapret-setup.sh").read_text(encoding="utf-8")
+    marker = "python3 - \"$USER_HOME\" > \"$EXCL_NEW\" <<'PY'"
+    block = script.split(marker, 1)[1].split("\nPY\n", 1)[0]
+    home = tmp_path / "home"
+    cache = home / ".cache" / "omavpn"
+    cache.mkdir(parents=True)
+    (cache / "sub.json").write_text(sub_json, encoding="utf-8")
+    done = subprocess.run(["python3", "-c", block, str(home)],
+                          capture_output=True, text=True, timeout=10)
+    assert done.returncode == 0, done.stderr
+    return done.stdout
+
+
+def test_setup_server_exclusions_read_flat_and_legacy_settings(tmp_path: Path):
+    """Плоский settings (Xray 26.12.x), vnext и servers — адреса собираются."""
+    sub = {"configs": [{"outbounds": [
+        {"protocol": "vless",
+         "settings": {"address": "203.0.113.7", "port": 443}},
+        {"protocol": "trojan", "settings": {"servers": [
+            {"address": "203.0.113.8", "port": 443, "password": "x"}]}},
+        {"protocol": "vless", "settings": {"vnext": [
+            {"address": "203.0.113.9", "port": 443}]}},
+    ]}]}
+    out = _run_setup_python_block(tmp_path, json.dumps(sub))
+    assert set(out.split()) == {
+        "203.0.113.7/32", "203.0.113.8/32", "203.0.113.9/32"}
 
 
 # --- zapret2-strategy-install: апгрейд со старых немаркированных файлов ----

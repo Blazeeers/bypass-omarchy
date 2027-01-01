@@ -2458,6 +2458,114 @@ def _config(remarks: str, outbound: dict) -> dict:
     }
 
 
+# --- формат settings у proxy-outbound'ов ------------------------------------
+# Xray 26.12.x убрал вложенные settings.vnext (vless/vmess) и settings.servers
+# (trojan/shadowsocks/socks): поля соединения лежат прямо в settings
+# (address, port, id, ...). Старое ядро (26.11.9 и раньше) понимает только
+# вложенный вид. Парсеры отдают новый плоский вид, а build_xray приводит
+# outbound'ы к тому, что ждёт установленное ядро (подписка Happ может прийти
+# в любом из двух видов).
+FLAT_SETTINGS_SINCE = (26, 12)
+_VNEXT_USER_KEYS = {
+    "vless": ("id", "encryption", "flow"),
+    "vmess": ("id", "alterId", "security"),
+}
+_SERVERS_PROTOCOLS = ("trojan", "shadowsocks", "socks")
+_SETTINGS_PROTOCOLS = ("vless", "vmess", *_SERVERS_PROTOCOLS)
+_XRAY_VERSION_CACHE: dict[tuple[str, int, int], tuple[int, ...] | None] = {}
+# Формат, который подтвердил сам `xray -test` (после отката): важнее версии,
+# если конкретная сборка ядра разошлась с календарной нумерацией.
+_XRAY_FORMAT_OVERRIDE: str = ""
+
+
+def _xray_version() -> tuple[int, ...] | None:
+    """Версия установленного Xray кортежем ((26, 12, 31)); None — не узнать.
+
+    `xray version` печатает «Xray 26.12.31 (Xray, …)» — берём первую версию из
+    первой строки. CLI — самостоятельный файл и omavpn_core не импортирует,
+    поэтому разбор здесь свой (как в omavpn_core.updater._version_key);
+    результат кэшируется по (путь, mtime, размер), чтобы циклы probe/heal не
+    запускали `xray version` на каждую ноду.
+    """
+    path = XRAY_BIN
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    key = (str(path), st.st_mtime_ns, st.st_size)
+    if key in _XRAY_VERSION_CACHE:
+        return _XRAY_VERSION_CACHE[key]
+    version: tuple[int, ...] | None = None
+    try:
+        done = subprocess.run([str(path), "version"], capture_output=True,
+                              text=True, timeout=5)
+        first = ((done.stdout or done.stderr or "").splitlines() or [""])[0]
+        match = re.search(r"\d+(?:\.\d+)+", first)
+        if match:
+            version = tuple(int(part) for part in match.group(0).split("."))
+    except (OSError, subprocess.SubprocessError, ValueError):
+        version = None
+    _XRAY_VERSION_CACHE[key] = version
+    return version
+
+
+def _xray_settings_format() -> str:
+    """'flat' или 'legacy' — в каком виде отдавать settings ядру."""
+    if _XRAY_FORMAT_OVERRIDE:
+        return _XRAY_FORMAT_OVERRIDE
+    version = _xray_version()
+    if version is None:
+        return "flat"
+    return "flat" if version >= FLAT_SETTINGS_SINCE else "legacy"
+
+
+def _settings_to_flat(settings: dict) -> dict:
+    """Вложенные vnext/servers → плоский settings (первый сервер/пользователь)."""
+    for key in ("vnext", "servers"):
+        seq = settings.get(key)
+        if isinstance(seq, list) and seq and isinstance(seq[0], dict):
+            item = dict(seq[0])
+            users = item.pop("users", None)
+            flat = item
+            if isinstance(users, list) and users and isinstance(users[0], dict):
+                flat.update(users[0])
+            return flat
+    return dict(settings)
+
+
+def _settings_to_legacy(protocol: str, settings: dict) -> dict:
+    """Плоский settings → вложенный vnext/servers для старого ядра."""
+    if "vnext" in settings or "servers" in settings:
+        return dict(settings)
+    flat = dict(settings)
+    base = {key: flat.pop(key) for key in ("address", "port") if key in flat}
+    if protocol in _VNEXT_USER_KEYS:
+        keys = _VNEXT_USER_KEYS[protocol]
+        user = {key: flat.pop(key) for key in keys if key in flat}
+        user.update(flat)
+        return {"vnext": [{**base, "users": [user]}]}
+    if protocol == "socks" and ("user" in flat or "pass" in flat):
+        users = [{"user": flat.pop("user", ""), "pass": flat.pop("pass", "")}]
+        return {"servers": [{**base, **flat, "users": users}]}
+    return {"servers": [{**base, **flat}]}
+
+
+def _normalize_xray_settings(cfg: dict, fmt: str | None = None) -> None:
+    """Приводит settings всех proxy-outbound'ов конфига к формату `fmt`."""
+    fmt = fmt or _xray_settings_format()
+    for outbound in cfg.get("outbounds") or []:
+        if not isinstance(outbound, dict):
+            continue
+        protocol = str(outbound.get("protocol") or "")
+        settings = outbound.get("settings")
+        if protocol not in _SETTINGS_PROTOCOLS or not isinstance(settings, dict):
+            continue
+        if fmt == "flat":
+            outbound["settings"] = _settings_to_flat(settings)
+        else:
+            outbound["settings"] = _settings_to_legacy(protocol, settings)
+
+
 def _parse_vless(url: str) -> dict:
     u = urllib.parse.urlsplit(url)
     p = _qs(u.query)
@@ -2468,7 +2576,7 @@ def _parse_vless(url: str) -> dict:
         user["flow"] = p["flow"]
     out = {
         "tag": "proxy", "protocol": "vless",
-        "settings": {"vnext": [{"address": host, "port": port, "users": [user]}]},
+        "settings": {"address": host, "port": port, **user},
         "streamSettings": _stream_settings(p.get("type"), p.get("security"), p, host),
     }
     return _config(urllib.parse.unquote(u.fragment) or f"vless-{host}", out)
@@ -2481,8 +2589,8 @@ def _parse_trojan(url: str) -> dict:
     port = u.port or 443
     out = {
         "tag": "proxy", "protocol": "trojan",
-        "settings": {"servers": [{"address": host, "port": port,
-                                  "password": urllib.parse.unquote(u.username or "")}]},
+        "settings": {"address": host, "port": port,
+                     "password": urllib.parse.unquote(u.username or "")},
         "streamSettings": _stream_settings(p.get("type"), p.get("security") or "tls", p, host),
     }
     return _config(urllib.parse.unquote(u.fragment) or f"trojan-{host}", out)
@@ -2506,9 +2614,10 @@ def _parse_vmess(url: str) -> dict:
     }
     out = {
         "tag": "proxy", "protocol": "vmess",
-        "settings": {"vnext": [{"address": host, "port": port, "users": [
-            {"id": str(data.get("id") or ""), "alterId": int(data.get("aid") or 0),
-             "security": str(data.get("scy") or "auto")}]}]},
+        "settings": {"address": host, "port": port,
+                     "id": str(data.get("id") or ""),
+                     "alterId": int(data.get("aid") or 0),
+                     "security": str(data.get("scy") or "auto")},
         "streamSettings": _stream_settings(p["type"], "tls" if tls in ("tls", "true", "1") else "none", p, host),
     }
     return _config(str(data.get("ps") or f"vmess-{host}"), out)
@@ -2532,8 +2641,8 @@ def _parse_ss(url: str) -> dict:
     host, port = hostpart.rsplit(":", 1)
     out = {
         "tag": "proxy", "protocol": "shadowsocks",
-        "settings": {"servers": [{"address": host, "port": int(port),
-                                  "method": method, "password": password}]},
+        "settings": {"address": host, "port": int(port),
+                     "method": method, "password": password},
         "streamSettings": {"network": "tcp", "security": "none"},
     }
     return _config(name or f"ss-{host}", out)
@@ -2546,10 +2655,11 @@ def _parse_socks(url: str) -> dict:
     entry: dict = {"address": host, "port": port}
     user = urllib.parse.unquote(u.username or "")
     if user:
-        entry["users"] = [{"user": user, "pass": urllib.parse.unquote(u.password or "")}]
+        entry["user"] = user
+        entry["pass"] = urllib.parse.unquote(u.password or "")
     out = {
         "tag": "proxy", "protocol": "socks",
-        "settings": {"servers": [entry]},
+        "settings": entry,
         "streamSettings": {"network": "tcp", "security": "none"},
     }
     return _config(urllib.parse.unquote(u.fragment) or f"socks-{host}", out)
@@ -3446,6 +3556,10 @@ def node_meta(o: dict) -> tuple[str, str, str]:
             address = str(seq[0].get("address") or seq[0].get("server") or "")
             port = str(seq[0].get("port") or "")
             break
+    if not address:
+        # плоский settings (Xray 26.12.x и новый формат подписки/ссылок)
+        address = str(st.get("address") or "")
+        port = str(st.get("port") or "")
     stream = o.get("streamSettings", {}) or {}
     tls = stream.get("realitySettings", {}) or {}
     tls2 = stream.get("tlsSettings", {}) or {}
@@ -3834,6 +3948,9 @@ def build_xray(profile_index: int, node_index: int) -> dict:
     cfg["routing"] = routing
 
     cfg["log"] = {"loglevel": "warning", "error": str(XRAY_LOG), "access": "none"}
+    # Подписка может прийти со старым vnext/servers, а установленное ядро —
+    # требовать плоский settings (26.12.x) или наоборот (26.11.9 и раньше).
+    _normalize_xray_settings(cfg)
     return cfg
 
 
@@ -4696,6 +4813,80 @@ def validate(cmd: list, path: Path, timeout: float = 30.0,
     return ""
 
 
+_XRAY_ERROR_BANNER = re.compile(
+    r"^(?:Xray\s+\d|A unified platform for anti-censorship"
+    r"|[\d/]+\s+[\d:.]+\s+\[Info\])")
+
+
+def _xray_error_line(err: str) -> str:
+    """Осмысленная строка ошибки Xray без баннера и [Info]-логов запуска.
+
+    `xray run -test` печатает перед ошибкой версию, слоган и строку
+    «Reading config»: первая строка вывода — всегда «Xray 26.12.31 (…)», и
+    именно она раньше попадала в note «конфиг отклонён» вместо причины.
+    """
+    lines = [line.strip() for line in (err or "").splitlines() if line.strip()]
+    chosen = ""
+    for marker in ("Failed to start", "common/errors:"):
+        chosen = next((line for line in lines if marker in line), "")
+        if chosen:
+            break
+    if not chosen:
+        chosen = next((line for line in lines
+                       if not _XRAY_ERROR_BANNER.match(line)), "")
+    if not chosen:
+        chosen = lines[0] if lines else ""
+    if "common/errors:" in chosen and len(chosen) > 160:
+        # Путь к конфигу и цепочка infra/conf занимают пол-строки: оставляем
+        # «Failed to start» и саму причину после common/errors.
+        head, _, tail = chosen.partition("common/errors:")
+        prefix = "Failed to start: " if "Failed to start" in head else ""
+        chosen = f"{prefix}common/errors: {tail.strip()}"
+    return chosen
+
+
+def _is_settings_format_error(err: str) -> bool:
+    """Похоже ли, что ядро отвергло конфиг из-за вида settings outbound'ов."""
+    text = str(err or "")
+    return ("migrated to flat" in text
+            or "settings.vnext" in text
+            or "settings.servers" in text
+            or "failed to build outbound handler for protocol" in text)
+
+
+def _xray_test_with_format_fallback(cfg: dict, path: Path, timeout: float = 30.0,
+                                    env: dict | None = None) -> tuple[str, dict]:
+    """Пишет cfg в path и проверяет `xray -test`; при отказе по формату
+    settings пробует другой вид (плоский ↔ vnext/servers).
+
+    Возвращает (текст ошибки, конфиг). Ошибка пустая — проверка прошла, а
+    конфиг в файле совпадает с возвращённым. Если прошёл резервный вид,
+    выбор формата запоминается на процесс (`_XRAY_FORMAT_OVERRIDE`), чтобы
+    последующие build_xray сразу собирали рабочий вариант.
+    """
+    global _XRAY_FORMAT_OVERRIDE
+    current = _xray_settings_format()
+    other = "legacy" if current == "flat" else "flat"
+    save_json(path, cfg)
+    err = validate([str(XRAY_BIN), "run", "-c", str(path), "-test"], path,
+                   timeout=timeout, env=env)
+    if not err:
+        return "", cfg
+    if not _is_settings_format_error(err):
+        return err, cfg
+    alternate = copy.deepcopy(cfg)
+    _normalize_xray_settings(alternate, other)
+    save_json(path, alternate)
+    err2 = validate([str(XRAY_BIN), "run", "-c", str(path), "-test"], path,
+                    timeout=timeout, env=env)
+    if err2:
+        # Оставляем в файле исходный вариант: его ошибка понятнее пользователю.
+        save_json(path, cfg)
+        return err, cfg
+    _XRAY_FORMAT_OVERRIDE = other
+    return "", alternate
+
+
 def save_singbox_config(cfg: dict) -> str:
     """Пишет singbox.json, только если конфиг принимается `sing-box check`.
 
@@ -4726,14 +4917,12 @@ def save_xray_config(cfg: dict) -> str:
     # обязана оканчиваться на .json, иначе "Failed to get format".
     tmp = XRAY_CFG.with_name(XRAY_CFG.name + ".check.json")
     try:
-        save_json(tmp, cfg)
-        err = validate([str(XRAY_BIN), "run", "-c", str(tmp), "-test"], tmp,
-                       env=_xray_env())
+        err, saved = _xray_test_with_format_fallback(cfg, tmp, env=_xray_env())
     finally:
         tmp.unlink(missing_ok=True)
     if err:
-        return err
-    save_json(XRAY_CFG, cfg)
+        return _xray_error_line(err)
+    save_json(XRAY_CFG, saved)
     return ""
 
 
@@ -5726,15 +5915,13 @@ def _validate_choice(profile_index: int, node_index: int, mode: str, strict: boo
         profile_index = 0
     if XRAY_BIN.exists():
         path = STATE / "check-xray.json"
-        err = ""
         try:
-            save_json(path, build_xray(profile_index, node_index))
-            err = validate([str(XRAY_BIN), "run", "-c", str(path), "-test"], path,
-                           env=_xray_env())
+            err, _ = _xray_test_with_format_fallback(
+                build_xray(profile_index, node_index), path, env=_xray_env())
         finally:
             path.unlink(missing_ok=True)
         if err:
-            raise RuntimeError(f"конфиг Xray отклонён: {err}")
+            raise RuntimeError(f"конфиг Xray отклонён: {_xray_error_line(err)}")
     if mode == "tun" and SB_BIN.exists():
         # Резолвим direct_outside_tun.txt так же, как в on: проверочный конфиг
         # должен совпадать с рабочим. В «Максимуме» (final=proxy) — не резолвим.
@@ -6291,17 +6478,16 @@ def _probe_node_in(profile_index: int, node_index: int, probes: int, url: str,
                         "protocol": "socks",
                         "settings": {"udp": False, "auth": "noauth"}}]
     cfg["log"] = {"loglevel": "error", "error": str(log_path), "access": "none"}
-    save_json(cfg_path, cfg)
 
     if left() <= 1.0:
         result["note"] = "бюджет времени исчерпан — этот сервер не проверялся"
         result["secs"] = round(time.time() - started, 1)
         return result
 
-    err = validate([str(XRAY_BIN), "run", "-c", str(cfg_path), "-test"], cfg_path,
-                   timeout=min(30.0, left()), env=_xray_env())
+    err, _ = _xray_test_with_format_fallback(
+        cfg, cfg_path, timeout=min(30.0, left()), env=_xray_env())
     if err:
-        result["note"] = "конфиг отклонён: " + (err.splitlines() or [""])[0][:140]
+        result["note"] = "конфиг отклонён: " + _xray_error_line(err)[:300]
         result["secs"] = round(time.time() - started, 1)
         return result
 

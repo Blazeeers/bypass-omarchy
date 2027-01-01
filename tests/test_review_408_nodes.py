@@ -77,14 +77,16 @@ def _write_subscription(root: Path) -> None:
     configs = [
         {"remarks": "DE", "outbounds": [{
             "protocol": "vless", "tag": "de-1",
-            "settings": {"vnext": [{"address": "198.51.100.1", "port": 443}]},
+            # плоский settings (новый формат Xray 26.12.x)
+            "settings": {"address": "198.51.100.1", "port": 443},
         }]},
         {"remarks": "NL", "outbounds": [
             {
                 "protocol": "vless", "tag": "nl-1",
-                "settings": {"vnext": [{"address": "203.0.113.1", "port": 443}]},
+                "settings": {"address": "203.0.113.1", "port": 443},
             },
             {
+                # старый vnext тоже должен читаться
                 "protocol": "vless", "tag": "nl-2",
                 "settings": {"vnext": [{"address": "203.0.113.2", "port": 443}]},
             },

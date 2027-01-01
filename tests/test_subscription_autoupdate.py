@@ -47,7 +47,7 @@ def _node(tag: str, address: str = "203.0.113.7") -> dict:
     return {
         "tag": tag,
         "protocol": "vless",
-        "settings": {"vnext": [{"address": address, "port": 443}]},
+        "settings": {"address": address, "port": 443},
         "streamSettings": {},
     }
 

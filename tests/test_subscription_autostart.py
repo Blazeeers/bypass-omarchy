@@ -22,7 +22,7 @@ CONFIGS = [{
     "outbounds": [{
         "tag": "node-1",
         "protocol": "vless",
-        "settings": {"vnext": [{"address": "203.0.113.7", "port": 443}]},
+        "settings": {"address": "203.0.113.7", "port": 443},
         "streamSettings": {},
     }],
 }]

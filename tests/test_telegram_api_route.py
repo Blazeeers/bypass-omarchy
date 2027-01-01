@@ -79,9 +79,8 @@ def _xray_ok(cfg: dict, tmp_path: Path) -> None:
 
 def _node(tag: str, address: str = NODE_ADDRESS) -> dict:
     return {"tag": tag, "protocol": "vless",
-            "settings": {"vnext": [{"address": address, "port": 443,
-                                    "users": [{"id": NODE_UUID,
-                                               "encryption": "none"}]}]}}
+            "settings": {"address": address, "port": 443,
+                         "id": NODE_UUID, "encryption": "none"}}
 
 
 def _subscription(nodes=("node-a", "node-b"), *, routing=None, inbounds=None,

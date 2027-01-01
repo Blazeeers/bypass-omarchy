@@ -135,20 +135,27 @@ for cfg in configs or []:
         if out.get("protocol") not in PROXY:
             continue
         settings = out.get("settings", {}) or {}
+        items = []
         for key in ("vnext", "servers"):
-            for item in settings.get(key, []) or []:
-                addr = item.get("address") or item.get("server")
-                if not addr:
-                    continue
+            seq = settings.get(key)
+            if isinstance(seq, list):
+                items.extend(x for x in seq if isinstance(x, dict))
+        # Плоский settings (Xray 26.12.x): address/port лежат прямо в settings.
+        if settings.get("address"):
+            items.append(settings)
+        for item in items:
+            addr = item.get("address") or item.get("server")
+            if not addr:
+                continue
+            try:
+                ip = ipaddress.ip_address(addr)
+                ips.add(f"{ip}/{32 if ip.version == 4 else 128}")
+            except ValueError:
                 try:
-                    ip = ipaddress.ip_address(addr)
-                    ips.add(f"{ip}/{32 if ip.version == 4 else 128}")
-                except ValueError:
-                    try:
-                        for res in socket.getaddrinfo(addr, None, socket.AF_INET):
-                            ips.add(res[4][0] + "/32")
-                    except OSError:
-                        pass
+                    for res in socket.getaddrinfo(addr, None, socket.AF_INET):
+                        ips.add(res[4][0] + "/32")
+                except OSError:
+                    pass
 print("\n".join(sorted(ips)))
 PY
 EXCL_COUNT=$(grep -c . "$EXCL_NEW" 2>/dev/null || true)
