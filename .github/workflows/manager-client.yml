@@ -1,0 +1,35 @@
+name: Manager client
+on:
+  push:
+    branches: [rust-migration]
+  pull_request:
+    paths: ['manager/**']
+permissions:
+  contents: read
+jobs:
+  client:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: manager
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash -n install.sh
+      - run: cargo test
+      - run: cargo build --release
+      - run: |
+          env -u BYPASS_DATA_DIR target/release/omarchy-manager status | jq -e '.level == "unknown"'
+          mkdir -p mock
+          cat > mock/bypass-ctl <<'MOCK'
+          #!/bin/bash
+          case "$1" in
+            status) echo '{"health":{"status":"ok","session":{"state":"stopped"}}}' ;;
+            profiles) echo '{"config_rev":1,"profiles":[{"profile_id":"work"}]}' ;;
+            nodes) echo '{"config_rev":1,"catalog_rev":2,"nodes":[{"node_id":"demo"}]}' ;;
+            *) exit 5 ;;
+          esac
+          MOCK
+          chmod +x mock/bypass-ctl
+          export BYPASS_DATA_DIR="$PWD/mock" PATH="$PWD/mock:$PATH"
+          target/release/omarchy-manager details | jq -e '.level == "off" and .profiles.items[0].id == "work" and .nodes.catalog == "2"'
+          target/release/omarchy-manager start | jq -e '.error != null and .state == "stopped"'
