@@ -17,17 +17,11 @@ uuid=1773ad9f-99c4-4f59-a7a1-a960b9b471b4
 link(){ printf 'vless://%s@127.0.0.1:%s?encryption=none&security=none&type=tcp#%s\n' "$uuid" "$1" "$2"; }
 for i in {1..17}; do link "$((19100+i))" "node$i"; done >"$BYPASS_DATA_DIR/links"
 link 19101 second-name >>"$BYPASS_DATA_DIR/links"
-for i in 0 1 2; do
-  www="$BYPASS_DATA_DIR/www$i"
-  mkdir "$www"; echo "exit-$i" >"$www/probe"
-  bind=198.51.100.57
-  python3 -m http.server "$((19200+i))" --bind "$bind" --directory "$www" &
-  if (( i>0 )); then
-    cat >"$www.json" <<JSON
-{"inbounds":[{"listen":"127.0.0.1","port":$((19100+i)),"protocol":"vless","settings":{"clients":[{"id":"$uuid"}],"decryption":"none"}}],"outbounds":[{"protocol":"freedom","settings":{"redirect":"198.51.100.57:$((19200+i))"}}]}
-JSON
-    "$BYPASS_COMPONENTS/xray" run -c "$www.json" &
-  fi
+mkdir "$BYPASS_DATA_DIR/www0"
+echo exit-0 > "$BYPASS_DATA_DIR/www0/probe"
+python3 -m http.server 19200 --bind 198.51.100.57 --directory "$BYPASS_DATA_DIR/www0" &
+for i in 1 2; do
+  python3 vless-fixture.py "$((19100+i))" "exit-$i" "$uuid" &
 done
 bypass-manager serve -data-dir "$BYPASS_DATA_DIR" -components "$BYPASS_COMPONENTS" &
 sleep 1
@@ -55,7 +49,7 @@ for i in 1 2; do
     proxy=$(client status | jq -r .listen)
     echo "Before migration: $(curl --noproxy '' --max-time 6 --socks5-hostname "$proxy" -fsS "$url")"
     client stop | jq -e '.state=="stopped"'
-    if [[ -e "$BYPASS_DATA_DIR/routing/state.json" ]]; then echo 'Fresh core created routing/state.json'; fi
+    if [[ -e "$BYPASS_DATA_DIR/routing/state.json" ]]; then echo 'Fresh core created routing/state.json'; jq 'keys' "$BYPASS_DATA_DIR/routing/state.json" ; fi
   fi
   client start | tee /dev/stderr | jq -e '.state=="running" and .path=="verified"'
   client rules | jq -e '.capture=="existing_proxy" and .routing=="all"'
