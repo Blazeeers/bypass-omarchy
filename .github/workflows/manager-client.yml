@@ -33,3 +33,22 @@ jobs:
           export BYPASS_DATA_DIR="$PWD/mock" PATH="$PWD/mock:$PATH"
           target/release/omarchy-manager details | jq -e '.level == "off" and .profiles.items[0].id == "work" and .nodes.catalog == "2"'
           target/release/omarchy-manager start | jq -e '.error != null and .state == "stopped"'
+  integration:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: Blazeeers/bypass-manager
+          ref: 6595da3af6aa6e186c576d65ca0fd4967abcc564
+          path: core
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: core/go.mod
+          cache: false
+      - run: |
+          mkdir "$RUNNER_TEMP/bin"
+          cd core
+          go build -o "$RUNNER_TEMP/bin/" ./cmd/bypass-manager ./cmd/bypass-ctl ./cmd/bypass-import
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - run: bash manager/integration.sh
