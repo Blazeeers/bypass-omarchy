@@ -53,3 +53,10 @@ jobs:
           go build -o "$RUNNER_TEMP/bin/" ./cmd/bypass-manager ./cmd/bypass-ctl ./cmd/bypass-import
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - run: bash manager/integration.sh
+  quickshell:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - working-directory: manager
+        run: |
+          docker run --rm -v "$PWD:/src:ro" -w /src archlinux:base bash -ec 'pacman -Syu --noconfirm --needed quickshell qt6-declarative dbus ttf-dejavu > /tmp/install.log || { tail -30 /tmp/install.log; exit 1; }; bash ui-test.sh'

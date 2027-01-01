@@ -22,7 +22,7 @@ Panel {
   property string notice: ""
   function execute(name, args, input) {
     if (refreshing) return
-    category = (name.startsWith("runtime-") || name === "enable" || name === "disable") ? "modules" : name === "configure" ? "rules" : name
+    category = (name.startsWith("runtime-") || name.startsWith("module-") || name === "enable" || name === "disable") ? "modules" : name === "configure" ? "rules" : name === "refresh" ? "import" : name
     extra = ({})
     notice = ""
     inputBuffer = input || ""
@@ -43,6 +43,8 @@ Panel {
       onStreamFinished: {
         try {
           root.extra = JSON.parse(text)
+          if (!root.extra.error && (root.extra.subscription || root.category === "schedule" || root.category === "forget"))
+            root.snap = Object.assign({}, root.snap, {subscription:root.extra.subscription || root.extra})
           root.notice = root.extra.error || (root.category === "import" ?
               "Импортировано узлов: " + root.extra.count + ". Выберите сервер." : "")
         } catch (e) { root.notice = "Не получен ответ клиента" }

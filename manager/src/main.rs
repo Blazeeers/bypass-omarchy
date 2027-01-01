@@ -113,6 +113,7 @@ fn run(action: &str) -> Result<Value> {
     let mut view = snapshot(&call("status", None, &[])?)?;
     if action != "status" {
         view["subscription"]=subscription::info();
+        view["tunAvailable"]=json!(env::var_os("BYPASS_DATA_DIR").map(std::path::PathBuf::from).is_some_and(|p|p.join("../tun-service").is_file()) && std::path::Path::new("/dev/net/tun").exists());
         for name in ["profiles", "nodes"] {
             view[name] = catalog(name).unwrap_or_else(|e| json!({"error":e}));
         }

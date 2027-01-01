@@ -8,6 +8,15 @@ Flickable {
     required property var host
     property bool expanded: false
     property int tab: 0
+    property string focusNode: "session"
+    readonly property bool degraded: dataView.state === "degraded"
+    readonly property var sub: dataView.subscription || ({})
+    function caption(id) {
+        return ({"session":"Сеанс","executor":"Движок","http_path":"Проверка HTTP"})[id] || id
+    }
+    function metric(n) {
+        return ({"running":"работает","ready":"готов","verified":"путь проверен","inactive":"не активен","stopped":"остановлен","unknown":"нет данных","degraded":"есть сбой"})[n] || n || "—"
+    }
     signal expand()
     readonly property var dataView: host.snap
     readonly property bool live: dataView.state === "running"
@@ -129,9 +138,9 @@ Flickable {
             Chip {
                 width: (parent.width - parent.spacing) / 2
                 filled: true
-                enabled: !board.host.refreshing && (board.live || board.dataView.state === "stopped")
-                text: board.live ? "Остановить" : "Запустить"
-                onClicked: board.host.request(board.live ? "stop" : "start")
+                enabled: !board.host.refreshing && (board.live || board.degraded || board.dataView.state === "stopped")
+                text: board.degraded ? "Остановить после сбоя" : board.live ? "Остановить" : "Запустить"
+                onClicked: board.host.request(board.live || board.degraded ? "stop" : "start")
             }
             Chip {
                 width: (parent.width - parent.spacing) / 2
@@ -198,25 +207,41 @@ Flickable {
                 wrapMode: Text.Wrap
                 elide: Text.ElideNone
             }
+            Label {
+                text: "ПУТЬ СОЕДИНЕНИЯ    /    " + (board.dataView.graph?.generation ?? "—")
+                font.letterSpacing: 1.1
+                font.pixelSize: Style.space(11)
+                opacity: 0.8
+            }
             Repeater {
                 model: board.dataView.graph?.edges || []
                 Row {
+                    id: edge
                     required property var modelData
                     width: stack.width
                     spacing: Style.space(4)
                     Repeater {
-                        model: [parent.modelData.from,"→",parent.modelData.to]
-                        Label {
+                        model: [edge.modelData.from,"→",edge.modelData.to]
+                        Chip {
                             required property string modelData
                             width: modelData === "→" ? Style.space(30) : (stack.width - Style.space(38))/2
-                            horizontalAlignment: Text.AlignHCenter
-                            text: {
-                                const node = (board.dataView.graph?.nodes || []).find(n => n.id === modelData)
-                                return modelData + (node ? "  ·  " + node.state : "")
-                            }
-                            color: board.accent
+                            text: board.caption(modelData)
+                            enabled: modelData !== "→"
+                            filled: board.focusNode === modelData
+                            onClicked: board.focusNode = modelData
                         }
                     }
+                }
+            }
+            Label {
+                width: stack.width
+                wrapMode: Text.Wrap
+                elide: Text.ElideNone
+                text: {
+                    const node = (board.dataView.graph?.nodes || []).find(n => n.id === board.focusNode)
+                    const detail = board.focusNode === "executor" ? [board.dataView.engine,board.dataView.listen].filter(Boolean).join("   ")
+                        : board.focusNode === "http_path" ? (board.dataView.path || "") : ""
+                    return board.caption(board.focusNode) + "   ·   " + board.metric(node?.state) + "    " + detail
                 }
             }
             Chip {
@@ -230,6 +255,29 @@ Flickable {
             width: stack.width
             spacing: Style.space(8)
             visible: board.expanded && board.tab === 3
+            Label { text: "Захват трафика   /   " + (board.info.capture || "—") }
+            Row {
+                spacing: Style.space(6)
+                Repeater {
+                    model: ["SOCKS5","TUN · правила","TUN · всё"]
+                    Chip {
+                        required property int index
+                        required property string modelData
+                        width: (stack.width - Style.space(12))/3
+                        text: modelData
+                        enabled: board.dataView.state === "stopped" && !board.host.refreshing && (index === 0 || board.dataView.tunAvailable === true)
+                        filled: board.info.capture === ["existing_proxy","tun_split","tun_full"][index]
+                        onClicked: board.host.execute("configure",["capture",["existing_proxy","tun_split","tun_full"][index]])
+                    }
+                }
+            }
+            Label {
+                width: stack.width
+                wrapMode: Text.Wrap
+                elide: Text.ElideNone
+                visible: !board.dataView.tunAvailable
+                text: "Для TUN нужен подготовленный Linux-демон и /dev/net/tun."
+            }
             Label { text: "Автоматизация   /   " + (board.info.mode || "—") }
             Row {
                 spacing: Style.space(6)
@@ -267,6 +315,28 @@ Flickable {
                 enabled: !board.host.refreshing && !!titleField.text && !!domains.text
                 onClicked: board.host.execute("configure",[titleField.text,domains.text,route.currentText])
             }
+        }
+        Column {
+            visible: board.expanded && board.tab === 4
+            spacing: Style.space(6)
+            width: stack.width
+            C.ComboBox { id: packageId; width: stack.width; model: ["zapret2","tg-ws-proxy"] }
+            C.TextField { id: kit; width: stack.width; placeholderText: "Путь к подписанному пакету или ID отката" }
+            Row {
+                spacing: Style.space(8)
+                Repeater {
+                    model: ["Установить пакет","Откатить"]
+                    Chip {
+                        required property int index
+                        required property string modelData
+                        width: (stack.width - Style.space(8))/2
+                        enabled: !board.host.refreshing && (index === 0 ? kit.text.startsWith("/") : !!kit.text && !kit.text.startsWith("/"))
+                        text: modelData
+                        onClicked: board.host.execute(index === 0 ? "module-install" : "module-rollback",[packageId.currentText,kit.text.trim()])
+                    }
+                }
+            }
+            Label { width: stack.width; visible: !!board.info.transaction; text: "ID операции   " + (board.info.transaction || "") }
         }
         Label {
             visible: board.expanded && board.tab >= 4 && board.tab <= 6
@@ -339,6 +409,12 @@ Flickable {
             }
             C.TextField { id: probe; width: stack.width; placeholderText: "HTTPS-адрес для проверки соединения" }
             C.CheckBox {
+                id: remember
+                visible: kind.currentIndex !== 0
+                text: "Сохранить URL и обновлять раз в сутки"
+                palette.windowText: board.ink
+            }
+            C.CheckBox {
                 id: confirm
                 text: "Заменить текущий каталог узлов"
                 palette.windowText: board.ink
@@ -349,8 +425,44 @@ Flickable {
                 filled: true
                 enabled: !board.host.refreshing && board.dataView.state === "stopped" && confirm.checked && (kind.currentIndex === 2 || !!source.text.trim()) && probe.text.startsWith("https://")
                 onClicked: {
-                    board.host.execute("import",[["links","subscription","legacy"][kind.currentIndex],probe.text.trim()],kind.currentIndex === 2 ? "" : source.text.trim())
+                    board.host.execute("import",[["links","subscription","legacy"][kind.currentIndex],probe.text.trim(),remember.checked && kind.currentIndex !== 0 ? "remember" : "once"],kind.currentIndex === 2 ? "" : source.text.trim())
                     board.clearInput()
+                }
+            }
+            Column {
+                width: stack.width
+                spacing: Style.space(6)
+                visible: board.sub.saved === true
+                Label {
+                    width: stack.width
+                    text: (board.sub.failed ? "Последняя попытка не удалась" : "Обновлено " + new Date(board.sub.updated * 1000).toLocaleString()) +
+                        (board.sub.hours ? "   ·   " + board.sub.hours + " ч" : "   ·   вручную")
+                }
+                Row {
+                    spacing: Style.space(6)
+                    Repeater {
+                        model: [0,6,12,24,48]
+                        Chip {
+                            required property int modelData
+                            width: (stack.width - Style.space(24))/5
+                            text: modelData ? modelData + " ч" : "Выкл."
+                            filled: board.sub.hours === modelData
+                            enabled: !board.host.refreshing
+                            onClicked: board.host.execute("schedule",[String(modelData)])
+                        }
+                    }
+                }
+                Chip {
+                    width: stack.width
+                    enabled: !board.host.refreshing && board.dataView.state === "stopped"
+                    text: "Обновить подписку сейчас"
+                    onClicked: board.host.execute("refresh")
+                }
+                Chip {
+                    width: stack.width
+                    enabled: !board.host.refreshing
+                    text: "Забыть URL, оставить серверы"
+                    onClicked: board.host.execute("forget")
                 }
             }
         }
