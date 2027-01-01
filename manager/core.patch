@@ -292,6 +292,18 @@ index 0000000..56a2021
 +	}
 +	return false
 +}
+diff --git a/cmd/bypass-manager/omarchy_caps_other.go b/cmd/bypass-manager/omarchy_caps_other.go
+new file mode 100644
+index 0000000..c4af82f
+--- /dev/null
++++ b/cmd/bypass-manager/omarchy_caps_other.go
+@@ -0,0 +1,6 @@
++//go:build !linux
++
++package main
++
++// Linux network capabilities cannot authorize TUN access on other platforms.
++func omarchyNetworkCaps() bool { return false }
 diff --git a/cmd/bypass-manager/omarchy_dns_linux_test.go b/cmd/bypass-manager/omarchy_dns_linux_test.go
 new file mode 100644
 index 0000000..169b121

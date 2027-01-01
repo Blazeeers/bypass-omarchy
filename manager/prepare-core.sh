@@ -3,7 +3,7 @@ set -euo pipefail
 patch_dir=$(cd "$(dirname "$0")" && pwd)
 cd "${1:?core source directory}"
 [[ $(git rev-parse HEAD) == 6595da3af6aa6e186c576d65ca0fd4967abcc564 ]]
-# Local bypass-manager commit 8bb7e5454152f1cf4aa81dfb4be67aca9e6a26b5
+# Local bypass-manager commit 97ffb5f0fbb3bb255d5cccf3ee3a26136aa6eaf0
 git apply "$patch_dir/core.patch"
 
 # Keep stable endpoint IDs. Only equal serialized Xray outbounds are aliases.
