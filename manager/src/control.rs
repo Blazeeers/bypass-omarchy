@@ -1,0 +1,135 @@
+use super::*;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::PathBuf;
+
+fn token() -> Result<String> {
+    fs::read_to_string("/proc/sys/kernel/random/uuid").map(|x| x.trim().to_owned()).map_err(|_| "Нет ID")
+}
+
+fn patch(v: Value, rev: u64) -> Result<Value> {
+    let file = PathBuf::from(env::var_os("BYPASS_DATA_DIR").ok_or("Нет каталога")?).join(token()?);
+    let mut out = fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(&file).map_err(|_| "Нет доступа к профилю")?;
+    let result = serde_json::to_writer(&mut out,&v).map_err(|_| "Ошибка записи")
+        .and_then(|_| call("set",Some(rev),&["-patch-file".into(),file.to_string_lossy().into_owned()]));
+    let _ = fs::remove_file(file);
+    result
+}
+
+fn revision(v: &Value) -> Result<u64> {
+    v["config_rev"].as_u64().ok_or("Нет ревизии")
+}
+
+pub fn configure(args: &[String]) -> Result<Value> {
+    let settings = call("settings",None,&["-keys".into(),"routing_profiles,routing_active,automation".into()])?;
+    let rev = revision(&settings)?;
+    let mut profiles = settings["settings"]["routing_profiles"].clone();
+    if profiles.is_null() { profiles = json!({}); }
+    let map = profiles.as_object_mut().ok_or("Некорректные профили")?;
+    match args {
+        [mode] if ["manual","profile","automatic"].contains(&mode.as_str()) =>
+            patch(json!({"automation":{"version":1,"preset":mode}}),rev),
+        [key] if key.is_empty() || map.contains_key(key) => patch(json!({"routing_active":key}),rev),
+        [name, domain, path] => {
+            if !["vpn","auto","direct","zapret","tgws"].contains(&path.as_str())
+                || name.is_empty() || name.len()>64 || !name.bytes().all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
+                || map.contains_key(name) || ["manual","profile","automatic"].contains(&name.as_str()) {
+                return Err("Нужно новое имя латиницей без пробелов");
+            }
+            let domains:Vec<_> = domain.split(',').map(str::trim).collect();
+            if domains.iter().any(|s| s.is_empty() || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))) {
+                return Err("Укажите домены через запятую, без https://");
+            }
+            map.insert(name.clone(),json!({"name":name,"rules":[{"domains":domains,"path":path}]}));
+            patch(json!({"routing_profiles":profiles,"routing_active":name}),rev)
+        }
+        _=> Err("Профиль не найден"),
+    }
+}
+
+pub fn query(action:&str,args:&[String])->Result<Value>{
+    let mut cmd = Command::new("bypass-ctl");
+    match action {
+        "modules"|"runtime-start"|"runtime-stop"|"runtime-restart" => {
+            cmd.args(["modules",if action=="modules" {"runtime-status"} else {action}]);
+        }
+        "history"=>{cmd.args(["quality","history"]);}
+        "flows"=>{cmd.args(["connections","list"]);}
+        "rules"=>{
+            let s=call("settings",None,&["-keys".into(),"routing_profiles,routing_active,automation".into()])?;
+            let names:Vec<_>=s["settings"]["routing_profiles"].as_object().into_iter().flat_map(|m|m.keys()).collect();
+            return Ok(json!({"names":names,"active":s["settings"]["routing_active"],"mode":s["automation"]["preset"]}));
+        }
+        _=>return Err("Нет команды")
+    }
+    cmd.arg("-data-dir").arg(env::var_os("BYPASS_DATA_DIR").ok_or("Нет каталога")?);
+    if action.starts_with("runtime-") {
+        let id=args.first().filter(|id| !id.is_empty() && !id.starts_with('-')).ok_or("Нет модуля")?;
+        cmd.arg(id);
+    }
+    let output=cmd.output().map_err(|_|"Нет bypass-ctl")?;
+    if !output.status.success(){return Err("Ядро не выполнило команду");}
+    if action.starts_with("runtime-"){return query("modules",&[]);}
+    let data:Value=serde_json::from_slice(&output.stdout).map_err(|_|"Нет ответа")?;
+    let (field,keys):(&str,&[&str])=match action{
+        "history"=>("samples",&["node","window_start_ms","rx_bps","tx_bps"]),
+        "flows"=>("connections",&["target","upstream","rx_bytes","tx_bytes","protocol"]),
+        _=>("modules",&["module_id","id","state","status","running"]),
+    };
+    let rows=data[field].as_array().or_else(||data["items"].as_array()).or_else(||data.as_array()).ok_or("Нет списка от ядра")?;
+    let items:Vec<_>=rows.iter().take(100).map(|row|{
+        let mut item=json!({});
+        for &key in keys {
+            if !row[key].is_object() && !row[key].is_array(){item[key]=row[key].clone();}
+        }
+        item
+    }).collect();
+    Ok(json!({"items":items}))
+}
+
+pub fn import(args:&[String])->Result<Value>{
+    use std::process::Stdio;
+    let components=PathBuf::from(env::var_os("BYPASS_COMPONENTS").ok_or("Нет каталога компонентов")?);
+    let _lock=fs::File::open(&components).map_err(|_|"Нет компонентов")?;
+    _lock.try_lock().map_err(|_|"Импорт уже идёт")?;
+    let probe=args.get(1).filter(|s|s.starts_with("https://") && !s.contains('@')).ok_or("Нужен HTTPS-адрес проверки")?;
+    let before=call("nodes",None,&[])?;
+    let rev=revision(&before)?;
+    let n=before["catalog_rev"].as_u64().and_then(|x|x.checked_add(1)).ok_or("Нет ревизии каталога")?;
+    let dir=components.join(format!("import-{}",token()?));
+    let mut cmd=Command::new("bypass-import");
+    match args.first().map(String::as_str) {
+        Some("links")=>{},
+        Some("subscription")=>{cmd.arg("-fetch");},
+        _=>return Err("Неверный источник")
+    }
+    let out=cmd.arg("-out").arg(&dir).arg("-rev").arg(n.to_string()).arg("-probe").arg(probe)
+        .stdin(Stdio::inherit()).output().map_err(|_|"Не найден bypass-import")?;
+    if !out.status.success(){return Err("Проверьте ссылки и адрес проверки");}
+    if call("status",None,&[])?["health"]["session"]["state"]!="stopped" {
+        return Err("Сначала остановите сеанс");
+    }
+    let target=components.join("nodes.json");
+    let backup=dir.join("previous.json");
+    if target.try_exists().map_err(|_|"Нет доступа к узлам")? {
+        fs::hard_link(&target,&backup).map_err(|_|"Не удалось сохранить предыдущие узлы")?;
+    }
+    let submitted=call("catalog",Some(rev),&["-source".into(),dir.join("catalog.json").to_string_lossy().into_owned()])?;
+    let job=submitted["job_id"].as_str().ok_or("Не получен ID задания")?;
+    for _ in 0..50 {
+        let v=call("job",None,&["-job-id".into(),job.to_string()])?;
+        if matches!(v["state"].as_str(),Some("failed"|"cancelled"|"canceled")){return Err("Ядро отклонило каталог");}
+        let current=call("nodes",None,&[])?;
+        if current["catalog_rev"]==n {
+            let candidate:Value=serde_json::from_slice(&fs::read(dir.join("catalog.json")).map_err(|_|"Ошибка чтения")?).map_err(|_|"Ошибка каталога")?;
+            let ids=|x:&Value|->Vec<String>{x["nodes"].as_array().into_iter().flatten().filter_map(|row|row["id"].as_str().map(str::to_owned)).collect()};
+            let mut actual=ids(&current);
+            let mut expected=ids(&candidate);
+            actual.sort();expected.sort();
+            if actual.is_empty() || actual!=expected {return Err("Каталог изменён другим клиентом");}
+            fs::rename(dir.join("nodes.json"),target).map_err(|_|"Каталог обновлён, требуется восстановить nodes.json из import-*")?;
+            return Ok(json!({"count":actual.len()}));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    Err("Результат импорта неизвестен. Проверьте каталог перед запуском")
+}

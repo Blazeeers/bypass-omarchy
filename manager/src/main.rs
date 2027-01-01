@@ -1,3 +1,4 @@
+mod control;
 use serde_json::{json, Value};
 use std::{env, fs, process::Command};
 
@@ -32,7 +33,7 @@ fn snapshot(v: &Value) -> Result<Value> {
         "stopped" if h["status"] == "ok" => "off",
         _ => "degraded",
     };
-    Ok(json!({"level":level,"state":state,"storage":r["storage"].as_bool(),
+    Ok(json!({"level":level,"graph":h["graph"],"state":state,"storage":r["storage"].as_bool(),
         "worker":r["worker"].as_bool(),"config":r["config"].as_bool(),
         "session":r["session"].as_bool()}))
 }
@@ -62,10 +63,10 @@ fn run(action: &str) -> Result<Value> {
     let mut message = None;
     match action {
         "status" | "details" => {}
-        "start" | "stop" => {
+        "start" | "stop" | "restart" => {
             let (before, after) = if action == "start" {
                 ("stopped", "running")
-            } else {
+            } else if action == "restart" { ("running","running") } else {
                 ("running", "stopped")
             };
             let nodes = call("nodes", None, &[])?;
@@ -112,7 +113,13 @@ fn run(action: &str) -> Result<Value> {
 
 fn main() {
     let action = env::args().nth(1).unwrap_or_else(|| "status".into());
-    let view = run(&action).unwrap_or_else(|e| json!({"level":"unknown","error":e}));
+    let args:Vec<_>=env::args().skip(2).collect();
+    let view = match action.as_str() {
+        "import"=>control::import(&args),
+        "configure"=>control::configure(&args).and_then(|_|control::query("rules",&[])),
+        "rules"|"modules"|"runtime-start"|"runtime-stop"|"runtime-restart"|"flows"|"history"=>control::query(&action,&args),
+        _=>run(&action)
+    }.unwrap_or_else(|e| json!({"level":"unknown","error":e}));
     println!("{}", view);
 }
 
