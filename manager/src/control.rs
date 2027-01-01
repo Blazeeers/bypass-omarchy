@@ -20,12 +20,17 @@ fn revision(v: &Value) -> Result<u64> {
 }
 
 pub fn configure(args: &[String]) -> Result<Value> {
-    let settings = call("settings",None,&["-keys".into(),"routing_profiles,routing_active,automation".into()])?;
+    let settings = call("settings",None,&["-keys".into(),"routing_profiles,routing_active,automation,capture_mode,routing_mode".into()])?;
     let rev = revision(&settings)?;
     let mut profiles = settings["settings"]["routing_profiles"].clone();
     if profiles.is_null() { profiles = json!({}); }
     let map = profiles.as_object_mut().ok_or("Некорректные профили")?;
     match args {
+        [key,value] if key=="capture" && ["existing_proxy","tun_split","tun_full"].contains(&value.as_str())=>{
+            if call("status",None,&[])?["health"]["session"]["state"]!="stopped"{return Err("Остановите сеанс перед сменой захвата");}
+            let mode=if value=="tun_full"{"all"}else{"blocked"};
+            patch(json!({"capture_mode":value,"routing_mode":mode}),rev)
+        }
         [mode] if ["manual","profile","automatic"].contains(&mode.as_str()) =>
             patch(json!({"automation":{"version":1,"preset":mode}}),rev),
         [key] if key.is_empty() || map.contains_key(key) => patch(json!({"routing_active":key}),rev),
@@ -55,9 +60,9 @@ pub fn query(action:&str,args:&[String])->Result<Value>{
         "history"=>{cmd.args(["quality","history"]);}
         "flows"=>{cmd.args(["connections","list"]);}
         "rules"=>{
-            let s=call("settings",None,&["-keys".into(),"routing_profiles,routing_active,automation".into()])?;
+            let s=call("settings",None,&["-keys".into(),"routing_profiles,routing_active,automation,capture_mode,routing_mode".into()])?;
             let names:Vec<_>=s["settings"]["routing_profiles"].as_object().into_iter().flat_map(|m|m.keys()).collect();
-            return Ok(json!({"names":names,"active":s["settings"]["routing_active"],"mode":s["automation"]["preset"]}));
+            return Ok(json!({"capture":s["settings"]["capture_mode"],"names":names,"active":s["settings"]["routing_active"],"mode":s["automation"]["preset"]}));
         }
         _=>return Err("Нет команды")
     }
@@ -86,11 +91,9 @@ pub fn query(action:&str,args:&[String])->Result<Value>{
     Ok(json!({"items":items}))
 }
 
-pub fn import(args:&[String])->Result<Value>{
+pub fn import(args:&[String],input:&str,refresh:bool)->Result<Value>{
     use std::process::Stdio;
     let components=PathBuf::from(env::var_os("BYPASS_COMPONENTS").ok_or("Нет каталога компонентов")?);
-    let _lock=fs::File::open(&components).map_err(|_|"Нет компонентов")?;
-    _lock.try_lock().map_err(|_|"Импорт уже идёт")?;
     let probe=args.get(1).filter(|s|s.starts_with("https://") && !s.contains('@')).ok_or("Нужен HTTPS-адрес проверки")?;
     let before=call("nodes",None,&[])?;
     let rev=revision(&before)?;
@@ -102,13 +105,30 @@ pub fn import(args:&[String])->Result<Value>{
         Some("subscription")=>{cmd.arg("-fetch");},
         _=>return Err("Неверный источник")
     }
-    let out=cmd.arg("-out").arg(&dir).arg("-rev").arg(n.to_string()).arg("-probe").arg(probe)
-        .stdin(Stdio::inherit()).output().map_err(|_|"Не найден bypass-import")?;
+    let mut child=cmd.arg("-out").arg(&dir).arg("-rev").arg(n.to_string()).arg("-probe").arg(probe)
+        .stdin(if input.is_empty(){Stdio::inherit()}else{Stdio::piped()})
+        .stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|_|"Не найден bypass-import")?;
+    if let Some(mut pipe)=child.stdin.take(){
+        use std::io::Write;
+        if pipe.write_all(input.as_bytes()).is_err(){let _=child.wait();return Err("Ошибка передачи подписки");}
+    }
+    let out=child.wait_with_output().map_err(|_|"Импорт прерван")?;
     if !out.status.success(){return Err("Проверьте ссылки и адрес проверки");}
     if call("status",None,&[])?["health"]["session"]["state"]!="stopped" {
         return Err("Сначала остановите сеанс");
     }
     let target=components.join("nodes.json");
+    if refresh {
+        let new_bytes=fs::read(dir.join("nodes.json")).map_err(|_|"Нет новых узлов")?;
+        let updated:Value=serde_json::from_slice(&new_bytes).map_err(|_|"Некорректные узлы")?;
+        if let Some(active)=before["active_node"].as_str(){
+            if updated.get(active).is_none(){let _=fs::remove_dir_all(&dir);return Err("Выбранный сервер исчез. Требуется ручной импорт");}
+        }
+        if fs::read(&target).ok().as_ref()==Some(&new_bytes){
+            let _=fs::remove_dir_all(&dir);
+            return Ok(json!({"count":updated.as_object().map(|m|m.len()),"unchanged":true}));
+        }
+    }
     let backup=dir.join("previous.json");
     if target.try_exists().map_err(|_|"Нет доступа к узлам")? {
         fs::hard_link(&target,&backup).map_err(|_|"Не удалось сохранить предыдущие узлы")?;
@@ -132,4 +152,25 @@ pub fn import(args:&[String])->Result<Value>{
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
     Err("Результат импорта неизвестен. Проверьте каталог перед запуском")
+}
+
+pub fn package(action:&str,args:&[String])->Result<Value>{
+    let [id,source]=args else{return Err("Укажите модуль и источник");};
+    if !["zapret2","tg-ws-proxy"].contains(&id.as_str()){return Err("Неизвестный модуль");}
+    let operation=if action=="module-install"{
+        let path=PathBuf::from(source);
+        if !path.is_absolute() || !path.is_dir(){return Err("Нужен абсолютный путь к каталогу пакета");}
+        "apply"
+    }else{
+        if source.is_empty() || source.starts_with('-'){return Err("Нет ID транзакции");}
+        "rollback"
+    };
+    let output=Command::new("bypass-ctl").args(["modules",operation,"-data-dir"])
+        .arg(env::var_os("BYPASS_DATA_DIR").ok_or("Нет профиля")?).arg(id).arg(source).arg(token()?)
+        .output().map_err(|_|"Нет bypass-ctl")?;
+    if !output.status.success(){return Err("Ядро отказало. Проверьте пакет, подпись и журнал");}
+    let result:Value=serde_json::from_slice(&output.stdout).map_err(|_|"Сверьте состояние модуля")?;
+    let mut view=query("modules",&[])?;
+    view["transaction"]=result["transaction_id"].clone();
+    Ok(view)
 }

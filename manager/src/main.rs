@@ -1,3 +1,4 @@
+mod subscription;
 mod control;
 use serde_json::{json, Value};
 use std::{env, fs, process::Command};
@@ -69,6 +70,8 @@ fn run(action: &str) -> Result<Value> {
     match action {
         "status" | "details" => {}
         "start" | "stop" | "restart" => {
+            let lock=env::var_os("BYPASS_COMPONENTS").map(fs::File::open).transpose().map_err(|_|"Нет каталога компонентов")?;
+            if let Some(file)=lock.as_ref(){file.try_lock().map_err(|_|"Дождитесь завершения импорта")?;}
             let (before, after) = if action == "start" {
                 ("stopped", "running")
             } else if action == "restart" { ("running","running") } else {
@@ -76,7 +79,8 @@ fn run(action: &str) -> Result<Value> {
             };
             let nodes = call("nodes", None, &[])?;
             let rev = nodes["config_rev"].as_u64().ok_or("Нет ревизии настроек")?;
-            if snapshot(&call("status", None, &[])?)?["state"] != before {
+            let current=snapshot(&call("status", None, &[])?)?;
+            if current["state"] != before && !(action=="stop" && current["state"]=="degraded") {
                 return Err("Состояние изменилось");
             }
             let result = call(action, Some(rev), &[]);
@@ -108,6 +112,7 @@ fn run(action: &str) -> Result<Value> {
     }
     let mut view = snapshot(&call("status", None, &[])?)?;
     if action != "status" {
+        view["subscription"]=subscription::info();
         for name in ["profiles", "nodes"] {
             view[name] = catalog(name).unwrap_or_else(|e| json!({"error":e}));
         }
@@ -120,7 +125,8 @@ fn main() {
     let action = env::args().nth(1).unwrap_or_else(|| "status".into());
     let args:Vec<_>=env::args().skip(2).collect();
     let view = match action.as_str() {
-        "import"=>control::import(&args),
+        "import"|"refresh"|"tick"|"forget"|"schedule"=>subscription::run(&action,&args),
+        "module-install"|"module-rollback"=>control::package(&action,&args),
         "configure"=>control::configure(&args).and_then(|_|control::query("rules",&[])),
         "rules"|"modules"|"runtime-start"|"runtime-stop"|"runtime-restart"|"enable"|"disable"|"flows"|"history"=>control::query(&action,&args),
         _=>run(&action)

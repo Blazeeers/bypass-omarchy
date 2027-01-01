@@ -53,5 +53,8 @@ client configure home example.net vpn | jq -e '.error!=null'
 before=$(sha256sum "$BYPASS_COMPONENTS/nodes.json")
 printf 'invalid' | client import links https://example.org/ | jq -e '.error!=null'
 test "$before" = "$(sha256sum "$BYPASS_COMPONENTS/nodes.json")"
-grep -r -A14 'func checkFullTunnelAccess' ../core/cmd/bypass-manager || true
 sudo env PATH="$PATH" unshare --net bash tun-test.sh "$BYPASS_COMPONENTS"
+client module-install zapret2 "$BYPASS_DATA_DIR/www" | jq -e '.error!=null'
+client module-install tg-ws-proxy "$BYPASS_DATA_DIR/www" | jq -e '.error!=null'
+client tick | jq -e '.saved==false'
+printf 'http://invalid' | client import subscription https://example.org/ remember | jq -e '.error!=null'
