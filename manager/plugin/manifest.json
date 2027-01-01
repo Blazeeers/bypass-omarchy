@@ -1,0 +1,31 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.blazeeers.manager",
+  "name": "Bypass Manager",
+  "version": "0.1.0",
+  "author": "blazeeers",
+  "license": "MIT",
+  "description": "Сеанс, профили и серверы Bypass Manager",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "PanelV4.qml"
+  },
+  "barWidget": {
+    "displayName": "Обходы · Manager",
+    "description": "Сеанс, профили и серверы Bypass Manager",
+    "category": "System",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {},
+    "schema": [
+      {
+        "key": "quietBar",
+        "type": "boolean",
+        "label": "Тихая иконка",
+        "defaultValue": true
+      }
+    ]
+  }
+}
