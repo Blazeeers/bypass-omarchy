@@ -411,16 +411,23 @@ Flickable {
                 Row {
                     visible: board.tab === 4
                     spacing: Style.space(6)
-                    Repeater {
-                        model: ["Запустить","Остановить","Перезапустить"]
-                        Chip {
-                            required property int index
-                            required property string modelData
-                            text: modelData
-                            width: (stack.width - Style.space(12))/3
-                            enabled: !!row.moduleId && !board.host.refreshing
-                            onClicked: board.host.execute(["runtime-start","runtime-stop","runtime-restart"][index],[row.moduleId])
-                        }
+                    Chip {
+                        text: "Запустить"
+                        width: (stack.width - Style.space(12))/3
+                        enabled: !!row.moduleId && !board.host.refreshing
+                        onClicked: board.host.execute("runtime-start",[row.moduleId])
+                    }
+                    Chip {
+                        text: "Остановить"
+                        width: (stack.width - Style.space(12))/3
+                        enabled: !!row.moduleId && !board.host.refreshing
+                        onClicked: board.host.execute("runtime-stop",[row.moduleId])
+                    }
+                    Chip {
+                        text: "Перезапустить"
+                        width: (stack.width - Style.space(12))/3
+                        enabled: !!row.moduleId && !board.host.refreshing
+                        onClicked: board.host.execute("runtime-restart",[row.moduleId])
                     }
                 }
             }
