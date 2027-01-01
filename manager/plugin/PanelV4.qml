@@ -22,7 +22,7 @@ Panel {
   property string notice: ""
   function execute(name, args, input) {
     if (refreshing) return
-    category = name.startsWith("runtime-") ? "modules" : name === "configure" ? "rules" : name
+    category = (name.startsWith("runtime-") || name === "enable" || name === "disable") ? "modules" : name === "configure" ? "rules" : name
     extra = ({})
     notice = ""
     inputBuffer = input || ""

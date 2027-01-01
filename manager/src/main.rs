@@ -122,7 +122,7 @@ fn main() {
     let view = match action.as_str() {
         "import"=>control::import(&args),
         "configure"=>control::configure(&args).and_then(|_|control::query("rules",&[])),
-        "rules"|"modules"|"runtime-start"|"runtime-stop"|"runtime-restart"|"flows"|"history"=>control::query(&action,&args),
+        "rules"|"modules"|"runtime-start"|"runtime-stop"|"runtime-restart"|"enable"|"disable"|"flows"|"history"=>control::query(&action,&args),
         _=>run(&action)
     }.unwrap_or_else(|e| json!({"level":"unknown","error":e}));
     println!("{}", view);

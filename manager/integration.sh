@@ -16,6 +16,7 @@ ctl settings | jq 'keys'
 ctl modules runtime-status
 ctl quality history
 
+for script in *.sh; do bash -n "$script"; done
 cargo build
 client(){ target/debug/omarchy-manager "$@"; }
 client details | jq -e '.state=="stopped" and .graph.edges[0].from=="session"'

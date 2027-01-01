@@ -49,7 +49,7 @@ pub fn configure(args: &[String]) -> Result<Value> {
 pub fn query(action:&str,args:&[String])->Result<Value>{
     let mut cmd = Command::new("bypass-ctl");
     match action {
-        "modules"|"runtime-start"|"runtime-stop"|"runtime-restart" => {
+        "modules"|"enable"|"disable"|"runtime-start"|"runtime-stop"|"runtime-restart" => {
             cmd.args(["modules",if action=="modules" {"runtime-status"} else {action}]);
         }
         "history"=>{cmd.args(["quality","history"]);}
@@ -62,18 +62,18 @@ pub fn query(action:&str,args:&[String])->Result<Value>{
         _=>return Err("Нет команды")
     }
     cmd.arg("-data-dir").arg(env::var_os("BYPASS_DATA_DIR").ok_or("Нет каталога")?);
-    if action.starts_with("runtime-") {
+    if action.starts_with("runtime-") || matches!(action,"enable"|"disable") {
         let id=args.first().filter(|id| !id.is_empty() && !id.starts_with('-')).ok_or("Нет модуля")?;
         cmd.arg(id);
     }
     let output=cmd.output().map_err(|_|"Нет bypass-ctl")?;
     if !output.status.success(){return Err("Ядро не выполнило команду");}
-    if action.starts_with("runtime-"){return query("modules",&[]);}
+    if action.starts_with("runtime-") || matches!(action,"enable"|"disable"){return query("modules",&[]);}
     let data:Value=serde_json::from_slice(&output.stdout).map_err(|_|"Нет ответа")?;
     let (field,keys):(&str,&[&str])=match action{
         "history"=>("samples",&["node","window_start_ms","rx_bps","tx_bps"]),
         "flows"=>("connections",&["target","upstream","rx_bytes","tx_bytes","protocol"]),
-        _=>("modules",&["module_id","id","state","status","running"]),
+        _=>("modules",&["module_id","id","state","status","running","observed","enabled","installed"]),
     };
     let rows=data[field].as_array().or_else(||data["items"].as_array()).or_else(||data.as_array()).ok_or("Нет списка от ядра")?;
     let items:Vec<_>=rows.iter().take(100).map(|row|{

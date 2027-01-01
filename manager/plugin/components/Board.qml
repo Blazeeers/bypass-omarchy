@@ -275,7 +275,7 @@ Flickable {
         }
         Label {
             visible: board.expanded && board.tab >= 4 && board.tab <= 6 && !(board.info.items || []).length
-            text: board.host.refreshing ? "Запрашиваю данные…" : "Пока нет записей"
+            text: board.host.refreshing ? "Запрашиваю данные…" : board.tab === 4 ? "Нет зарегистрированных модулей" : "Пока нет записей"
         }
         Repeater {
             model: board.expanded && board.tab >= 4 && board.tab <= 6 ? board.info.items || [] : []
@@ -287,9 +287,16 @@ Flickable {
                 spacing: Style.space(6)
                 Label {
                     width: stack.width
-                    text: board.tab === 4 ? row.moduleId + "   ·   " + (row.modelData.state || row.modelData.status || "—")
+                    text: board.tab === 4 ? row.moduleId + "   ·   " + (row.modelData.observed || row.modelData.state || row.modelData.status || "—")
                         : board.tab === 5 ? row.modelData.target + " → " + row.modelData.upstream + "    ↓ " + (row.modelData.rx_bytes ?? "—") + "   ↑ " + (row.modelData.tx_bytes ?? "—")
                         : new Date(row.modelData.window_start_ms).toLocaleTimeString() + "    " + (row.modelData.node || "") + "    ↓ " + (row.modelData.rx_bps ?? "—") + "   ↑ " + (row.modelData.tx_bps ?? "—")
+                }
+                Chip {
+                    width: stack.width
+                    visible: board.tab === 4 && typeof row.modelData.enabled === "boolean"
+                    enabled: !!row.moduleId && !board.host.refreshing
+                    text: row.modelData.enabled ? "Запретить запуск модуля" : "Разрешить запуск модуля"
+                    onClicked: board.host.execute(row.modelData.enabled ? "disable" : "enable",[row.moduleId])
                 }
                 Row {
                     visible: board.tab === 4
