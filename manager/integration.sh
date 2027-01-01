@@ -40,5 +40,15 @@ jq -n --arg id "$id" '{($id):{engine:"xray",probe:"http://127.0.0.1:18429/probe"
 client configure manual | jq -e '.mode=="manual"'
 client start | tee /dev/stderr | jq -e '.state=="running"'
 ctl status | jq .health.executor
+client status | jq -e '.path=="verified" and .engine=="xray" and .tun==false and .listen'
+proxy=$(client status | jq -r .listen)
+curl --max-time 10 --noproxy "" --socks5-hostname "$proxy" -fsS http://127.0.0.1:18429/probe | grep -qx ok
 client restart | tee /dev/stderr | jq -e '.state=="running" and .error==null'
 client stop | tee /dev/stderr | jq -e '.state=="stopped" and .error==null'
+client select "$id" 0 0 | jq -e '.error != null'
+client configure second example.net direct | tee /dev/stderr | jq -e '.active=="second" and (.names|index("home")!=null)'
+client configure home | jq -e '.active=="home"'
+client configure home example.net vpn | jq -e '.error!=null'
+before=$(sha256sum "$BYPASS_COMPONENTS/nodes.json")
+printf 'invalid' | client import links https://example.org/ | jq -e '.error!=null'
+test "$before" = "$(sha256sum "$BYPASS_COMPONENTS/nodes.json")"

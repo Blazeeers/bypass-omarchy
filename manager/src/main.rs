@@ -27,13 +27,18 @@ fn snapshot(v: &Value) -> Result<Value> {
     let h = &v["health"];
     let r = &h["readiness"];
     let state = h["session"]["state"].as_str().ok_or("Нет состояния сеанса")?;
-    let ready = h["status"] == "ok" && r["session"] == true;
+    let executor = &h["executor"];
+    let ready = h["status"] == "ok" && r["session"] == true
+        && r["http_path"] != false && executor["path_stale"] != true;
     let level = match state {
         "running" if ready => "ok",
         "stopped" if h["status"] == "ok" => "off",
         _ => "degraded",
     };
-    Ok(json!({"level":level,"graph":h["graph"],"state":state,"storage":r["storage"].as_bool(),
+    Ok(json!({"level":level,"graph":h["graph"],
+        "listen":executor["listen"].as_str(),"engine":executor["engine"].as_str(),
+        "tun":executor["tun"].as_bool(),"protocol":executor["protocol"].as_str(),
+        "path":executor["path"].as_str(),"state":state,"storage":r["storage"].as_bool(),
         "worker":r["worker"].as_bool(),"config":r["config"].as_bool(),
         "session":r["session"].as_bool()}))
 }

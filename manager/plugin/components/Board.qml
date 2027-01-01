@@ -109,7 +109,7 @@ Flickable {
                 }
                 Label {
                     width: parent.width
-                    text: board.host.stale ? "Проверьте запуск ядра" : board.host.level === "degraded"
+                    text: board.host.stale ? "Проверьте запуск ядра" : board.live && board.dataView.listen && board.host.level === "ok" ? (board.dataView.protocol || "") + "  " + board.dataView.listen : board.host.level === "degraded"
                         ? "Проверьте диагностику" : "Ядро готово"
                     opacity: 0.74
                 }
@@ -183,13 +183,21 @@ Flickable {
             visible: board.expanded && text.length > 0
             wrapMode: Text.Wrap
             elide: Text.ElideNone
-            text: board.host.notice
+            text: board.host.notice || (board.host.refreshing && board.host.category === "import" && board.tab === 7 && !board.host.extra.count ? "Подождите…" : "")
             color: board.accent
         }
         Column {
             width: stack.width
             visible: board.expanded && board.tab === 0
             spacing: Style.space(8)
+            Label {
+                width: stack.width
+                visible: board.live
+                text: board.dataView.tun === true ? "TUN активен" : board.dataView.tun === false
+                    ? "TUN выключен. Настройте прокси в приложении." : "Состояние TUN неизвестно"
+                wrapMode: Text.Wrap
+                elide: Text.ElideNone
+            }
             Repeater {
                 model: board.dataView.graph?.edges || []
                 Row {
@@ -310,9 +318,10 @@ Flickable {
                 elide: Text.ElideNone
                 text: "1. Остановите сеанс. Вставьте ссылки серверов по одной на строку или адрес подписки.\n2. Укажите адрес проверки, доступный через ваш сервер.\n3. После импорта выберите узел на вкладке «Серверы» и запустите сеанс."
             }
-            C.ComboBox { id: kind; width: stack.width; model: ["Ссылки серверов","Подписка HTTPS"] }
+            C.ComboBox { id: kind; width: stack.width; model: ["Ссылки серверов","Подписка HTTPS","Перенести подписку v4"] }
             C.ScrollView {
                 width: stack.width
+                visible: kind.currentIndex !== 2
                 height: Style.space(86)
                 C.TextArea {
                     id: source
@@ -331,9 +340,9 @@ Flickable {
                 text: "Импортировать"
                 width: stack.width
                 filled: true
-                enabled: !board.host.refreshing && board.dataView.state === "stopped" && confirm.checked && !!source.text.trim() && probe.text.startsWith("https://")
+                enabled: !board.host.refreshing && board.dataView.state === "stopped" && confirm.checked && (kind.currentIndex === 2 || !!source.text.trim()) && probe.text.startsWith("https://")
                 onClicked: {
-                    board.host.execute("import",[kind.currentIndex ? "subscription" : "links",probe.text.trim()],source.text.trim())
+                    board.host.execute("import",[["links","subscription","legacy"][kind.currentIndex],probe.text.trim()],kind.currentIndex === 2 ? "" : source.text.trim())
                     board.clearInput()
                 }
             }

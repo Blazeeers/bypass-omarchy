@@ -1,5 +1,6 @@
 pragma ComponentBehavior: Bound
 
+import Quickshell as QS
 import Quickshell.Io
 import QtQuick
 import QtQuick.Window
@@ -14,6 +15,7 @@ Panel {
   ipcTarget: root.moduleName
   manageIpc: false
 
+  readonly property string clientPath: QS.Quickshell.env("HOME") + "/.local/share/bypass-omarchy/bin/omarchy-manager"
   property var extra: ({})
   property string category: ""
   property string inputBuffer: ""
@@ -25,7 +27,7 @@ Panel {
     notice = ""
     inputBuffer = input || ""
     helper.stdinEnabled = name === "import"
-    helper.command = ["omarchy-manager", name].concat(args || [])
+    helper.command = [clientPath, name].concat(args || [])
     helper.running = true
   }
   Process {
@@ -59,9 +61,10 @@ Panel {
   property string action: "status"
   function request(name, args) {
     if (refreshing) return
+    if (name !== "status" && name !== "details") notice = ""
     if (name === "status" && dashboard.visible) name = "details"
     action = name
-    process.command = ["omarchy-manager", name].concat(args || [])
+    process.command = [clientPath, name].concat(args || [])
     process.running = true
   }
   Process {
@@ -73,7 +76,7 @@ Panel {
       }
     }
     onExited: function(code, status) {
-      if (code !== 0) root.snap = ({error: "Проверьте omarchy-manager в PATH"})
+      if (code !== 0) root.snap = ({error: "Проверьте установку клиента"})
     }
   }
   Timer {
