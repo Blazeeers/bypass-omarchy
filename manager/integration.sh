@@ -29,3 +29,16 @@ test -s "$BYPASS_COMPONENTS/nodes.json"
 view=$(client details)
 echo "$view" | jq -e '.profiles.items[0].active and .nodes.items[0].id'
 client select "$(jq -r .nodes.items[0].id <<<"$view")" "$(jq -r .nodes.rev <<<"$view")" "$(jq -r .nodes.catalog <<<"$view")" | tee /dev/stderr | jq -e '.nodes.items[0].active'
+bash engines.sh "$BYPASS_COMPONENTS"
+mkdir "$BYPASS_DATA_DIR/www"
+echo ok > "$BYPASS_DATA_DIR/www/probe"
+python3 -m http.server 18429 --bind 127.0.0.1 --directory "$BYPASS_DATA_DIR/www" &
+web=$!
+trap 'kill "$web" "$daemon" || true; wait || true' EXIT
+id=$(client details | jq -r .nodes.items[0].id)
+jq -n --arg id "$id" '{($id):{engine:"xray",probe:"http://127.0.0.1:18429/probe",outbound:{protocol:"freedom",settings:{}}}}' > "$BYPASS_COMPONENTS/nodes.json"
+client configure manual | jq -e '.mode=="manual"'
+client start | tee /dev/stderr | jq -e '.state=="running"'
+ctl status | jq .health.executor
+client restart | tee /dev/stderr | jq -e '.state=="running" and .error==null'
+client stop | tee /dev/stderr | jq -e '.state=="stopped" and .error==null'

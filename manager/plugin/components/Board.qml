@@ -19,6 +19,25 @@ Flickable {
     boundsBehavior: Flickable.StopAtBounds
     C.ScrollBar.vertical: C.ScrollBar {}
 
+    function clearInput() { source.clear(); confirm.checked = false }
+    readonly property string query: ["","","","rules","modules","flows","history",""][tab]
+    readonly property var info: host.category === query ? host.extra : ({})
+    function reload() {
+        if (query) host.execute(query)
+        else host.request("details")
+    }
+    onTabChanged: {
+        contentY = 0
+        clearInput()
+        host.notice = ""
+        if (query) reload()
+    }
+    Timer {
+        interval: 5000
+        running: board.visible && board.expanded && (board.tab === 5 || board.tab === 6)
+        repeat: true
+        onTriggered: if (!board.host.refreshing) board.reload()
+    }
     component Label: Text {
         color: board.ink
         font.pixelSize: Style.space(14)
@@ -117,27 +136,29 @@ Flickable {
             Chip {
                 width: (parent.width - parent.spacing) / 2
                 text: board.expanded ? "Обновить" : "Управление  ↗"
-                onClicked: board.expanded ? board.host.request("details") : board.expand()
+                onClicked: board.expanded ? board.reload() : board.expand()
             }
         }
-        Row {
+        Grid {
+            columns: 4
             visible: board.expanded
             width: parent.width
             spacing: Style.space(6)
             Repeater {
-                model: ["Система", "Профили", "Серверы"]
+                model: ["Система", "Профили", "Серверы", "Правила", "Модули", "Потоки", "История", "Импорт"]
                 Chip {
                     required property int index
                     required property string modelData
-                    width: (stack.width - Style.space(12)) / 3
+                    width: (stack.width - Style.space(18)) / 4
                     text: modelData
                     filled: board.tab === index
-                    onClicked: board.tab = index
+                    enabled: !board.host.refreshing
+                    onClicked: { if (board.tab === index) board.reload(); else board.tab = index }
                 }
             }
         }
         Repeater {
-            model: !board.expanded ? [] : board.tab === 0 ?
+            model: !board.expanded || board.tab > 2 ? [] : board.tab === 0 ?
                 [["Хранилище","storage"],["Настройки","config"],["Исполнитель","worker"],["Сеанс","session"]]
                 : board.listing.items || []
             Chip {
@@ -154,8 +175,168 @@ Flickable {
         }
         Label {
             width: parent.width
-            visible: board.expanded && board.tab !== 0 && !(board.listing.items || []).length
+            visible: board.expanded && board.tab > 0 && board.tab < 3 && !(board.listing.items || []).length
             text: board.listing.error || (board.listing.items ? "Список пуст" : "Нет данных")
+        }
+        Label {
+            width: stack.width
+            visible: board.expanded && text.length > 0
+            wrapMode: Text.Wrap
+            elide: Text.ElideNone
+            text: board.host.notice
+            color: board.accent
+        }
+        Column {
+            width: stack.width
+            visible: board.expanded && board.tab === 0
+            spacing: Style.space(8)
+            Repeater {
+                model: board.dataView.graph?.edges || []
+                Row {
+                    required property var modelData
+                    width: stack.width
+                    spacing: Style.space(4)
+                    Repeater {
+                        model: [parent.modelData.from,"→",parent.modelData.to]
+                        Label {
+                            required property string modelData
+                            width: modelData === "→" ? Style.space(30) : (stack.width - Style.space(38))/2
+                            horizontalAlignment: Text.AlignHCenter
+                            text: {
+                                const node = (board.dataView.graph?.nodes || []).find(n => n.id === modelData)
+                                return modelData + (node ? "  ·  " + node.state : "")
+                            }
+                            color: board.accent
+                        }
+                    }
+                }
+            }
+            Chip {
+                width: stack.width
+                text: board.live ? "Перезапустить сеанс" : "Добавить серверы"
+                enabled: !board.host.refreshing
+                onClicked: { if (board.live) board.host.request("restart"); else board.tab = 7 }
+            }
+        }
+        Column {
+            width: stack.width
+            spacing: Style.space(8)
+            visible: board.expanded && board.tab === 3
+            Label { text: "Автоматизация   /   " + (board.info.mode || "—") }
+            Row {
+                spacing: Style.space(6)
+                Repeater {
+                    model: ["Вручную","По профилю","Автоматически"]
+                    Chip {
+                        required property int index
+                        required property string modelData
+                        width: (stack.width - Style.space(12))/3
+                        enabled: !board.host.refreshing
+                        text: modelData
+                        filled: ["manual","profile","automatic"][index] === board.info.mode
+                        onClicked: board.host.execute("configure",[["manual","profile","automatic"][index]])
+                    }
+                }
+            }
+            Label { text: "Правила маршрутизации" }
+            Repeater {
+                model: [""].concat(board.info.names || [])
+                Chip {
+                    required property string modelData
+                    width: stack.width
+                    text: modelData || "Без профиля правил"
+                    filled: modelData === (board.info.active || "")
+                    enabled: !board.host.refreshing
+                    onClicked: board.host.execute("configure",[modelData])
+                }
+            }
+            C.TextField { id: titleField; width: stack.width; placeholderText: "Новый профиль, например work" }
+            C.TextField { id: domains; width: stack.width; placeholderText: "Домены через запятую" }
+            C.ComboBox { id: route; width: stack.width; model: ["auto","vpn","direct","zapret","tgws"] }
+            Chip {
+                width: stack.width
+                text: "Создать и применить"
+                enabled: !board.host.refreshing && !!titleField.text && !!domains.text
+                onClicked: board.host.execute("configure",[titleField.text,domains.text,route.currentText])
+            }
+        }
+        Label {
+            visible: board.expanded && board.tab >= 4 && board.tab <= 6
+            width: stack.width
+            text: [ "Сервисные модули", "Активные потоки   /   принято и отправлено", "История   /   приём и отдача в байтах за секунду" ][board.tab-4] || ""
+        }
+        Label {
+            visible: board.expanded && board.tab >= 4 && board.tab <= 6 && !(board.info.items || []).length
+            text: board.host.refreshing ? "Запрашиваю данные…" : "Пока нет записей"
+        }
+        Repeater {
+            model: board.expanded && board.tab >= 4 && board.tab <= 6 ? board.info.items || [] : []
+            Column {
+                id: row
+                required property var modelData
+                readonly property string moduleId: modelData.module_id || modelData.id || ""
+                width: stack.width
+                spacing: Style.space(6)
+                Label {
+                    width: stack.width
+                    text: board.tab === 4 ? row.moduleId + "   ·   " + (row.modelData.state || row.modelData.status || "—")
+                        : board.tab === 5 ? row.modelData.target + " → " + row.modelData.upstream + "    ↓ " + (row.modelData.rx_bytes ?? "—") + "   ↑ " + (row.modelData.tx_bytes ?? "—")
+                        : new Date(row.modelData.window_start_ms).toLocaleTimeString() + "    " + (row.modelData.node || "") + "    ↓ " + (row.modelData.rx_bps ?? "—") + "   ↑ " + (row.modelData.tx_bps ?? "—")
+                }
+                Row {
+                    visible: board.tab === 4
+                    spacing: Style.space(6)
+                    Repeater {
+                        model: ["Запустить","Остановить","Перезапустить"]
+                        Chip {
+                            required property int index
+                            required property string modelData
+                            text: modelData
+                            width: (stack.width - Style.space(12))/3
+                            enabled: !!row.moduleId && !board.host.refreshing
+                            onClicked: board.host.execute(["runtime-start","runtime-stop","runtime-restart"][index],[row.moduleId])
+                        }
+                    }
+                }
+            }
+        }
+        Column {
+            width: stack.width
+            spacing: Style.space(10)
+            visible: board.expanded && board.tab === 7
+            Label {
+                width: stack.width
+                wrapMode: Text.Wrap
+                elide: Text.ElideNone
+                text: "1. Остановите сеанс. Вставьте ссылки серверов по одной на строку или адрес подписки.\n2. Укажите адрес проверки, доступный через ваш сервер.\n3. После импорта выберите узел на вкладке «Серверы» и запустите сеанс."
+            }
+            C.ComboBox { id: kind; width: stack.width; model: ["Ссылки серверов","Подписка HTTPS"] }
+            C.ScrollView {
+                width: stack.width
+                height: Style.space(86)
+                C.TextArea {
+                    id: source
+                    placeholderText: "Вставьте ссылки здесь"
+                    wrapMode: TextEdit.WrapAnywhere
+                    textFormat: TextEdit.PlainText
+                }
+            }
+            C.TextField { id: probe; width: stack.width; placeholderText: "HTTPS-адрес для проверки соединения" }
+            C.CheckBox {
+                id: confirm
+                text: "Заменить текущий каталог узлов"
+                palette.windowText: board.ink
+            }
+            Chip {
+                text: "Импортировать"
+                width: stack.width
+                filled: true
+                enabled: !board.host.refreshing && board.dataView.state === "stopped" && confirm.checked && !!source.text.trim() && probe.text.startsWith("https://")
+                onClicked: {
+                    board.host.execute("import",[kind.currentIndex ? "subscription" : "links",probe.text.trim()],source.text.trim())
+                    board.clearInput()
+                }
+            }
         }
     }
 }

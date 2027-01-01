@@ -14,14 +14,51 @@ Panel {
   ipcTarget: root.moduleName
   manageIpc: false
 
+  property var extra: ({})
+  property string category: ""
+  property string inputBuffer: ""
+  property string notice: ""
+  function execute(name, args, input) {
+    if (refreshing) return
+    category = name.startsWith("runtime-") ? "modules" : name === "configure" ? "rules" : name
+    extra = ({})
+    notice = ""
+    inputBuffer = input || ""
+    helper.stdinEnabled = name === "import"
+    helper.command = ["omarchy-manager", name].concat(args || [])
+    helper.running = true
+  }
+  Process {
+    id: helper
+    onStarted: {
+      if (stdinEnabled) {
+        write(root.inputBuffer)
+        root.inputBuffer = ""
+        stdinEnabled = false
+      }
+    }
+    stdout: StdioCollector {
+      onStreamFinished: {
+        try {
+          root.extra = JSON.parse(text)
+          root.notice = root.extra.error || (root.category === "import" ?
+              "Импортировано узлов: " + root.extra.count + ". Выберите сервер." : "")
+        } catch (e) { root.notice = "Не получен ответ клиента" }
+      }
+    }
+    onExited: function(code, status) {
+      root.inputBuffer = ""
+      if (code !== 0) root.notice = "Сбой клиента"
+    }
+  }
   property var snap: ({})
   readonly property bool stale: !snap.level || snap.level === "unknown"
   readonly property string level: snap.level || "unknown"
   readonly property bool busy: process.running && action !== "status" && action !== "details"
-  readonly property bool refreshing: process.running
+  readonly property bool refreshing: process.running || helper.running
   property string action: "status"
   function request(name, args) {
-    if (process.running) return
+    if (refreshing) return
     if (name === "status" && dashboard.visible) name = "details"
     action = name
     process.command = ["omarchy-manager", name].concat(args || [])
@@ -138,14 +175,15 @@ Panel {
   }
   Window {
     id: dashboard
-    width: Style.space(570)
-    height: Style.space(630)
+    width: Style.space(620)
+    height: Style.space(760)
     minimumWidth: Style.space(390)
     minimumHeight: Style.space(400)
     color: root.cutoutColor
     title: "Обходы · Bypass Manager"
-    onClosing: function(event) { event.accepted = false; dashboard.hide() }
+    onClosing: function(event) { event.accepted = false; dashboard.hide(); mainBoard.clearInput() }
     Board {
+      id: mainBoard
       anchors.fill: parent
       anchors.margins: Style.space(22)
       host: root
