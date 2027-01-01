@@ -60,3 +60,12 @@ jobs:
       - working-directory: manager
         run: |
           docker run --rm -v "$PWD:/src:ro" -w /src archlinux:base bash -ec 'pacman -Syu --noconfirm --needed quickshell qt6-declarative dbus ttf-dejavu > /tmp/install.log || { tail -30 /tmp/install.log; exit 1; }; bash ui-test.sh'
+  install:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27'
+          cache: false
+      - run: bash manager/install-test.sh

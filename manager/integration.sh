@@ -56,5 +56,9 @@ test "$before" = "$(sha256sum "$BYPASS_COMPONENTS/nodes.json")"
 sudo env SUDO_UID="$(id -u)" SUDO_GID="$(id -g)" PATH="$PATH" unshare --net bash tun-test.sh "$BYPASS_COMPONENTS"
 client module-install zapret2 "$BYPASS_DATA_DIR/www" | jq -e '.error!=null'
 client module-install tg-ws-proxy "$BYPASS_DATA_DIR/www" | jq -e '.error!=null'
+touch "$BYPASS_COMPONENTS/.import-pending"
+client start | jq -e '.error | contains("прерван")'
+rm "$BYPASS_COMPONENTS/.import-pending"
 client tick | jq -e '.saved==false'
 printf 'http://invalid' | client import subscription https://example.org/ remember | jq -e '.error!=null'
+bash subscription-test.sh

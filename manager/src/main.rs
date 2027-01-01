@@ -44,6 +44,18 @@ fn snapshot(v: &Value) -> Result<Value> {
         "session":r["session"].as_bool()}))
 }
 
+fn server_caption(node: &Value) -> Option<String> {
+    let outbound = &node["outbound"];
+    let protocol = outbound["protocol"].as_str()?;
+    if !["socks","vmess","vless","trojan","shadowsocks","http"].contains(&protocol) { return None; }
+    let settings = &outbound["settings"];
+    let server = settings["vnext"].get(0).or_else(||settings["servers"].get(0)).unwrap_or(settings);
+    let host = server["address"].as_str()?;
+    let port = server["port"].as_u64()?;
+    if host.len()>253 || !host.bytes().all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b)) {return None;}
+    Some(format!("{}   ·   {}:{}",protocol.to_uppercase(),host,port))
+}
+
 fn catalog(action: &str) -> Result<Value> {
     let data = call(action, None, &[])?;
     let (key, active, pending) = if action == "nodes" {
@@ -52,10 +64,15 @@ fn catalog(action: &str) -> Result<Value> {
         ("profile_id", "active_profile", "pending_profile")
     };
     let rows = data[action].as_array().ok_or("Формат каталога неизвестен")?;
+    let private = if action=="nodes" {
+        env::var_os("BYPASS_COMPONENTS").and_then(|dir|fs::read(std::path::PathBuf::from(dir).join("nodes.json")).ok())
+            .and_then(|b|serde_json::from_slice::<Value>(&b).ok())
+    } else {None};
     let items: Vec<_> = rows.iter().filter_map(|row| {
         let id = row[key].as_str().or_else(|| row["id"].as_str())?;
         let name = row["name"].as_str().or_else(|| row["label"].as_str()).unwrap_or(id);
-        Some(json!({"id":id, "name":name, "active":data[active] == id,
+        let caption = if name==id {private.as_ref().and_then(|m|server_caption(&m[id]))}else{None};
+        Some(json!({"id":id, "name":caption.as_deref().unwrap_or(name), "active":data[active] == id,
             "pending":data[pending] == id}))
     }).collect();
     if rows.len() != items.len() {
@@ -72,6 +89,9 @@ fn run(action: &str) -> Result<Value> {
         "start" | "stop" | "restart" => {
             let lock=env::var_os("BYPASS_COMPONENTS").map(fs::File::open).transpose().map_err(|_|"Нет каталога компонентов")?;
             if let Some(file)=lock.as_ref(){file.try_lock().map_err(|_|"Дождитесь завершения импорта")?;}
+            if action!="stop" && env::var_os("BYPASS_COMPONENTS").is_some_and(|d|std::path::PathBuf::from(d).join(".import-pending").exists()){
+                return Err("Импорт был прерван. Повторите импорт перед запуском");
+            }
             let (before, after) = if action == "start" {
                 ("stopped", "running")
             } else if action == "restart" { ("running","running") } else {
@@ -147,4 +167,11 @@ fn readiness_is_not_connectivity() {
     assert!(!snapshot(&v).unwrap().to_string().contains("private"));
     assert!(snapshot(&Value::Null).is_err());
     assert!(run("restart").is_err());
+}
+
+
+#[test]
+fn caption_omits_private_fields(){
+    let v=json!({"outbound":{"protocol":"vless","settings":{"vnext":[{"address":"vpn.example","port":443,"users":[{"id":"secret"}]}]}}});
+    assert_eq!(server_caption(&v).unwrap(),"VLESS   ·   vpn.example:443");
 }

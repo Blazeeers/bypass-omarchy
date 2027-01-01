@@ -118,7 +118,8 @@ pub fn import(args:&[String],input:&str,refresh:bool)->Result<Value>{
         return Err("Сначала остановите сеанс");
     }
     let target=components.join("nodes.json");
-    if refresh {
+    let marker=components.join(".import-pending");
+    if refresh && !marker.exists() {
         let new_bytes=fs::read(dir.join("nodes.json")).map_err(|_|"Нет новых узлов")?;
         let updated:Value=serde_json::from_slice(&new_bytes).map_err(|_|"Некорректные узлы")?;
         if let Some(active)=before["active_node"].as_str(){
@@ -133,11 +134,22 @@ pub fn import(args:&[String],input:&str,refresh:bool)->Result<Value>{
     if target.try_exists().map_err(|_|"Нет доступа к узлам")? {
         fs::hard_link(&target,&backup).map_err(|_|"Не удалось сохранить предыдущие узлы")?;
     }
-    let submitted=call("catalog",Some(rev),&["-source".into(),dir.join("catalog.json").to_string_lossy().into_owned()])?;
+    let prior=marker.exists();
+    if !prior {
+        let file=fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(&marker).map_err(|_|"Не удалось подготовить импорт")?;
+        file.sync_all().map_err(|_|"Не удалось подготовить импорт")?;
+    }
+    let submitted=match call("catalog",Some(rev),&["-source".into(),dir.join("catalog.json").to_string_lossy().into_owned()]){
+        Ok(s)=>s,
+        Err(e)=>{
+            if !prior && e=="Ядро отклонило запрос"{let _=fs::remove_file(&marker);}
+            return Err(e);
+        }
+    };
     let job=submitted["job_id"].as_str().ok_or("Не получен ID задания")?;
     for _ in 0..50 {
         let v=call("job",None,&["-job-id".into(),job.to_string()])?;
-        if matches!(v["state"].as_str(),Some("failed"|"cancelled"|"canceled")){return Err("Ядро отклонило каталог");}
+        if matches!(v["state"].as_str(),Some("failed"|"cancelled"|"canceled")){if !prior{let _=fs::remove_file(&marker);}return Err("Ядро отклонило каталог");}
         let current=call("nodes",None,&[])?;
         if current["catalog_rev"]==n {
             let candidate:Value=serde_json::from_slice(&fs::read(dir.join("catalog.json")).map_err(|_|"Ошибка чтения")?).map_err(|_|"Ошибка каталога")?;
@@ -147,6 +159,7 @@ pub fn import(args:&[String],input:&str,refresh:bool)->Result<Value>{
             actual.sort();expected.sort();
             if actual.is_empty() || actual!=expected {return Err("Каталог изменён другим клиентом");}
             fs::rename(dir.join("nodes.json"),target).map_err(|_|"Каталог обновлён, требуется восстановить nodes.json из import-*")?;
+            fs::remove_file(&marker).map_err(|_|"Не удалось подтвердить запись узлов")?;
             return Ok(json!({"count":actual.len()}));
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
